@@ -28,9 +28,25 @@ jobs:
       - name: Static bridge checks
         run: go vet -mod=readonly ./...
       - name: Isolated deterministic bridge tests
-        run: go test -mod=readonly -count=1 -timeout=120s -run "^(TestBloodcatNetcheckLoopbackLifecycle|TestBloodcatRendezvousLifecycle|TestLoopbackDERPEncodedAddrGuard|TestOriginalFeatureImportsRegistered|TestRootSFTPCreatedNotificationPreservesRequest)$" .
+        run: go test -mod=readonly -count=1 -timeout=120s -run "^(TestBloodcatNetcheckLoopbackLifecycle|TestBloodcatRendezvousLifecycle|TestLoopbackDERPEncodedAddrGuard|TestOriginalFeatureImportsRegistered|TestRootSFTPCreatedNotificationPreservesRequest|TestSSHInvitationDeadline)$" .
       - name: Queue lifecycle tests
         run: go test -mod=readonly -count=1 -timeout=120s -run "^(TestDERPQueue|TestFlowQueue)" ./enginecore
+  desktop-host:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: desktop/host
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        with:
+          go-version-file: desktop/host/go.mod
+          cache-dependency-path: desktop/host/go.sum
+      - name: Validate YOLO In invitations and private storage
+        run: go test -mod=readonly -count=1 -timeout=120s -run '^TestYolo' -v .
+      - name: Static host checks
+        run: go vet -mod=readonly ./...
   wasm-bridge:
     runs-on: ubuntu-latest
     timeout-minutes: 15

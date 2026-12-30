@@ -1,4 +1,4 @@
-# YOLO In (Windows development preview)
+# YOLO In (experimental Windows pairing)
 
 YOLO In is an opt-in, temporary authenticated session between two authorized devices. It does not run on startup or elevate privileges automatically.
 
@@ -11,4 +11,15 @@ The invitation contains confidential temporary credentials. Anyone who obtains a
 
 Terminal and file access follow the privileges of the host Bloodcat process. Administrator access requires local Windows approval; YOLO In does not bypass UAC. SSH local forwarding remains subject to the existing loopback policy. Other services and ports, including performance tests, remain available through their existing explicit controls. Remote screen control and independent agent selection are not implemented.
 
-Validation: invitation format and private directory tests on Windows, offline GUI checks, and an authenticated tunnel in an isolated Linux loopback network against the original client. A live Windows-to-Windows connection remains to be verified. This preview is not included in v0.0.2.
+Validation: invitation format and private directory tests on Windows, offline GUI checks, and an authenticated tunnel in an isolated Linux loopback network against the original client. A live Windows-to-Windows connection remains to be verified. This experimental feature is included in v0.0.3. Do not treat it as production-certified remote administration.
+
+## Capability matrix
+
+| Capability | Availability |
+| --- | --- |
+| Terminal | Directly through the authenticated YOLO In session |
+| Files | Host SSH/SFTP services under the same authorized privileges; the current GUI Join opens a terminal, not a visual file manager |
+| Local port forwarding | Host SSH loopback forwarding policy; no unrestricted automatic port exposure |
+| Ping, Share folder/port, CP, LS, Forward, Browse, SOCKS, Performance, Web | Original explicit Bloodcat controls and CLI remain available; these do not automatically inherit the YOLO In invitation |
+| Administrator | Host must explicitly grant Windows elevation locally |
+| Remote desktop, screen, mouse, keyboard or agent selector | Not implemented |

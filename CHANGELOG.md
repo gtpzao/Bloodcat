@@ -1,10 +1,12 @@
 # Changelog
 
-## Unreleased — Security hardening
+## 0.0.3 — YOLO In and security hardening
 
 - Update the pinned Go toolchain and networking/SFTP dependencies in response to known vulnerability advisories; prune unused legacy browser-test dependency pins.
 - Avoid copying an SFTP request containing a synchronization lock; preserve the original request when notifying the rooted file policy.
 - Add the focused regression and static bridge checks to CI.
+- Experimental YOLO In Generate/Join controls for consent-based Windows SSH pairing; invitations expire for new connections but an established connection remains active until stopped.
+- Original explicit controls remain available; remote screen control and actual two-device Windows certification are not included.
 
 ## 0.0.2 — Visual identity and repository organization
 
