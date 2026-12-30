@@ -1,0 +1,129 @@
+# Bloodcat
+
+> Bloodcat is an independent, BSD-3-Clause implementation of Tailcat 0.8.0 in Blood. It provides encrypted, explicitly authorized peer-to-peer connectivity for files, ports, terminal sessions and network diagnostics. The Windows 0.0.4 preview adds an optional consent-based BloodDesk visual companion to YOLO In.
+
+Base URL: https://github.com/gtpzao/Bloodcat/blob/main/
+
+Blood owns the application logic, wire objects, policies, command dispatch and orchestration. Pinned Go dependencies provide networking, cryptographic and platform primitives. Bloodcat is not an official Tailscale or Anomaly product. This document describes version 0.0.4; use the matching executable's help as the authority for arguments if a newer version differs.
+
+### Start here
+
+- Use only devices and services you own or are explicitly authorized to administer. Opening the desktop app does not start a network session.
+- Windows x64: download the portable ZIP from [releases](https://github.com/gtpzao/Bloodcat/releases), verify its SHA-256, extract the complete folder and open Bloodcat-GUI.exe. Keep the DLLs, optional blooddesk-yolo.exe, web-dist and license files alongside it.
+- The latest documented package is a pre-release, not a production certification. Windows and Linux native builds and browser assets have been built; Linux CLI needs its matching shared library. Apple SDK/hardware validation and real multi-device visual validation remain pending.
+- Blood 0.0.25 and matching std, Go 1.27.5 and platform linkers are required to build from source, not to use the portable binary. The pinned BloodDesk 3.4.2 companion builds separately with Blood 0.0.26. See [installation](INSTALL.md).
+
+### Command conventions
+
+In PowerShell run `./bloodcat.exe`; on Linux use `./bloodcat` (or `bloodcat` when it is on PATH). Angle-bracket names below are placeholders, not literal shell arguments. Quote paths containing spaces. A tc address can contain secret key material; treat it as a credential. Never paste real addresses, invitations, private keys, environment secrets or session output into prompts, bug reports, logs or commits.
+
+Safe local discovery, without starting a connection:
+
+```text
+bloodcat version
+bloodcat help
+bloodcat help serve
+bloodcat help perf
+bloodcat readme
+```
+
+### Public CLI reference
+
+The following 18 commands come from the 0.0.4 executable's root help. The shorthand positional form is `bloodcat [flags] <tc-addr> [port]`; it connects to an explicitly selected, authorized peer/service. Use `bloodcat help <command>` for each command's scope. The global `--version` prints version.
+
+| Command | Purpose and syntax |
+| --- | --- |
+| `serve` | Host selected ports or services: `bloodcat serve [flags] [ports or services] [-- command]`. Select the narrowest intended service and authenticate the peer. |
+| `recv` | Receive files into a selected drop box: `bloodcat recv [flags] [directory]`. Use a dedicated destination folder. |
+| `ping` | Check reachability and path to an authorized peer: `bloodcat ping [flags] <tc-addr>`. |
+| `perf` | Measure throughput and latency: `bloodcat perf [flags] <tc-addr>`. Do not load-test shared/public relays; throughput over those relays is refused. |
+| `socks` | SOCKS5 proxy for an authorized destination: `bloodcat socks [flags] [tc-addr] [command ...]`. Prefer the local interface. |
+| `ssh` | Authenticated shell or selected command: `bloodcat ssh [flags] <tc-addr> [ssh arguments ...]`. Follow existing SSH authentication; do not bypass OS permissions. |
+| `cp` | Transfer a file: `bloodcat cp [-r] <source> <target>`. Remote path syntax is address:path; recursive copy needs explicit scope. |
+| `ls` | List accessible files: `bloodcat ls [-l] <tc-addr>[:path]`. |
+| `forward` | Forward selected local ports: `bloodcat forward [flags] <tc-addr> <mapping ...>`. Use loopback and only the approved service. |
+| `browse` | Open a selected service in a browser through an authorized tunnel: `bloodcat browse [flags] <tc-addr> [port]`. |
+| `parse` | Decode a connection address locally: `bloodcat parse <tc-addr>`. Do not expose the decoded secrets. |
+| `resolve` | Resolve a connection address: `bloodcat resolve <tc-addr>`. May need networking; ensure the intended peer is authorized. |
+| `genkey` | Manage identity keys: `bloodcat genkey --key=<name> [flags]`. Store privately, distinguish ephemeral and persistent identities. |
+| `printpub` | Print a selected public key: `bloodcat printpub --key=<name>`. Share only the public portion. |
+| `version` | Print the Bloodcat and Tailcat base versions. |
+| `readme` | Show built-in project information. |
+| `webdist` | Assemble browser distribution: `bloodcat webdist -o <dir> [--web-dir <dir>] [--wasm <file>] [--runtime-js <file>] [--compiler <path>]`. Use a controlled output folder. |
+| `help` | Show root help, or `bloodcat help <command>` for a command. |
+
+### Flags by command
+
+The following names are documented by the executable help or its parser. A flag in one command is not necessarily supported in another. Use the matching parser/help for value syntax and defaults rather than assuming every flag is global.
+
+| Scope | Parameters and semantics |
+| --- | --- |
+| Common | `-h`, `--help`: help; `--key=<name>`: selected identity (new = ephemeral); `--derpmap-url`: selected relay map; `--verbose`: verbose output; `--json`: structured output only where supported. Legacy server spelling is `--serve`; prefer explicit `serve`. |
+| serve | `--allow`: accepted client public keys (none denies all); `--ssh-authorized-keys`: trusted SSH public-key sources; `--psk`: pre-shared key requirement; `--hybrid`: hybrid key agreement; `--files`: scoped directory and access mode (ro, rw, wo, wo+); `--accept-dirs`: accept directory uploads where supported; `--full-address`: include relay details; `--qr`: display pairing QR; `--log`: connection logging. Service selectors include files, ssh, perf and compatibility modes all, exit-node, exec and no-auth-ssh. Prefer a named service, authenticated access and explicit permissions; unrestricted and unauthenticated modes are not recommended. |
+| recv | `--accept-dirs`, `--allow`, `--key`, `--qr`. Use an explicitly approved drop directory; directory uploads are opt-in. |
+| ping | `--until-direct`, `--timeout`; identity, relay map and verbosity options. Use finite testing and do not retry indefinitely. |
+| perf | `--udp`, `--reverse`, `--bidir`: direction/protocol; `--time`, `--bytes`: duration or volume; `--parallel`, `--length`, `--bitrate`: load shape; `--interval`, `--timeout`: timing; `--via-derp`: relay path; `--json`: output. Limit tests to an approved private fixture. |
+| socks | `--listen`, `--key`, `--derpmap-url`. A fixed server may be omitted for a connection-address hostname. Keep the listener local. |
+| ssh | Standard identity and port selections are accepted; use the appropriate authorized peer and SSH identity. The GUI owns the optional visual-forwarding lifecycle; do not manually override safety checks or the companion transport. |
+| cp/ls | `cp -r`: recursive copy; `ls -l`: detailed listing. Confirm all affected paths before writes and recursive actions. |
+| forward/browse | Local mapping, `--bind` (prefer loopback), identity and relay map. `browse` opens a browser; `--open-browser` is recognized by forwarding. Do not bind arbitrary public interfaces. |
+| genkey | `--key`, `--client`, `--region`, `--fixed-region`, `--embed-derp-map`, `--list`, `--force`, `--delete`. Never overwrite or delete existing keys without specific authorization; relay region and map modes can be mutually exclusive. |
+| webdist | `-o`, `--web-dir`, `--wasm`, `--runtime-js`, `--compiler`. Source builds and generated distributions must remain separate. |
+
+### Usage flows and desktop controls
+
+- Inspect: use version/help before executing an operation. For a legitimate peer test, confirm the intended device, authorized identifier, scope and network. A private, explicitly authorized peer can be checked with `bloodcat ping <tc-addr>`; an authorized file listing uses `bloodcat ls <tc-addr>[:path]`. These placeholders are illustrative, never discover or guess credentials.
+- File exchange: one device explicitly chooses the receiving folder or read-only share, and the other uses the authorized address with CP or LS. Confirm destination and direction; do not copy entire user directories by default.
+- Service sharing: the host selects a specific port or service, grants access to the intended peer and ends the listener when finished. The client uses the appropriate explicit Forward, Browse or other control.
+- Windows GUI: Share/Compartilhar (receive files, share folder or port), Connect/Conectar (CP, LS, SSH, Forward, Browse, SOCKS, Performance, Web); Advanced/Avancado accepts the original CLI as one argument per line. Executar starts the selected operation, Parar stops it, Fechar envio sends EOF, and closing the window ends its owned children. An output file must be new.
+- YOLO In (experimental): on the host, select Gerar and approve the notice, then share the invitation privately with the intended peer. The peer uses Entrar. The invitation expires for new authentication after 15 minutes; an authenticated session can continue until explicitly ended. Stop/close revokes access. Terminal and SFTP are subject to the host account's privileges. Existing controls remain separate; YOLO In is not automatic access to every service.
+- YOLO In + Tela (0.0.4 preview): the host selects Gerar + Tela and explicitly authorizes visual access; the client uses the same invitation. The bundled BloodDesk companion is optional and tied to the authorized session. No permanent service, automatic system elevation, public tunnel or unattended startup is enabled. Real screen rendering, input, audio, clipboard and BloodDesk-specific file-transfer interoperability remain unverified between physical devices. Do not assert full upstream feature parity.
+
+### Build and developer-only tools
+
+The root command dispatcher also recognizes the following tools, which are not routine end-user operations: `webdev` (browser development host), `apple-clangwrap` (Apple compiler adapter), `kit-demo`, `apple-test`, `capitest`, `apple-package-manifest`, `kit-e2e-test`, `directtest` (SDK/build and isolated test helpers), `release-tag` and `updateflakes` (release-maintenance tools). Read their implementation and the maintainer guides before using them. Do not run release, environment-changing or network test helpers as a discovery step.
+
+Build entry points are bloodcat.main, bloodcat_gui.main and bloodcat_web.main. The standard development profile is isolated, with synthetic credentials and private loopback fixtures. Build and test details, dependency pins, release packaging and the Blood compiler workflow are described in [AGENTS.md](AGENTS.md) and [INSTALL.md](INSTALL.md).
+
+### FAQ
+
+**Does Bloodcat need a Tailscale account or an installed VPN?** Its peer connectivity is independent of a Tailscale account and the Windows portable package does not install a VPN. It still needs an appropriate reachable network path or relay.
+
+**Can an agent use Bloodcat autonomously?** Agents can inspect help, prepare an authorized operation and assist with a clearly granted scope. No file in this repository grants authority over another device; host consent, authentication and OS permissions remain mandatory.
+
+**Is the visual feature certified?** No. The 0.0.4 native preview, offline GUI and isolated forwarding passed; physical-device visual interoperability remains to be tested.
+
+**Is the language sidebar accurate?** Blood is not currently recognized by the project's GitHub language chart. See the independently measured tracked-source report, rather than guessing based on the sidebar.
+
+## Getting started
+
+- [README](README.md): Overview, supported features and repository layout.
+- [Installation and build](INSTALL.md): Portable installation, exact compiler/toolchain pins, native and browser builds.
+- [Desktop guide](desktop/README.md): Windows controls and operational workflow.
+- [YOLO In](docs/YOLO-IN.md): Pairing, session lifetime, permission model and availability matrix.
+- [BloodDesk companion](integrations/blooddesk/README.md): Optional pinned visual integration, build and validation boundaries.
+- [Releases](https://github.com/gtpzao/Bloodcat/releases): Version-specific archives, checksums and known limitations.
+
+## Reference
+
+- [CLI help implementation](src/bloodcat/cli/cli_help.blood): Canonical public help text.
+- [Command dispatch](src/bloodcat/cli/cli_dispatch.blood): Primary and internal command names.
+- [Architecture](docs/ARCHITECTURE.md): Blood policy, Go bridge, protocol compatibility, SDK and platform layout.
+- [Build tags](docs/BUILD-TAGS.md): Entry points and isolated/release profiles.
+- [Validation](docs/VALIDATION.md): Baseline test evidence and platform limitations; consult release notes for 0.0.4.
+- [Source statistics](docs/source-stats.json): Measured Blood and adapter composition.
+
+## For agents and contributors
+
+- [AGENTS.md](AGENTS.md): Operating principles, development commands, test strategy and safety boundaries.
+- [CONTRIBUTING.md](CONTRIBUTING.md): Contribution process and repository conventions.
+- [Security policy](SECURITY.md): Reporting and handling vulnerabilities.
+- [Release process](RELEASING.md): Packaging, checksums and authorization requirements.
+- [Changelog](CHANGELOG.md): Version history.
+- [License](LICENSE): Original and downstream license obligations.
+
+## Optional
+
+- [Upstream Blood language](https://github.com/anomalyco/blood): Compiler and language documentation.
+- [Tailcat reference](https://github.com/tailscale/tailcat/tree/v0.8.0): Compatibility baseline.
+- [BloodDesk upstream](https://github.com/Dafenxz0/blooddesk/tree/v3.4.2): Pinned visual companion source; upstream standalone features are not necessarily enabled here.

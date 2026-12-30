@@ -67,6 +67,7 @@ Use `bloodcat help <command>` for arguments. On Windows invoke `.loodcat.exe` f
 - [Architecture and compatibility](docs/ARCHITECTURE.md)
 - [Validation and platform status](docs/VALIDATION.md)
 - [Contributor guidelines](CONTRIBUTING.md) and [agent guidance](AGENTS.md)
+- [LLM-friendly command reference](llms.txt): complete public command catalog and links for agents
 - [Security policy](SECURITY.md)
 - [Release process](RELEASING.md)
 - [Publication baseline](docs/BASELINE.md)
