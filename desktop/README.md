@@ -12,3 +12,10 @@ Abra Bloodcat-GUI.exe. Nenhuma conexão inicia automaticamente.
 - Preserve a privacidade dos endereços de pareamento e das chaves.
 
 Validação de desenvolvimento: referência congelada, testes Blood, regressões diferenciais e interoperabilidade de rede local isolada. Apple: equivalências estruturais e API nativa; hardware/SDK macOS/iOS não disponível nesta estação. A conexão externa entre dois dispositivos reais precisa ser exercitada pelo usuário; os testes não a iniciaram.
+## YOLO In (experimental)
+
+- No computador anfitrião, selecione YOLO In - Gerar e autorize a sessão. Compartilhe o código somente com a pessoa autorizada.
+- No segundo computador, cole o convite e selecione YOLO In - Entrar. O terminal remoto utiliza os privilégios atuais do anfitrião; não eleva automaticamente.
+- O convite vale 15 minutos para novas conexões; a conexão já autenticada não tem prazo fixo. Parar ou fechar a janela encerra o acesso.
+- Recursos originais continuam nos botões normais. Não há abertura automática de todas as portas, acesso silencioso, controle de tela ou seletor de agente.
+- A conexão entre dois computadores Windows reais ainda precisa ser testada.

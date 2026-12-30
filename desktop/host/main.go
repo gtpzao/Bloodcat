@@ -16,9 +16,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -26,6 +28,7 @@ type request struct {
 	Op                          string
 	Args                        []string
 	InputFile, OutputFile, Text string
+	sshAuthUntil                int64
 }
 type runner struct {
 	mu                sync.Mutex
@@ -39,6 +42,7 @@ type runner struct {
 	temp, addr        string
 	out               io.Closer
 	in                io.Closer
+	yolo              *yoloState
 }
 
 var control = struct {
@@ -83,6 +87,11 @@ func (r *runner) cleanup() {
 	if r.out != nil {
 		_ = r.out.Close()
 	}
+	if r.yolo != nil && r.yolo.timer != nil {
+		r.yolo.timer.Stop()
+	}
+	r.addr = ""
+	removeYoloFiles(r.temp)
 	if r.temp != "" {
 		_ = os.Remove(filepath.Join(r.temp, "address.txt"))
 		_ = os.Remove(r.temp)
@@ -91,12 +100,37 @@ func (r *runner) cleanup() {
 func (r *runner) poll() map[string]any {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.addr == "" {
+	expired := r.yolo != nil && r.yolo.mode == "host" && !r.yolo.deadline.After(time.Now())
+	if expired {
+		r.addr = ""
+		r.yolo.invitation = nil
+	}
+	if !expired && r.addr == "" && !r.done && (r.yolo == nil || r.yolo.mode == "host") {
 		if b, e := os.ReadFile(filepath.Join(r.temp, "address.txt")); e == nil && len(b) < 65536 {
-			r.addr = strings.TrimSpace(string(b))
+			raw := strings.TrimSpace(string(b))
+			if r.yolo != nil && r.yolo.mode == "host" {
+				if r.yolo.invitation != nil {
+					r.yolo.invitation.Address = raw
+					r.yolo.rawAddress = raw
+					if code, err := encodeYolo(r.yolo.invitation); err == nil {
+						r.addr = code
+						r.yolo.invitation = nil
+					}
+				}
+			} else {
+				r.addr = raw
+			}
 		}
 	}
-	m := map[string]any{"running": !r.done, "exit_code": r.code, "output": string(r.log), "address": r.addr}
+	output := string(r.log)
+	mode := ""
+	if r.yolo != nil {
+		mode = r.yolo.mode
+		if r.yolo.rawAddress != "" {
+			output = strings.ReplaceAll(output, r.yolo.rawAddress, "[endereço privado YOLO In]")
+		}
+	}
+	m := map[string]any{"running": !r.done, "exit_code": r.code, "output": output, "address": r.addr, "yolo_mode": mode, "invite_expired": expired}
 	r.log = nil
 	return m
 }
@@ -123,7 +157,8 @@ func openJob(cmd *exec.Cmd) (windows.Handle, error) {
 	}
 	return job, nil
 }
-func start(q request) (*runner, error) {
+func start(q request) (*runner, error) { return startAt(q, "") }
+func startAt(q request, root string) (*runner, error) {
 	if len(q.Args) < 1 || len(q.Args) > 128 {
 		return nil, fmt.Errorf("invalid command")
 	}
@@ -140,7 +175,9 @@ func start(q request) (*runner, error) {
 	if _, e = os.Stat(program); e != nil {
 		return nil, fmt.Errorf("bloodcat.exe not found beside GUI")
 	}
-	root, e := os.MkdirTemp("", "bloodcat-gui-")
+	if root == "" {
+		root, e = os.MkdirTemp("", "bloodcat-gui-")
+	}
 	if e != nil {
 		return nil, e
 	}
@@ -156,6 +193,9 @@ func start(q request) (*runner, error) {
 	cmd.Dir = filepath.Dir(exe)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
 	cmd.Env = append(os.Environ(), "TAILCAT_ADDR_FILE="+filepath.Join(root, "address.txt"))
+	if q.sshAuthUntil > 0 {
+		cmd.Env = append(cmd.Env, "BLOODCAT_YOLO_SSH_AUTH_UNTIL="+strconv.FormatInt(q.sshAuthUntil, 10))
+	}
 	cmd.Stderr = r
 	cmd.Stdout = r
 	if q.OutputFile != "" {
@@ -211,6 +251,13 @@ func start(q request) (*runner, error) {
 			r.log = append(r.log, []byte("\n"+e.Error()+"\n")...)
 		}
 		r.done = true
+		if r.yolo != nil {
+			if r.yolo.timer != nil {
+				r.yolo.timer.Stop()
+			}
+			r.addr = ""
+			removeYoloFiles(r.temp)
+		}
 		if r.out != nil {
 			_ = r.out.Close()
 			r.out = nil
@@ -230,6 +277,29 @@ func operate(q request) map[string]any {
 	defer control.Unlock()
 	r := control.r
 	switch q.Op {
+	case "yolo_generate", "yolo_connect":
+		if r != nil {
+			r.mu.Lock()
+			busy := !r.done
+			r.mu.Unlock()
+			if busy {
+				return errResult(fmt.Errorf("Encerre a sessão atual antes de iniciar YOLO In"))
+			}
+			r.cleanup()
+		}
+		var next *runner
+		var e error
+		if q.Op == "yolo_generate" {
+			next, e = generateYolo()
+		} else {
+			next, e = connectYolo(q.Text)
+		}
+		if e != nil {
+			control.r = nil
+			return errResult(e)
+		}
+		control.r = next
+		return next.poll()
 	case "start":
 		if r != nil {
 			r.mu.Lock()
@@ -253,8 +323,12 @@ func operate(q request) map[string]any {
 		}
 		return r.poll()
 	case "stop":
-		if r != nil && r.job != 0 {
-			_ = windows.TerminateJobObject(r.job, 1)
+		if r != nil {
+			r.mu.Lock()
+			if r.job != 0 {
+				_ = windows.TerminateJobObject(r.job, 1)
+			}
+			r.mu.Unlock()
 			r.finishInput()
 		}
 		return map[string]any{"ok": true}
@@ -283,9 +357,11 @@ func operate(q request) map[string]any {
 		return map[string]any{"ok": true}
 	case "shutdown":
 		if r != nil {
+			r.mu.Lock()
 			if r.job != 0 {
 				_ = windows.TerminateJobObject(r.job, 1)
 			}
+			r.mu.Unlock()
 			r.cleanup()
 		}
 		control.r = nil

@@ -1,6 +1,6 @@
 # Security
 
-The 0.0.2 pre-release contains dependency versions superseded by the subsequent security-hardening work. Until a new verified build is available, treat 0.0.2 as an experimental historical artifact; do not use it for sensitive workloads.
+The 0.0.2 pre-release contains dependency versions superseded by the subsequent security-hardening work. Use the updated 0.0.3 pre-release instead of 0.0.2 for security fixes. Both are experimental; do not use them for sensitive production workloads.
 
 Bloodcat is an initial experimental port, not a certified remote-access security product. Use only devices and services you own or have permission to access. Pairing addresses may contain secret material; treat them as credentials. Use explicit allowlists and SSH authorization, expose only required services, and avoid no-auth SSH on untrusted networks. Keep private keys out of logs and reports.
 
