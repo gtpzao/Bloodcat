@@ -14,6 +14,8 @@ import (
 	ssh "github.com/tailscale/gliderssh"
 	gossh "golang.org/x/crypto/ssh"
 	"net"
+	"os"
+	"strconv"
 	"sync"
 	"time"
 	"unsafe"
@@ -121,6 +123,15 @@ func (h *sshServerBridge) session(sess ssh.Session, kind string) {
 	}
 }
 
+// A temporary pairing authorization limits new authentication, not an established SSH connection.
+func sshInvitationOpen(raw string, now time.Time) bool {
+	if raw == "" {
+		return true
+	}
+	deadline, err := strconv.ParseInt(raw, 10, 64)
+	return err == nil && deadline > now.Unix()
+}
+
 //export bc_ssh_server_start
 func bc_ssh_server_start(in *C.uint8_t, n C.uint64_t) C.uint64_t {
 	if !runtimeEngineContext() || in == nil || n == 0 || n > maxInput {
@@ -155,6 +166,9 @@ func bc_ssh_server_start(in *C.uint8_t, n C.uint64_t) C.uint64_t {
 		srv.NoClientAuthHandler = func(ssh.Context) error { return nil }
 	} else {
 		srv.PublicKeyHandler = func(_ ssh.Context, k ssh.PublicKey) error {
+			if !sshInvitationOpen(os.Getenv("BLOODCAT_YOLO_SSH_AUTH_UNTIL"), time.Now()) {
+				return errors.New("SSH pairing invitation expired")
+			}
 			if keys[hex.EncodeToString(k.Marshal())] {
 				return nil
 			}

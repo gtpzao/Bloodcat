@@ -16,9 +16,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -26,6 +28,7 @@ type request struct {
 	Op                          string
 	Args                        []string
 	InputFile, OutputFile, Text string
+	sshAuthUntil                int64
 }
 type runner struct {
 	mu                sync.Mutex
@@ -97,7 +100,12 @@ func (r *runner) cleanup() {
 func (r *runner) poll() map[string]any {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.addr == "" && !r.done && (r.yolo == nil || r.yolo.mode == "host") {
+	expired := r.yolo != nil && r.yolo.mode == "host" && !r.yolo.deadline.After(time.Now())
+	if expired {
+		r.addr = ""
+		r.yolo.invitation = nil
+	}
+	if !expired && r.addr == "" && !r.done && (r.yolo == nil || r.yolo.mode == "host") {
 		if b, e := os.ReadFile(filepath.Join(r.temp, "address.txt")); e == nil && len(b) < 65536 {
 			raw := strings.TrimSpace(string(b))
 			if r.yolo != nil && r.yolo.mode == "host" {
@@ -122,7 +130,7 @@ func (r *runner) poll() map[string]any {
 			output = strings.ReplaceAll(output, r.yolo.rawAddress, "[endereço privado YOLO In]")
 		}
 	}
-	m := map[string]any{"running": !r.done, "exit_code": r.code, "output": output, "address": r.addr, "yolo_mode": mode}
+	m := map[string]any{"running": !r.done, "exit_code": r.code, "output": output, "address": r.addr, "yolo_mode": mode, "invite_expired": expired}
 	r.log = nil
 	return m
 }
@@ -185,6 +193,9 @@ func startAt(q request, root string) (*runner, error) {
 	cmd.Dir = filepath.Dir(exe)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
 	cmd.Env = append(os.Environ(), "TAILCAT_ADDR_FILE="+filepath.Join(root, "address.txt"))
+	if q.sshAuthUntil > 0 {
+		cmd.Env = append(cmd.Env, "BLOODCAT_YOLO_SSH_AUTH_UNTIL="+strconv.FormatInt(q.sshAuthUntil, 10))
+	}
 	cmd.Stderr = r
 	cmd.Stdout = r
 	if q.OutputFile != "" {

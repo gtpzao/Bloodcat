@@ -79,3 +79,11 @@ func TestYoloPrivateDirectory(t *testing.T) {
 		t.Fatal("credential not cleaned")
 	}
 }
+
+func TestYoloExpiredInvitationKeepsSession(t *testing.T) {
+	r := &runner{addr: "synthetic", yolo: &yoloState{mode: "host", deadline: time.Now().Add(-time.Second)}}
+	p := r.poll()
+	if p["running"] != true || p["invite_expired"] != true || p["address"] != "" {
+		t.Fatalf("unexpected expired invite state")
+	}
+}

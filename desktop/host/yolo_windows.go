@@ -200,7 +200,7 @@ func generateYolo() (*runner, error) {
 	}
 	deadline := time.Now().Add(yoloLifetime)
 	// Authenticated SSH + SFTP and performance; other services remain explicit. No persistent key, no no-auth SSH, no public Internet listener.
-	q := request{Op: "start", Args: []string{"serve", "--key=new", "--full-address", "--allow=" + nodePublic, "--ssh-authorized-keys=" + authPath, "ssh,perf"}}
+	q := request{Op: "start", sshAuthUntil: deadline.Unix(), Args: []string{"serve", "--key=new", "--full-address", "--allow=" + nodePublic, "--ssh-authorized-keys=" + authPath, "ssh"}}
 	r, e := startAt(q, root)
 	if e != nil {
 		return nil, e
@@ -262,13 +262,5 @@ func (r *runner) attachYolo(y *yoloState) {
 		removeYoloFiles(r.temp)
 		return
 	}
-	y.timer = time.AfterFunc(time.Until(y.deadline), func() {
-		r.mu.Lock()
-		if !r.done && r.job != 0 {
-			_ = windows.TerminateJobObject(r.job, 1)
-			r.log = append(r.log, []byte("\nYOLO In: sessão expirada.\n")...)
-		}
-		r.mu.Unlock()
-		r.finishInput()
-	})
+	// Established connections remain active until stopped; the native SSH server denies new authentication after deadline.
 }
