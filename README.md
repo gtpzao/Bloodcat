@@ -35,6 +35,10 @@ Download the Windows x64 portable archive from [v0.0.2 Releases](https://github.
 
 No connection starts automatically. Only share a pairing address with an intended, authorized peer. The address can contain secret key material.
 
+## YOLO In (development preview)
+
+An opt-in, temporary authenticated session for Windows. See [YOLO In](docs/YOLO-IN.md) for pairing, scope and validation status. Not included in v0.0.2.
+
 ## CLI quick start
 
 In a terminal in the extracted directory:
