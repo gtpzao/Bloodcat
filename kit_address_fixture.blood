@@ -1,0 +1,11 @@
+// Original Kit address failure classification; caller invokes only in isolated loopback namespace.
+namespace bloodcat
+pub fn kit_address_fixture(v:std.json.Value)->str needs {CborBridge,CryptoDependency,HTTPBytesDependency,DerpJSONDependency,BoundedIO,NetcheckDependency,TimerDependency,std.tasks.Tasks}{
+ let cache=DerpCache.new();let r=CapiRegistry.new();let t=r.new_token_at(5000000000i64,TimerDependency.now_ns());let o=std.json.object()
+ let .Some(a)=kit_address(w_text(v,"address")) else{CapiRegistry.dispose(move r);DerpCache.close(move cache);return "null"}
+ let result=kit_resolve_address(r,t.handle,a,w_text(v,"url"),.None,cache)
+ if result is .Ready{address}{o.push("ready",.Bool{value:true});o.push("same",.Bool{value:address.raw==a.raw});o.push("kind",.Str{value:"ready"})}
+ else if result is .Invalid{error}{o.push("ready",.Bool{value:false});o.push("same",.Bool{value:false});o.push("kind",.Str{value:if error is .InvalidAddress{..}{"invalid_address"}else if error is .Internal{..}{"internal"}else{"other"}})}
+ let _=r.close_idle_tree(t.handle);CapiRegistry.dispose(move r);DerpCache.close(move cache);std.json.encode(o.finish())
+}
+

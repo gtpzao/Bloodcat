@@ -1,0 +1,70 @@
+// Test lazy public client port APIs with an actual encoded Addr. Original Go
+// server is the independent oracle, and all network activity stays isolated.
+namespace bloodcat
+priv fn client_fixture_echo(h:u64,payload:Vec<u8>,udp:bool)->bool needs {NativeConnIO,ConnectionDependency,EngineEndpointStatusDependency,EngineDiscoDependency,DiscoSealDependency,NetParseDependency,std.tasks.Tasks}{
+ let _=NativeConnIO.deadline(h,0,2000000000)
+ let wrote=native_conn_write(h,payload)
+ let got:Vec<u8>=[]
+ let ok=wrote.status==0&&wrote.count==payload.len().to_i64()
+ if ok{
+  while got.len()<payload.len(){
+   let buf:Vec<u8>=Vec.filled(if udp{1232}else{payload.len()-got.len()},0u8)
+   let read=native_conn_read(h,mut buf)
+   if read.status!=0||read.count<=0{ok=false;break}
+   for i in 0..read.count.to_u64(){got.push(buf.get(i)??0)}
+   if udp{break}
+  }
+ }
+ let _=ConnectionDependency.close(h)
+ if !ok||got.len()!=payload.len(){return false}
+ for i in 0..payload.len(){if (got.get(i)??0)!=(payload.get(i)??0){return false}}
+ true
+}
+pub fn native_client_runtime_case(v:std.json.Value)->str needs {IdentityDependency,CryptoDependency,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,EngineTransportDependency,DERPQueueDependency,BroadcastLatchDependency,CborBridge,HTTPBytesDependency,DerpJSONDependency,BoundedIO,NetcheckDependency,PeerCallbacksDependency,NetworkMapDependency,TimerDependency,ContextStatusDependency,EngineContextDial,NativeConnIO,ConnectionDependency,EngineEndpointStatusDependency,EngineDiscoDependency,DiscoSealDependency,NetParseDependency,std.tasks.Tasks}{
+ let cache=DerpCache.new()
+ let out=native_client_runtime_case_with_cache(v,cache)
+ DerpCache.close(move cache);out
+}
+priv fn native_client_runtime_case_with_cache(v:std.json.Value,cache:DerpCache)->str needs {IdentityDependency,CryptoDependency,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,EngineTransportDependency,DERPQueueDependency,BroadcastLatchDependency,CborBridge,HTTPBytesDependency,DerpJSONDependency,BoundedIO,NetcheckDependency,PeerCallbacksDependency,NetworkMapDependency,TimerDependency,ContextStatusDependency,EngineContextDial,NativeConnIO,ConnectionDependency,EngineEndpointStatusDependency,EngineDiscoDependency,DiscoSealDependency,NetParseDependency,std.tasks.Tasks}{
+ provide {DerpStore.Memory(cache)}{
+  let cfg=NativeClientConfig {server:w_text(v,"address"),configured_key:NodePrivate.from_raw32(disco_json_bytes(v.get("key")??.Null)),derp_url:w_text(v,"derp_url"),provided_map:.None}
+  let c=NativeClientRuntime.new(cfg)
+  let before=c.derp_region() is .None&&c.handle()==0
+  let k1=c.public_key();let k2=c.public_key()
+  let stable=false;let key_text=""
+  if k1 is .Some(a){if k2 is .Some(b){stable=a.equal(b);key_text=a.text()}}
+  let first_error="";let retry_handle=0u64;let failure_region_none=false
+  if w_bool(v,"retry_cancelled"){let cancelled=BoundedIO.context_new();let _=BoundedIO.context_cancel(cancelled);first_error=c.ensure_started(cancelled);retry_handle=c.handle();failure_region_none=c.derp_region() is .None;let _=BoundedIO.context_close(cancelled)}
+  let timeout=w_int(v,"timeout_ms").to_u64();let ctx=BoundedIO.context_timeout(0,if timeout==0||timeout>10000{3000}else{timeout})
+  let worker_ok=false;if w_bool(v,"worker_probe"){let started=c.ensure_started(ctx);if started==""{worker_ok=c.two_pings_worker_fixture(ctx)}}
+  let tcp=w_int(v,"tcp_port").to_u16();let udp=w_int(v,"udp_port").to_u16()
+  let error="";let tcp_echo=false;let udp_echo=false
+  if tcp!=0{
+   let r=c.dial_port(ctx,false,tcp)
+   if r is .Opened {handle}{tcp_echo=client_fixture_echo(handle,disco_json_bytes(v.get("payload")??.Null),false)}
+   else if r is .Invalid {error:e}{error=e.clone()}
+  }
+  let h1=c.handle()
+  if error==""&&udp!=0{
+   let r=c.dial_port(ctx,true,udp)
+   if r is .Opened {handle}{udp_echo=client_fixture_echo(handle,disco_json_bytes(v.get("udp_payload")??.Null),true)}
+   else if r is .Invalid {error:e}{error=e.clone()}
+  }
+  let h2=c.handle();let ack=c.acknowledged();let has_region=c.derp_region() is .Some(_)
+  let ping_repeat=false;if ack&&error==""{let r=c.ping(ctx);if r is .Ok {latency_ns}{ping_repeat=latency_ns>=0&&latency_ns<1000000000}}
+  let peers=0i64;let endpoint_status=false;let endpoint_count=0i64
+  if ack&&error==""&&h2!=0{peers=status_peer_count(h2);if EngineEndpointStatusDependency.bind(h2)==0{if engine_endpoint_next(h2,0,1000) is .Some(ev){endpoint_status=ev.valid;endpoint_count=ev.endpoints.len().to_i64()};let _=EngineEndpointStatusDependency.close(h2)}}
+  let advertised=0i64;let disco_ok=false;let direct=false;let relay=0i64
+  if ack&&error==""&&w_bool(v,"disco_probe"){advertised=c.advertise_current_test_endpoints();let probe_ctx=BoundedIO.context_timeout(0,3000);let probe=c.disco_ping(probe_ctx);let _=BoundedIO.context_close(probe_ctx);let result=probe.get("result")??.Null;disco_ok=w_text(probe,"error")==""&&!(result is .Null);direct=w_text(result,"Endpoint")!="";relay=w_int(result,"DERPRegionID")}
+  let worker_stats=c.worker_stats()
+  let _=BoundedIO.context_close(ctx)
+  c.close();c.close();let closed=c.handle()==0&&(h2==0||SystemDependency.step(h2,10)== -1)
+  NativeClientRuntime.dispose(move c)
+  let o=std.json.object();o.push("before",.Bool {value:before});o.push("stable_key",.Bool {value:stable});o.push("key",.Str {value:key_text.clone()});o.push("error",.Str {value:error.clone()});o.push("tcp_echo",.Bool {value:tcp_echo});o.push("udp_echo",.Bool {value:udp_echo});o.push("acked",.Bool {value:ack});o.push("region",.Bool {value:has_region});o.push("same_handle",.Bool {value:h1!=0&&h1==h2});o.push("first_error",.Str {value:first_error.clone()});o.push("retry_same_handle",.Bool {value:retry_handle!=0&&retry_handle==h1});o.push("failure_region_none",.Bool {value:failure_region_none});o.push("repeat",.Bool {value:ping_repeat});o.push("status_peers",w_json_int(peers));o.push("endpoint_status",.Bool {value:endpoint_status});o.push("endpoint_count",w_json_int(endpoint_count));o.push("worker_ok",.Bool {value:worker_ok});o.push("worker_acks",w_json_int(worker_stats.acks));o.push("worker_ads",w_json_int(worker_stats.ads));o.push("worker_ep",w_json_int(worker_stats.endpoints.to_i64()));o.push("advertised",w_json_int(advertised));o.push("disco_ok",.Bool {value:disco_ok});o.push("direct",.Bool {value:direct});o.push("relay",w_json_int(relay));o.push("closed",.Bool {value:closed});std.json.encode(o.finish())
+ }
+}
+
+
+
+
+

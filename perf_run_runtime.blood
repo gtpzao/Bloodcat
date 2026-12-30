@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Performance protocol control lifecycle, stream setup, data pumps and reports.
+namespace bloodcat
+pub fn perf_simple_message(kind:str)->PerfMessage{PerfMessage{kind:kind.clone(),params:.None,id:"",stream:0,error:"",t:0,stats:.None}}
+pub fn perf_runtime_openers(t:PerfRuntimeTest)->str needs {NativeConnIO}{
+ for i in 0..t.params.streams.to_u64(){
+  let .Some(s)=t.stream(i.to_i64()) else{return "missing UDP stream"}
+  let b=perf_header_encode(PerfUDPHeader{id:t.id.clone(),stream:i.to_u16(),flags:1,seq:0,send_time:0})??[]
+  let w=native_conn_write(s.handle,b);if w.count!=32||w.status!=0{return "stream $i: opening UDP flow failed"}
+ }; ""
+}
+pub fn perf_runtime_ready(t:PerfRuntimeTest)->str needs {NativeConnIO,TimerDependency,std.tasks.Tasks}{
+ let end=TimerDependency.now_ns()+PERF_HANDSHAKE_NS;let next=0i64
+ while true{
+  let q=t.snapshot();if q.ended{return q.error}
+  if t.server&&q.attached==t.params.streams{return t.control.send(perf_simple_message("ready"))}
+  if !t.server&&q.ready{return ""}
+  let now=TimerDependency.now_ns();if now>=end{if t.server{return "timed out waiting for the client's streams to connect"}else{return "timed out waiting for the server to be ready"}}
+  if !t.server&&t.params.proto=="udp"&&now>=next{let e=perf_runtime_openers(t);if e!=""{return e};next=now+PERF_OPENER_INTERVAL_NS}
+  perf_wait_ns(1000000)
+ }; ""
+}
+pub fn perf_runtime_senders(t:PerfRuntimeTest,start:i64)->Option<PerfStats> needs {NativeConnIO,TimerDependency,std.sys.Clock,ConnectionDependency,std.tasks.Tasks}{
+ std.tasks.parallel_for(t.params.streams.to_u64(),|i:u64|{perf_stream_send(t,i.to_i64(),start)})
+ let q=t.snapshot();if q.ended{return .None}
+ let stats=PerfStats{bytes:q.send_bytes,datagrams:q.send_datagrams,duration:TimerDependency.now_ns()-start,intervals:t.intervals(true),reordered:0,jitter:0}
+ for i in 0..t.params.streams.to_u64(){if !perf_stream_end(t,i.to_i64()){t.finish("stream $i: ending failed");return .None}}
+ let msg=perf_simple_message("done");msg.stats=.Some(perf_strip_intervals(stats));let e=t.control.send(msg)
+ if e!=""{t.finish("sending done: $e");return .None};.Some(stats)
+}
+pub fn perf_runtime_receivers(t:PerfRuntimeTest)->Option<PerfStats> needs {NativeConnIO,TimerDependency,std.sys.Clock,ConnectionDependency,std.tasks.Tasks}{
+ let initial:Vec<PerfStreamMeasure>=[];let measures=std.sync.Mutex.new(move initial)
+ std.tasks.parallel_for(t.params.streams.to_u64(),|i:u64|{let m=perf_stream_receive(t,i.to_i64());measures.with(|mut v:Vec<PerfStreamMeasure>|{v.push(m);()})})
+ let values=std.sync.Mutex.into_inner(move measures);let q=t.snapshot();if q.ended{return .None}
+ let first=0i64;let last=0i64;let reordered=0i64;let jitter=0.0
+ for m in values{if m.first!=0&&(first==0||m.first<first){first=m.first};if m.last>last{last=m.last};reordered+=m.reordered;jitter+=m.jitter}
+ let stats=PerfStats{bytes:q.recv_bytes,datagrams:q.recv_datagrams,duration:if first==0{0}else{last-first},intervals:t.intervals(false),reordered:reordered,jitter:if t.params.proto=="udp"{(jitter/t.params.streams.to_f64()).to_i64()}else{0}}
+ let msg=perf_simple_message("result");msg.stats=.Some(perf_strip_intervals(stats));let e=t.control.send(msg)
+ if e!=""{t.finish("sending result: $e");return .None};.Some(stats)
+}
+pub fn perf_runtime_grace(t:PerfRuntimeTest) needs {NativeConnIO,TimerDependency,std.tasks.Tasks}{
+ while true{let q=t.snapshot();if q.ended{return};if q.peer_done{break};perf_wait_ns(1000000)}
+ let grace=if t.params.proto=="udp"{PERF_UDP_GRACE_NS}else{PERF_TCP_GRACE_NS}
+ for i in 0..t.params.streams.to_u64(){if t.stream(i.to_i64()) is .Some(s){let _=NativeConnIO.deadline(s.handle,1,grace)}}
+}
+pub fn perf_runtime_reports(t:PerfRuntimeTest) needs {TimerDependency,ConnectionDependency,std.tasks.Tasks}{
+ let end=TimerDependency.now_ns()+PERF_REPORT_NS
+ while !t.snapshot().ended&&!t.reported(){
+  if TimerDependency.now_ns()>=end{let q=t.snapshot();if perf_receives(t.params.direction,t.server)&&!q.peer_done{t.finish("timed out waiting for the peer's sender report")}else{t.finish("timed out waiting for the peer's receiver report")};return}
+  perf_wait_ns(1000000)
+ }
+}
+pub struct PerfRuntimeResult{pub params:PerfParams,pub sent:Option<PerfStats>,pub received:Option<PerfStats>,pub peer:PerfRuntimePeerReports,pub error:str}
+pub fn perf_runtime_run(t:PerfRuntimeTest)->PerfRuntimeResult needs {NativeConnIO,NetParseDependency,TimerDependency,std.sys.Clock,ConnectionDependency,std.tasks.Tasks,std.sys.Stdio}{
+ scope(max_concurrency=8){
+  let reader=fork{t.read_control()}
+  let grace=fork{perf_runtime_grace(t)}
+  let ready=perf_runtime_ready(t)
+  let sent:Option<PerfStats>=.None;let received:Option<PerfStats>=.None
+  if ready!=""{t.finish(ready)}
+  else if !t.snapshot().ended{
+   let start=TimerDependency.now_ns();t.set_measuring(true);let sampler=fork{perf_runtime_sample(t,start)}
+   if perf_sends(t.params.direction,t.server)&&perf_receives(t.params.direction,t.server){
+    let sender=fork{perf_runtime_senders(t,start)};received=perf_runtime_receivers(t);sent=std.tasks.Task.join_ok(move sender)
+   }else if perf_sends(t.params.direction,t.server){sent=perf_runtime_senders(t,start)}else if perf_receives(t.params.direction,t.server){received=perf_runtime_receivers(t)}
+   t.set_measuring(false);std.tasks.Task.join_ok(move sampler);perf_runtime_reports(t);t.finish("")
+  }
+  std.tasks.Task.join_ok(move reader);std.tasks.Task.join_ok(move grace)
+  PerfRuntimeResult{params:t.params.clone(),sent:move sent,received:move received,peer:t.peer_reports(),error:t.snapshot().error}
+ }
+}
+
+
+
+pub fn perf_runtime_report(p:PerfParams,run:PerfRuntimeResult,server:bool)->PerfReportResult{
+ let r=run.peer.rtt;let json:Option<std.json.Value>=.None
+ if !server&&r.count>0{let o=std.json.object();o.push("min",std.json.Value.from_i64(r.min));o.push("max",std.json.Value.from_i64(r.max));o.push("avg",std.json.Value.from_i64(r.avg));o.push("count",std.json.Value.from_i64(r.count));json=.Some(o.finish())}
+ PerfReportResult{params:p.clone(),client_sent:if server{run.peer.sent.clone()}else{run.sent.clone()},server_received:if server{run.received.clone()}else{run.peer.received.clone()},server_sent:if server{run.sent.clone()}else{run.peer.sent.clone()},client_received:if server{run.peer.received.clone()}else{run.received.clone()},rtt:move json}
+}
+
+
+pub fn perf_runtime_sample(t:PerfRuntimeTest,start:i64) needs {NativeConnIO,TimerDependency,std.sys.Clock,NetParseDependency,std.sys.Stdio,std.tasks.Tasks}{
+ let interval=t.params.interval;let next=if interval>0{start+interval}else{0};let ping_at=start+PERF_RTT_INTERVAL_NS
+ let sent=PerfInterval{bytes:0,datagrams:0};let recv=PerfInterval{bytes:0,datagrams:0}
+ while t.measuring(){
+  let now=TimerDependency.now_ns()
+  if interval>0&&now>=next{
+   let q=t.snapshot();let s=PerfInterval{bytes:q.send_bytes-sent.bytes,datagrams:q.send_datagrams-sent.datagrams};let r=PerfInterval{bytes:q.recv_bytes-recv.bytes,datagrams:q.recv_datagrams-recv.datagrams};t.add_intervals(s,r);if !t.server&&t.progress(){let line=perf_progress(t.params,now-start,s.bytes,r.bytes,t.last_rtt());std.sys.Stdio.write_out("$line\n")??()}
+   sent=PerfInterval{bytes:q.send_bytes,datagrams:q.send_datagrams};recv=PerfInterval{bytes:q.recv_bytes,datagrams:q.recv_datagrams};next+=interval
+  }
+  if !t.server&&now>=ping_at{let m=perf_simple_message("ping");m.t=std.time.wall_ns();let _=t.control.send(m);ping_at+=PERF_RTT_INTERVAL_NS}
+  perf_wait_ns(10000000)
+ }
+}
+

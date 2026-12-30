@@ -1,0 +1,42 @@
+// SPDX-License-Identifier: BSD-3-Clause
+namespace bloodcat
+priv struct PerfServerEntry{pub id:str,pub streams:Vec<PerfAttachedStream>,pub claimed:Vec<bool>}
+pub struct PerfServerRegistry{priv active:std.sync.Mutex<PerfServerEntry>}
+pub fn PerfServerRegistry.new()->PerfServerRegistry{PerfServerRegistry{active:std.sync.Mutex.new(PerfServerEntry{id:"",streams:[],claimed:[]})}}
+pub fn PerfServerRegistry.register(r:PerfServerRegistry,id:str,count:i64)->bool{
+ if count<=0||count>65535||id.len()!=16{return false}
+ r.active.with(|mut e:PerfServerEntry|->bool{
+  if e.id!=""{return false}
+  e.id=id.clone();e.streams=[];e.claimed=[]
+  for i in 0..count.to_u64(){e.streams.push(PerfAttachedStream{handle:0,pending:[]});e.claimed.push(false)};true
+ })
+}
+pub fn PerfServerRegistry.attach(r:PerfServerRegistry,id:str,index:i64,h:u64,pending:Vec<u8>)->str{
+ if index<0||h==0{return "invalid stream"}
+ r.active.with(|mut e:PerfServerEntry|->str{
+  if e.id!=id||e.id==""{return "unknown test"};let i=index.to_u64()
+  if i>=e.streams.len(){return "stream index $index out of range"}
+  let old=e.streams.get(i)??PerfAttachedStream{handle:0,pending:[]};if old.handle!=0{return "stream already attached"}
+  e.streams[i]=PerfAttachedStream{handle:h,pending:pending.clone()};""
+ })
+}
+pub fn PerfServerRegistry.claim(r:PerfServerRegistry,id:str,index:u64)->Option<PerfAttachedStream>{
+ r.active.with(|mut e:PerfServerEntry|->Option<PerfAttachedStream>{
+  if e.id!=id||e.id==""||index>=e.streams.len()||(e.claimed.get(index)??true){return .None}
+  let s=e.streams.get(index)??PerfAttachedStream{handle:0,pending:[]};if s.handle==0{return .None};e.claimed[index]=true;.Some(s)
+ })
+}
+pub fn PerfServerRegistry.is_active(r:PerfServerRegistry,id:str)->bool{r.active.with(|mut e:PerfServerEntry|->bool{e.id!=""&&e.id==id})}
+pub fn PerfServerRegistry.unregister(r:PerfServerRegistry,id:str) needs {ConnectionDependency}{
+ let close=r.active.with(|mut e:PerfServerEntry|->Vec<u64>{
+  if e.id!=id||e.id==""{return []}
+  let out:Vec<u64>=[];for i in 0..e.streams.len(){let s=e.streams.get(i)??PerfAttachedStream{handle:0,pending:[]};if s.handle!=0&&!(e.claimed.get(i)??false){out.push(s.handle)}};e.id="";e.streams=[];e.claimed=[];out
+ });for h in close{let _=ConnectionDependency.close(h)}
+}
+pub fn PerfServerRegistry.dispose(move r:PerfServerRegistry){let _=std.sync.Mutex.into_inner(move r.active)}
+pub fn perf_server_attach_loop(r:PerfServerRegistry,t:PerfRuntimeTest) needs {TimerDependency,std.tasks.Tasks}{
+ let id=std.text.to_hex(t.id);while !t.snapshot().ended{
+  for i in 0..t.params.streams.to_u64(){if r.claim(id,i) is .Some(s){let _=t.attach(i.to_i64(),s.handle,s.pending)}}
+  if t.snapshot().attached==t.params.streams{return};perf_wait_ns(1000000)
+ }
+}

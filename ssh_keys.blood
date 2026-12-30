@@ -1,0 +1,66 @@
+// Copyright (c) Tailscale Inc & contributors
+// SPDX-License-Identifier: BSD-3-Clause
+// Port of tailcat_ssh_keys.go: policy stays here, parsing in pinned x/crypto.
+namespace bloodcat
+extern service SSHKeyDependency {
+ fn parse_key(@ptr input:[u8],n:u64,@ptr mut output:[u8],cap:u64)->i64="bc_ssh_parse_key";
+}
+pub enum SSHAllowed {Ok {keys:Set<str>},Invalid {error:str}}
+pub enum SSHKeyHandler {Disabled,Enabled {keys:Set<str>},Invalid {error:str}}
+priv fn ssh_parse_line(line:str)->std.json.Value needs {SSHKeyDependency}{
+ let bytes=wire_request(line);let output:[u8;65536]=[0;65536]
+ let count=SSHKeyDependency.parse_key(bytes.view_of(),bytes.len(),mut output,65536)
+ if count<0{return .Null}
+ let raw:Vec<u8>=[];for i in 0..count.to_u64(){raw.push(output[i])}
+ let text=std.text.from_utf8(raw)??"null";std.json.decode<std.json.Value>(text)??.Null
+}
+pub fn parsed_ssh_authorized_keys(texts:Vec<str>)->SSHAllowed needs {SSHKeyDependency}{
+ let allowed:Set<str>=Set.new()
+ for ti in 0..texts.len(){
+  let text=texts.get(ti)??"";let lines=std.text.split(text,"\n")
+  for li in 0..lines.len(){
+   let line=ssh_trim_space(lines.get(li)??"")
+   if line==""||line.starts_with("#"){continue}
+   let result=ssh_parse_line(line);let err=w_text(result,"Error")
+   if result is .Null{return .Invalid {error:"authorized keys entry ${ti+1}, line ${li+1}: SSH parser boundary error"}}
+   if err!=""{return .Invalid {error:"authorized keys entry ${ti+1}, line ${li+1}: $err"}}
+   if w_bool(result,"Trailing"){return .Invalid {error:"authorized keys entry ${ti+1}, line ${li+1}: unexpected trailing data"}}
+   if w_int(result,"Options")!=0{return .Invalid {error:"authorized keys entry ${ti+1}, line ${li+1}: options are not supported"}}
+   let key=w_text(result,"Fingerprint");if key==""{return .Invalid {error:"authorized keys entry ${ti+1}, line ${li+1}: SSH parser boundary error"}}
+   allowed.insert(key)
+  }
+ }
+ if allowed.len()==0{return .Invalid {error:"no SSH public keys found"}}
+ .Ok {keys:move allowed}
+}
+pub fn validate_ssh_authorized_keys(texts:Vec<str>)->Option<str> needs {SSHKeyDependency}{
+ if parsed_ssh_authorized_keys(texts) is .Invalid {error}{.Some(error)}else{.None}
+}
+pub fn ssh_public_key_handler(texts:Option<Vec<str>>)->SSHKeyHandler needs {SSHKeyDependency}{
+ if texts is .Some(t){match parsed_ssh_authorized_keys(t){.Ok {keys}=>.Enabled {keys:move keys},.Invalid {error}=>.Invalid {error}}}else{.Disabled}
+}
+pub fn ssh_key_allowed(h:SSHKeyHandler,canonical_key:str)->bool{
+ if h is .Enabled {keys}{keys.contains(canonical_key)}else{false}
+}
+pub fn ssh_keys_case(v:std.json.Value)->str needs {SSHKeyDependency}{
+ let texts=file_strlist(v.get("texts")??.Null)
+ let o=std.json.object();let op=w_text(v,"op")
+ if op=="validate"{
+  let e=validate_ssh_authorized_keys(texts??[]);o.push("error",if e is .Some(s){.Str {value:s}}else{.Null});return std.json.encode(o.finish())
+ }
+ let h=ssh_public_key_handler(texts)
+ if h is .Disabled{o.push("state",.Str {value:"disabled"})}else if h is .Invalid {error}{o.push("state",.Str {value:"invalid"});o.push("error",.Str {value:error.clone()})}else{
+  o.push("state",.Str {value:"enabled"});let checks:Vec<bool>=[];let query=file_strlist(v.get("query")??.Null)??[]
+  for line in query{let d=ssh_parse_line(line);let canonical=w_text(d,"Fingerprint");checks.push(canonical!=""&&ssh_key_allowed(h,canonical))}
+  o.push("allowed",std.json.decode<std.json.Value>(std.json.encode(checks))??.Null)
+ }
+ std.json.encode(o.finish())
+}
+priv fn ssh_trim_space(s:str)->str{
+ let first=s.len();let last:u64=0;let at:u64=0
+ while at<s.len(){let d=std.text.decode_char_bounded(s,at,s.len());if !std.text.is_whitespace(d.c){if first==s.len(){first=at};last=at+d.len};at+=d.len}
+ if first==s.len(){""}else{s[first..last].clone()}
+}
+pub fn ssh_check_public_key(h:SSHKeyHandler,canonical_key:str)->Option<str>{
+ if h is .Enabled {keys}{if keys.contains(canonical_key){.None}else{.Some("SSH public key is not authorized")}}else if h is .Invalid {error}{.Some(error.clone())}else{.None}
+}

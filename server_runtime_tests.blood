@@ -1,0 +1,130 @@
+namespace bloodcat
+priv struct RuntimeTrace {priv events:std.sync.Mutex<Vec<str>>,priv failure:str,priv handle:std.sync.Mutex<u64>}
+priv fn RuntimeTrace.new(failure:str)->RuntimeTrace{RuntimeTrace {events:std.sync.Mutex.new([]),failure:failure.clone(),handle:std.sync.Mutex.new(0)}}
+priv fn RuntimeTrace.record(t:RuntimeTrace,event:str){t.events.with(|mut m:Vec<str>|{m.push(event.clone());()})}
+priv fn RuntimeTrace.result(t:RuntimeTrace)->str{t.events.with(|mut m:Vec<str>|->str{std.text.join(m,",")})}
+priv fn RuntimeTrace.dispose(move t:RuntimeTrace){let _=std.sync.Mutex.into_inner(move t.events);let _=std.sync.Mutex.into_inner(move t.handle)}
+priv layer ServerEngine.Fixture(trace:RuntimeTrace):ServerEngine needs {SystemDependency} {
+ fn initialize(plan:ServerStartPlan)->EngineAllocation{
+  trace.record("init")
+  if trace.failure=="init"{return .Invalid {error:"init failure"}};let .Ready {handle}=system_prepare_static() else{return .Invalid {error:"system initialization failed"}};trace.handle.with(|mut x:u64|{x=handle;()});.Ready {handle:handle,addr:"fd00::1"}
+ }
+ fn create_engine(handle:u64)->str{trace.record("engine");if trace.failure=="engine"{"engine failure"}else{""}}
+ fn new_netstack(handle:u64)->str{trace.record("netstack");if trace.failure=="netstack"{"netstack failure"}else{""}}
+ fn configure_netstack(handle:u64){trace.record("configure")}
+ fn start_tun(handle:u64){trace.record("tun")}
+ fn install_filter(handle:u64,plan:FilterPlan){
+  let tcp=0u64;let udp=0u64
+  for m in plan.matches{if m.proto==6{tcp=tcp+m.dsts.len()};if m.proto==17{udp=udp+m.dsts.len()}}
+  trace.record("filter:$tcp:$udp")
+ }
+ fn start_backend(handle:u64)->str{trace.record("start");if trace.failure=="start"{"backend failure"}else{""}}
+ fn close(handle:u64){system_close(handle);trace.record("close")}
+ fn tailcat_addr(handle:u64)->Option<str>{.None}
+ fn status(handle:u64)->std.json.Value{.Null}
+}
+priv fn runtime_config()->ServerStartConfig{
+ ServerStartConfig {started:false,udp_idle_ns:0,key:.None,psk:PresharedKey.zero(),disable_psk:true,hybrid:false,region_json:.Some("{\"RegionID\":1}"),region_id:1,derp_url:""}
+}
+priv fn runtime_filter_config()->ServerFilterConfig{
+ ServerFilterConfig {addr_prefix:"fd00::1/128",tcp_ports:.Some([]),udp_ports:.Some([]),tcp_listeners:[],udp_listeners:[],on_udp:false,tcp_forward:false,udp_forward:false}
+}
+priv fn runtime_check_failure(t:RuntimeTrace,cache:DerpCache,expected:str,trace_expected:str) needs {std.r#test.Asserts,IdentityDependency,CryptoDependency,DerpJSONDependency,HTTPBytesDependency,BoundedIO,NetcheckDependency,RendezvousDependency,NetParseDependency,SystemDependency}{
+ provide {ServerEngine.Fixture(t),DerpStore.Memory(cache)}{
+  let r=ServerRuntime.new()
+  let err=r.start(0,runtime_config(),runtime_filter_config(),true)
+  assert err==expected
+  r.close()
+  assert t.result()==trace_expected
+  ServerRuntime.dispose(move r)
+  assert t.result()==trace_expected
+  let h=t.handle.with(|mut h:u64|->u64{h});if h!=0{assert SystemDependency.step(h,10)== -1}
+ }
+}
+test "Server runtime startup failure closes resources only if allocated"{
+ provide {IdentityDependency,CryptoDependency,DerpJSONDependency,HTTPBytesDependency,BoundedIO,NetcheckDependency,RendezvousDependency,NetParseDependency,SystemDependency}{
+ let cache=DerpCache.new()
+ let init=RuntimeTrace.new("init");runtime_check_failure(init,cache,"init failure","init");RuntimeTrace.dispose(move init)
+ let engine=RuntimeTrace.new("engine");runtime_check_failure(engine,cache,"createEngine: engine failure","init,engine,close");RuntimeTrace.dispose(move engine)
+ let net=RuntimeTrace.new("netstack");runtime_check_failure(net,cache,"newNetstack: netstack failure","init,engine,netstack,close");RuntimeTrace.dispose(move net)
+ let start=RuntimeTrace.new("start");runtime_check_failure(start,cache,"backend failure","init,engine,netstack,configure,tun,filter:0:0,start,close");RuntimeTrace.dispose(move start)
+ DerpCache.close(move cache)
+ }
+}
+priv fn runtime_check_listen(t:RuntimeTrace,cache:DerpCache) needs {std.r#test.Asserts,IdentityDependency,CryptoDependency,DerpJSONDependency,HTTPBytesDependency,BoundedIO,NetcheckDependency,RendezvousDependency,NetParseDependency,SystemDependency}{
+ provide {ServerEngine.Fixture(t),DerpStore.Memory(cache)}{
+  let r=ServerRuntime.new();let cfg=runtime_config();let f=runtime_filter_config()
+  let nope=r.listen(0,cfg,f,"unix","bad",true);assert nope is .Invalid{..};assert t.result()==""
+  // Host validation follows successful implicit Start.
+  let badhost=r.listen(0,cfg,f,"tcp","[fd00::2]:80",true);assert badhost is .Invalid{..}
+  assert t.result()=="init,engine,netstack,configure,tun,filter:0:0,start"
+  assert r.start(0,cfg,f,true)=="tailcat: Server.Start called twice"
+  let h=t.handle.with(|mut h:u64|->u64{h});assert SystemDependency.step(h,10)==31
+  let a=r.listen(0,cfg,f,"tcp",":80",true);let b=r.listen(0,cfg,f,"udp","[::]:80",true)
+  assert a is .Opened{..}&&b is .Opened{..}
+  let dup=r.listen(0,cfg,f,"tcp6",":80",true);assert dup is .Invalid{..}
+  assert t.result()=="init,engine,netstack,configure,tun,filter:0:0,start,filter:1:0,filter:1:1"
+  if a is .Opened {binding:x}{assert r.close_listener(x,f)=="";assert r.close_listener(x,f)=="use of closed network connection"}else{assert false}
+  assert t.result()=="init,engine,netstack,configure,tun,filter:0:0,start,filter:1:0,filter:1:1,filter:0:1"
+  assert r.lookup("tcp",80) is .None&&r.lookup("udp",80) is .Some(_)
+  r.close();r.close();assert t.result()=="init,engine,netstack,configure,tun,filter:0:0,start,filter:1:0,filter:1:1,filter:0:1,close"
+  let closed_h=t.handle.with(|mut h:u64|->u64{h});assert SystemDependency.step(closed_h,10)== -1
+  assert r.lookup("udp",80) is .None
+  assert r.start(0,cfg,f,true)=="tailcat: Server.Start called twice"
+  ServerRuntime.dispose(move r)
+ }
+}
+test "Server runtime implicit listen start, filter updates and close ordering"{
+ provide {IdentityDependency,CryptoDependency,DerpJSONDependency,HTTPBytesDependency,BoundedIO,NetcheckDependency,RendezvousDependency,NetParseDependency,SystemDependency}{
+ let t=RuntimeTrace.new("");let cache=DerpCache.new();runtime_check_listen(t,cache);RuntimeTrace.dispose(move t);DerpCache.close(move cache)
+ }
+}
+
+
+
+
+
+
+
+priv fn live_store_test(trace:RuntimeTrace) needs {std.r#test.Asserts,IdentityDependency,CryptoDependency,CborBridge,NetParseDependency,DerpJSONDependency,DERPQueueDependency,EngineLifecycleDependency,SystemDependency,BroadcastLatchDependency,RendezvousDependency,TimerDependency,BoundedIO,EngineDrainDependency,std.tasks.Tasks,EngineConfigDependency,EngineTransportDependency,HTTPBytesDependency,NetcheckDependency,PeerCallbacksDependency,NetworkMapDependency,ContextStatusDependency,EngineDiscoDependency,EngineContextDial,ConnectionDependency,NativeConnIO,PipeFixture,FlowQueueDependency}{
+ provide {ServerEngine.Fixture(trace)}{
+   let store=CapiLiveStore.new();let p=store.new_server("{}");assert p.code==0&&p.handle!=0
+   let bad=store.new_client("{}");assert bad.code==CAPI_INVALID_ARGUMENT&&bad.handle==0
+   let .Some(k)=new_node_private() else{assert false;return};let .Some(pubkey)=k.public() else{assert false;return};let .Some(disco)=disco_public_for_node(k) else{assert false;return};let .Some(addr)=conn_info_addr(ConnInfo{server_public:pubkey,server_disco_public:disco,psk:Vec.filled(32,0u8),hybrid:false,regions:[],region_id:1}) else{assert false;return}
+   let cfg=std.json.object();cfg.push("address",.Str{value:addr});let c=store.new_client(std.json.encode(cfg.finish()));assert c.code==0&&c.handle!=p.handle
+   let .Some(peer)=NodePublic.from_raw32(Vec.filled(32,3u8)) else{assert false;return};let .Some(other)=NodePublic.from_raw32(Vec.filled(32,5u8)) else{assert false;return};assert store.admits_before_start(p.handle,peer)&&store.admits_before_start(p.handle,other);assert store.allow_before_start(p.handle,0,peer.text())==0;assert store.allow_before_start(p.handle,0,peer.text())==0;assert store.admits_before_start(p.handle,peer)&&!store.admits_before_start(p.handle,other);assert store.allow_before_start(p.handle,0,"invalid")==CAPI_INVALID_ARGUMENT;let cache=DerpCache.new();capi_live_diag_fixture(store,cache,c.handle);DerpCache.close(move cache);assert store.client_drain(c.handle,0)==CAPI_OK;let info=store.client_public(c.handle,0);assert info.code==0&&w_text(std.json.decode<std.json.Value>(info.text)??.Null,"public_key")!=""
+   capi_live_conn_fixture(store,c.handle);assert store.client_count()==1&&store.server_count()==1;assert store.close(c.handle)==0;assert store.client_public(c.handle,0).code==CAPI_CLOSED;assert store.close(c.handle)==CAPI_CLOSED;assert store.client_count()==0;assert store.close(p.handle)==0;assert store.server_count()==0;CapiLiveStore.dispose(move store)
+ }
+}
+test "C API live store creates unstarted resources and retires ownership"{
+ provide {IdentityDependency,CryptoDependency,CborBridge,NetParseDependency,DerpJSONDependency,DERPQueueDependency,EngineLifecycleDependency,SystemDependency,BroadcastLatchDependency,RendezvousDependency,TimerDependency,BoundedIO,EngineDrainDependency,std.tasks.Tasks=std.tasks.PoolTasks,EngineConfigDependency,EngineTransportDependency,HTTPBytesDependency,NetcheckDependency,PeerCallbacksDependency,NetworkMapDependency,ContextStatusDependency,EngineDiscoDependency,EngineContextDial,ConnectionDependency,NativeConnIO,PipeFixture,FlowQueueDependency}{let trace=RuntimeTrace.new("");live_store_test(trace);assert trace.result()=="";RuntimeTrace.dispose(move trace)}
+}priv fn capi_live_server_lifecycle(trace:RuntimeTrace,cache:DerpCache) needs {std.r#test.Asserts,IdentityDependency,CryptoDependency,CborBridge,NetParseDependency,DerpJSONDependency,DERPQueueDependency,EngineLifecycleDependency,SystemDependency,BroadcastLatchDependency,RendezvousDependency,TimerDependency,BoundedIO,EngineDrainDependency,std.tasks.Tasks,HTTPBytesDependency,NetcheckDependency,ContextStatusDependency,ConnectionDependency,NativeConnIO,PipeFixture,FlowQueueDependency}{
+ provide {ServerEngine.Fixture(trace),DerpStore.Memory(cache)}{
+  let store=CapiLiveStore.new();let h=store.new_server("{\"region\":{\"RegionID\":1}}");assert h.code==0;assert store.server_drain(h.handle,0)==0;assert store.server_info(h.handle,0).code==CAPI_INVALID_ARGUMENT;assert store.server_start(h.handle,0)==0;assert store.server_start(h.handle,0)==0
+  let l=store.server_listen(h.handle,0,8080,CAPI_TCP);assert l.code==0;let bad=store.server_listen(h.handle,0,8080,CAPI_TCP);assert bad.code!=0
+  let udp=store.server_listen(h.handle,0,8080,CAPI_UDP);assert udp.code==0;assert store.close(udp.handle)==0
+  let t=store.registry.new_token_at(10000000,TimerDependency.now_ns());assert store.listener_accept(l.handle,t.handle).code==CAPI_TIMEOUT;let _=store.close(t.handle)
+  let .Some(row)=store.listeners.with(|mut m:Map<u64,CapiLiveListener>|->Option<CapiLiveListener>{m.get_cloned(l.handle)}) else{assert false;return}
+  let ids:[u64;2]=[0,0];assert PipeFixture.pair(mut ids,2)==0
+  let accepted=scope(max_concurrency=2){let send=fork{row.binding.handle(ids[0])};let ac=store.listener_accept(l.handle,0);let ok=std.tasks.Task.join_ok(move send);assert ok;ac};assert accepted.code==0;assert store.close(l.handle)==0;assert store.registry.is_live(accepted.handle)
+  let got=scope(max_concurrency=2){let send=fork{let n=native_conn_write(ids[1],[6u8]);n.count==1&&n.status==0};let r=store.conn_io(accepted.handle,0,false,[],1);let ok=std.tasks.Task.join_ok(move send);ok&&r.code==0&&r.bytes==[6u8]};assert got
+  assert store.close(h.handle)==0;assert !store.registry.is_live(accepted.handle);let _=ConnectionDependency.close(ids[1]);CapiLiveStore.dispose(move store)
+ }
+}
+test "C API server starts idempotently listens accepts and retires children"{
+ provide {IdentityDependency,CryptoDependency,CborBridge,NetParseDependency,DerpJSONDependency,DERPQueueDependency,EngineLifecycleDependency,SystemDependency,BroadcastLatchDependency,RendezvousDependency,TimerDependency,BoundedIO,EngineDrainDependency,std.tasks.Tasks=std.tasks.PoolTasks,HTTPBytesDependency,NetcheckDependency,ContextStatusDependency,ConnectionDependency,NativeConnIO,PipeFixture,FlowQueueDependency}{let trace=RuntimeTrace.new("");let cache=DerpCache.new();capi_live_server_lifecycle(trace,cache);assert trace.result().contains("start");assert trace.result().ends_with("close");DerpCache.close(move cache);RuntimeTrace.dispose(move trace)}
+}
+
+priv fn capi_hot_token(h:u64)->(u64,Option<std.sync.Shared<CapiLiveStore>>) needs {TimerDependency}{
+ for i in 0..32{let got=capi_hot_store_ref(h);match move got{.Some(s)=>{let t=s.with(|v:CapiLiveStore|->u64{v.registry.new_token(-1).handle});return (t,.Some(move s))},.None=>{capi_pause()}}};(0,.None)
+}
+priv fn capi_hot_test_release(move val:Option<std.sync.Shared<CapiLiveStore>>) needs {TimerDependency,DERPQueueDependency,EngineLifecycleDependency,SystemDependency,BroadcastLatchDependency,RendezvousDependency,ServerEngine,ConnectionDependency,FlowQueueDependency}{match move val{.Some(s)=>{capi_hot_store_release(move s)},.None=>{()}}}
+priv fn capi_hot_test(trace:RuntimeTrace) needs {std.r#test.Asserts,TimerDependency,DERPQueueDependency,EngineLifecycleDependency,SystemDependency,BroadcastLatchDependency,RendezvousDependency,ConnectionDependency,FlowQueueDependency,std.tasks.Tasks}{
+ provide {ServerEngine.Fixture(trace)}{
+  let root=capi_hot_store_new();let h=match move root{.Ok(v)=>v,.Err(v)=>{capi_hot_store_release(move v);0u64}};assert h!=0
+  let refs=scope(max_concurrency=2){let first=fork{capi_hot_token(h)};let t=capi_hot_token(h);let other=std.tasks.Task.join_ok(move first);(t,other)};let (a,ares)=move refs.0;let (b,bres)=move refs.1;assert a!=0&&b!=0&&a!=b;capi_hot_test_release(move ares);capi_hot_test_release(move bres);assert capi_hot_store_drop(h);let stale=capi_hot_store_ref(h);match move stale{.Some(v)=>{capi_hot_store_release(move v);assert false},.None=>{()}}
+ }
+}
+test "C API opaque hot store persists and shares resources across calls"{
+ provide {TimerDependency,DERPQueueDependency,EngineLifecycleDependency,SystemDependency,BroadcastLatchDependency,RendezvousDependency,ConnectionDependency,FlowQueueDependency,std.tasks.Tasks=std.tasks.PoolTasks}{let trace=RuntimeTrace.new("");capi_hot_test(trace);RuntimeTrace.dispose(move trace)}
+}

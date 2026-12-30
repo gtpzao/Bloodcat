@@ -1,0 +1,5 @@
+// Native address policy reused in the browser. Only CBOR codec is an imported host primitive.
+namespace bloodcat_web
+@export("bc_web_addr") pub fn web_addr(input:Option<std.ffi.MutPtr<u8>>,n:u64,output:Option<std.ffi.MutPtr<u8>>,cap:u64)->i64{
+ provide {CborBridge,CryptoDependency,std.Unsafe}{let .Some(src)=input else{return -1};let .Some(dst)=output else{return -1};if n>1048576||cap>1048576{return -1};let raw:Vec<u8>=[];for i in 0..n{raw.push(src.read_at(i))};let v=std.json.decode<std.json.Value>(std.text.from_utf8(raw)??"null")??.Null;let result=addr_case(v);if result.len()>cap{return -2};for i in 0..result.len(){dst.write_at(i,result.byte(i))};result.len().to_i64()}
+}

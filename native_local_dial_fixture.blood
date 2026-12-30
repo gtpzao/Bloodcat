@@ -1,0 +1,39 @@
+namespace bloodcat
+pub fn native_local_dial_case(v:std.json.Value)->str needs {IdentityDependency,CryptoDependency,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,EngineTransportDependency,DERPQueueDependency,BroadcastLatchDependency,CborBridge,HTTPBytesDependency,DerpJSONDependency,BoundedIO,NetcheckDependency,PeerCallbacksDependency,NetworkMapDependency,TimerDependency,ContextStatusDependency,EngineLocalDialDependency,NetParseDependency,NativeConnIO,ConnectionDependency}{
+ let cache=DerpCache.new();let out=native_local_dial_cache(v,cache);DerpCache.close(move cache);out
+}
+priv fn native_dial_echo(r:ClientConnectionResult,payload:Vec<u8>,udp:bool)->bool needs {NativeConnIO,ConnectionDependency}{
+ if r is .Opened{handle}{
+  let _=NativeConnIO.deadline(handle,0,1000000000i64)
+  let w=native_conn_write(handle,payload)
+  let got:Vec<u8>=[]
+  while got.len()<payload.len(){let size=if udp{64}else{payload.len()-got.len()};let piece:Vec<u8>=Vec.filled(size,0u8);let rd=native_conn_read(handle,mut piece);if rd.status!=0||rd.count<=0{break};for i in 0..rd.count.to_u64(){got.push(piece.get(i)??0)};if udp{break}}
+  let _=ConnectionDependency.close(handle)
+  if w.status!=0||w.count!=payload.len().to_i64()||got.len()!=payload.len(){return false}
+  for i in 0..payload.len(){if (got.get(i)??0)!=(payload.get(i)??0){return false}}
+  return true
+ }
+ false
+}
+priv fn native_local_dial_cache(v:std.json.Value,cache:DerpCache)->str needs {IdentityDependency,CryptoDependency,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,EngineTransportDependency,DERPQueueDependency,BroadcastLatchDependency,CborBridge,HTTPBytesDependency,DerpJSONDependency,BoundedIO,NetcheckDependency,PeerCallbacksDependency,NetworkMapDependency,TimerDependency,ContextStatusDependency,EngineLocalDialDependency,NetParseDependency,NativeConnIO,ConnectionDependency}{
+ provide {DerpStore.Memory(cache)}{
+  let cfg=NativeClientConfig{server:w_text(v,"address"),configured_key:NodePrivate.from_raw32(disco_json_bytes(v.get("key")??.Null)),derp_url:"",provided_map:.None}
+  let c=NativeClientRuntime.new(cfg);let ctx=BoundedIO.context_timeout(0,5000);let payload:Vec<u8>=[1,2,3,4,5]
+  let generic=c.dial(ctx,"tcp",w_text(v,"peer_target"))
+  let generic_error=if generic is .Invalid{error}{error.clone()}else{""}
+  let generic_ok=native_dial_echo(generic,payload,false)
+  let generic_udp=c.dial(ctx,"udp",w_text(v,"peer_udp_target"));let generic_udp_error=if generic_udp is .Invalid{error}{error.clone()}else{""};let generic_udp_ok=native_dial_echo(generic_udp,payload,true)
+  let tcp=c.dial_ip(ctx,false,"127.0.0.1:8081")
+  let tcp_error=if tcp is .Invalid{error}{error.clone()}else{""}
+  let tcp_ok=native_dial_echo(tcp,payload,false)
+  let udp=c.dial_ip(ctx,true,"127.0.0.1:8082")
+  let udp_error=if udp is .Invalid{error}{error.clone()}else{""}
+  let udp_ok=native_dial_echo(udp,payload,true)
+  let v6=c.dial_ip(ctx,false,"[2001:db8::1]:8083")
+  let v6_error=if v6 is .Invalid{error}{error.clone()}else{""}
+  let v6_ok=native_dial_echo(v6,payload,false)
+  let refused=c.dial_ip(ctx,false,"192.0.2.10:8081") is .Invalid{..}
+  let h=c.handle();c.close();NativeClientRuntime.dispose(move c);let _=BoundedIO.context_close(ctx)
+  let o=std.json.object();o.push("generic",.Bool{value:generic_ok});o.push("generic_udp",.Bool{value:generic_udp_ok});o.push("generic_udp_error",.Str{value:generic_udp_error});o.push("tcp",.Bool{value:tcp_ok});o.push("udp",.Bool{value:udp_ok});o.push("v6",.Bool{value:v6_ok});o.push("refused",.Bool{value:refused});o.push("generic_error",.Str{value:generic_error});o.push("tcp_error",.Str{value:tcp_error});o.push("udp_error",.Str{value:udp_error});o.push("v6_error",.Str{value:v6_error});o.push("closed",.Bool{value:h!=0&&SystemDependency.step(h,10)== -1});std.json.encode(o.finish())
+ }
+}

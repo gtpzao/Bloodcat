@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Original Client.DialTCP/DialUDP target normalization; no connection created.
+namespace bloodcat
+pub enum ClientDialTarget {Ready {address:str,port:u16,destination:str},Invalid {error:str}}
+pub fn client_dial_target(destination:str)->ClientDialTarget needs {NetParseDependency}{
+ let d=net_parse("flow","",destination,"","")
+ if !w_bool(d,"valid"){return .Invalid {error:"invalid address/port"}}
+ let port=w_int(d,"port").to_u16()
+ let text=w_text(d,"destination")
+ if !w_bool(d,"is6"){
+  let raw=disco_json_bytes(d.get("bytes")??.Null)
+  if raw.len()!=16{return .Invalid {error:"invalid IPv4 bytes"}}
+  let a=(raw.get(12)??0).to_u64()*256+(raw.get(13)??0).to_u64()
+  let b=(raw.get(14)??0).to_u64()*256+(raw.get(15)??0).to_u64()
+  let x="";let y="";std.text.push_hex_u64(mut x,a,1);std.text.push_hex_u64(mut y,b,1)
+  text="[64:ff9b::$x:$y]:$port"
+ }
+ let canonical=net_parse("flow","",text,"","")
+ if !w_bool(canonical,"valid"){return .Invalid {error:"invalid normalized address"}}
+ let dest=w_text(canonical,"destination");let split=net_parse("split","tcp",dest,"","")
+ .Ready{address:w_text(split,"host"),port:port,destination:dest}
+}
+test "Client NAT64 IPv4 maps only native IPv4, preserves IPv6 and port"{
+ provide {NetParseDependency}{
+  if client_dial_target("192.0.2.1:443") is .Ready{address,port,destination}{assert address=="64:ff9b::c000:201";assert port==443;assert destination=="[64:ff9b::c000:201]:443"}else{assert false}
+  if client_dial_target("[::ffff:192.0.2.1]:53") is .Ready{destination,..}{assert destination=="[::ffff:192.0.2.1]:53"}else{assert false}
+  if client_dial_target("[fe80::1%lo]:123") is .Ready{destination,..}{assert destination=="[fe80::1%lo]:123"}else{assert false}
+  if client_dial_target("0.0.0.0:0") is .Ready{destination,..}{assert destination=="[64:ff9b::]:0"}else{assert false}
+  assert client_dial_target("bad") is .Invalid{..}
+ }
+}
+pub fn client_dial_target_case(v:std.json.Value)->str needs {NetParseDependency}{
+ let o=std.json.object()
+ if client_dial_target(w_text(v,"destination")) is .Ready {destination,..}{o.push("destination",.Str {value:destination})}else{o.push("destination",.Str {value:""})}
+ std.json.encode(o.finish())
+}

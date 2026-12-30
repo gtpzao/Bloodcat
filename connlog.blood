@@ -1,0 +1,26 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Original connLog access log policy and refusal bound, independent of verbose.
+namespace bloodcat
+shareable extern service CLILogDependency{fn verbose(on:i32)->i32="bc_runtime_verbose";fn line(@ptr raw:[u8],n:u64)->i32="bc_cli_log_line";}
+pub struct ConnLog{pub enabled:bool,priv refused:std.sync.Mutex<Set<str>>}
+pub fn ConnLog.new(enabled:bool)->ConnLog{let s:Set<str>=Set.new();ConnLog{enabled:enabled,refused:std.sync.Mutex.new(move s)}}
+pub fn ConnLog.dispose(move l:ConnLog){let _=std.sync.Mutex.into_inner(move l.refused)}
+pub fn ConnLog.first_refusal(l:ConnLog,key:NodePublic)->bool{let label=key.text();l.refused.with(|mut s:Set<str>|->bool{if s.contains(label)||s.len()>=1024{return false};s.insert(label.clone());true})}
+pub fn cli_log(l:ConnLog,line:str) needs {CLILogDependency}{if l.enabled{let b=wire_request(line);let _=CLILogDependency.line(b.view_of(),b.len())}}
+pub fn connlog_peer(l:ConnLog,key:NodePublic,allowed:bool)->bool needs {CLILogDependency}{
+ if l.enabled{let k=key.text();if allowed{cli_log(l,"[peer] allowed key=$k")}else if l.first_refusal(key){cli_log(l,"[peer] refused key=$k reason=not-in-allow")}};allowed
+}
+pub fn connlog_path(status:std.json.Value,k:NodePublic)->str{let ps=(status.get("Peer")??.Null).get(k.text())??.Null;let cur=w_text(ps,"CurAddr");let relay=w_text(ps,"Relay");if cur!=""{"direct:$cur"}else if relay!=""{"derp:$relay"}else{"unknown"}}
+pub fn connlog_open(l:ConnLog,handle:u64,peers:PeerRegistry,conn:u64,dst:str)->str needs {CLILogDependency,NativeConnIO,NetParseDependency,EngineEndpointStatusDependency}{
+ if !l.enabled{return "unknown"};let peer="unknown";let via="unknown";if server_peer_key_for_conn(peers,conn) is .Some(k){peer=k.text();via=connlog_path(engine_status_json(handle),k)};cli_log(l,"[conn] open peer=$peer $dst via=$via");peer
+}
+pub fn connlog_close(l:ConnLog,peer:str,dst:str,ns:i64) needs {NetParseDependency,CLILogDependency}{if l.enabled{let duration=w_text(net_parse("duration_round","","$ns","",""),"text");cli_log(l,"[conn] close peer=$peer $dst duration=$duration")}}
+pub fn connlog_refused(l:ConnLog,udp:bool,dst:str) needs {CLILogDependency}{if !udp{cli_log(l,"[conn] refused proto=tcp $dst")}}
+pub struct ServeAllow{pub unrestricted:bool,pub keys:Vec<NodePublic>}
+pub enum ServeAllowResult{Ready{allow:ServeAllow},Invalid{error:str}}
+pub fn parse_serve_allow(s:str)->ServeAllowResult needs {NetParseDependency}{if s==""{return .Ready{allow:ServeAllow{unrestricted:true,keys:[]}}};let keys:Vec<NodePublic>=[];for item in std.text.split(s,","){if item=="none"{continue};if NodePublic.parse(item) is .Some(k){keys.push(k.clone())}else{let q=w_text(net_parse("quote","",item,"",""),"quote");return .Invalid{error:"invalid key $q in --allow"}}};.Ready{allow:ServeAllow{unrestricted:false,keys:keys}}}
+pub fn ServeAllow.contains(a:ServeAllow,k:NodePublic)->bool{if a.unrestricted{return true};for allowed in a.keys{if allowed.equal(k){return true}};false}
+pub layer PeerApproval.ServeLogged(allowlist:ServeAllow,log:ConnLog):PeerApproval needs {CLILogDependency}{fn allow(k:NodePublic)->bool{connlog_peer(log,k,allowlist.contains(k))}}
+test "ConnLog refusal cap and duplicate decisions"{
+ let l=ConnLog.new(true);for i in 0..1024{let raw:Vec<u8>=Vec.filled(32,0u8);raw[0]=(i%256).to_u8();raw[1]=(i/256).to_u8();let .Some(k)=NodePublic.from_raw32(raw) else{assert false;return};assert l.first_refusal(k);assert !l.first_refusal(k)};let .Some(k)=NodePublic.from_raw32(Vec.filled(32,255u8)) else{assert false;return};assert !l.first_refusal(k);ConnLog.dispose(move l)
+}

@@ -1,0 +1,16 @@
+namespace bloodcat
+
+test "Original CLI help tree key rejection write-only modes and target policies"{
+ let root=cli_help_text("root");for name in ["serve","recv","ping","perf","socks","ssh","cp","parse","resolve","forward","genkey","printpub","version","readme","--serve","--key","--derpmap-url"]{assert root.contains(name)}
+ for flag in ["\n  --allow","\n  --full-address","\n  --psk","\n  --hybrid","\n  --ssh-authorized-keys"]{assert !root.contains(flag)}
+ let help=cli_help_text("serve");for flag in ["--allow","--full-address","--hybrid","--key","--psk","--ssh-authorized-keys"]{assert help.contains(flag)}
+ assert cli_help_target(["-h"])==.Some("root");assert cli_help_target(["--help"])==.Some("root");assert cli_help_target(["genkey","--help"])==.Some("genkey");assert cli_help_target(["ssh","-h"])==.Some("ssh");assert cli_help_target(["help"])==.Some("root")
+ let .Invalid{error:a}=parse_key_cli(["genkey","--key=k","--embed-derp-map","--region=auto"]) else{assert false;return};assert a.contains("mutually exclusive")
+ let .Invalid{error:b}=parse_key_cli(["genkey","--key=k","--embed-derp-map","--region=derp1.example.com"]) else{assert false;return};assert b.contains("does not take DERP hostnames")
+ let .Invalid{error:c}=parse_key_cli(["genkey"]) else{assert false;return};assert c.contains("key")
+ let wo=serve_file_spec("fixture:wo");let plus=serve_file_spec("fixture:wo+");assert wo.dir=="fixture"&&wo.mode_name=="flat write-only";assert plus.dir=="fixture"&&plus.mode_name=="recursive write-only"
+ assert dns_is_localhost("localhost")&&dns_is_localhost("LocalHost.")&&dns_is_localhost("app.localhost")
+ assert !dns_is_localhost("android.lan")&&!dns_is_localhost("db.example.com")&&!dns_is_localhost("notlocalhost")
+ provide {NetParseDependency}{let .Ready{config}=parse_forward_cli(["forward","--bind=0.0.0.0","tcaddr","18080:8080","9090"]) else{assert false;return};assert config.address=="tcaddr"&&config.mappings.len()==2}
+}
+

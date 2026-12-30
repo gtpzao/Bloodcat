@@ -1,0 +1,51 @@
+// SPDX-License-Identifier: BSD-3-Clause
+namespace bloodcat
+extern service NarWorkspaceDependency{fn request(@ptr input:[u8],n:u64,@ptr mut out:[u8],cap:u64)->i64="bc_nar_workspace";}
+pub fn nar_workspace(op:str,id:i64)->std.json.Value needs {NarWorkspaceDependency}{
+ let q=std.json.object();q.push("Op",.Str{value:op.clone()});q.push("ID",w_json_int(id));let input=wire_request(std.json.encode(q.finish()));let cap=65536u64;let out:Vec<u8>=Vec.filled(cap,0u8)
+ let n=NarWorkspaceDependency.request(input.view_of(),input.len(),mut out.view_of_mut(),cap);if n<0||n>cap.to_i64(){return .Null};std.json.decode<std.json.Value>(std.text.from_utf8(out.slice(0,n.to_u64()))??"")??.Null
+}
+pub fn flake_hash_json(sri:str)->str{
+ let value=std.json.encode(std.json.Value.Str{value:sri.clone()})
+ "{\n  \"vendor\": {\n    \"sri\": $value\n  }\n}\n"
+}
+pub fn flake_cache_bust(text:str,sri:str)->Option<str>{
+ let prefix="# nix-direnv cache busting line:";let lines=std.text.split(text,"\n");let pos=lines.len()
+ while pos>0{pos-=1;let line=lines.get(pos)??"";if line.starts_with(prefix){let want="$prefix $sri";if line==want{return .Some(text.clone())};let updated:Vec<str>=[];for i in 0..lines.len(){updated.push(if i==pos{want.clone()}else{(lines.get(i)??"").clone()})};return .Some(std.text.join(updated,"\n"))}}
+ .None
+}
+pub fn flake_write_hashes(root:str,sri:str)->str needs {std.sys.Fs}{
+ let nix=webdist_join(root,"flake.nix");let file=webdist_join(root,"flakehashes.json")
+ try{
+  let old_nix=std.sys.Fs.read_text(nix)?;let .Some(new_nix)=flake_cache_bust(old_nix,sri) else{return "flake.nix: missing cache busting line"}
+  let hash=flake_hash_json(sri);let prev=std.sys.Fs.read_text(file)??""
+  if prev!=hash{std.sys.Fs.write(file,wire_request(hash))?};if new_nix!=old_nix{std.sys.Fs.write(nix,wire_request(new_nix))?};""
+ }catch{_=>"flake update failed"}
+}
+pub fn execute_updateflakes(root:str,go_program:str)->str needs {NarWorkspaceDependency,std.sys.Fs,std.sys.Process,std.sys.Env}{
+ let q=nar_workspace("new",0);let id=w_int(q,"id");let dir=w_text(q,"vendor");if id<=0||dir==""{return "NAR workspace failed"}
+ let c=std.sys.command(go_program);std.sys.in_dir(mut c,root);for a in ["mod","vendor","-o",dir]{std.sys.arg(mut c,a)}
+ let env:Vec<str>=[];for entry in std.sys.Env.vars(){let (k,v)=entry;if std.text.lower(k)!="gowork"{env.push("$k=$v")}};env.push("GOWORK=off");c.env=.Some(env)
+ let ok=try{let _=std.sys.Process.run(c)?;true}catch{_=>false}
+ let result=if ok{let h=nar_workspace("hash",id);let sri=w_text(h,"sri");if sri==""{"vendor hash failed"}else{flake_write_hashes(root,sri)}}else{"go mod vendor failed"}
+ let _=nar_workspace("close",id);result
+}
+test "Flake hash JSON and reverse cache-bust line preserve idempotence"{
+ let sri="sha256-fixture";let source="# nix-direnv cache busting line: old\n\n# nix-direnv cache busting line: last\n"
+ let .Some(updated)=flake_cache_bust(source,sri) else{assert false;return};assert updated=="# nix-direnv cache busting line: old\n\n# nix-direnv cache busting line: sha256-fixture\n"
+ assert flake_cache_bust(updated,sri)==.Some(updated);assert flake_cache_bust("none",sri) is .None
+ assert flake_hash_json(sri)=="{\n  \"vendor\": {\n    \"sri\": \"sha256-fixture\"\n  }\n}\n"
+}
+
+
+pub fn updateflakes_cli(args:Vec<str>)->str needs {NarWorkspaceDependency,std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Stdio}{
+ let root=".";let go_program="go";let next="";for a in args{
+  if next!=""{if next=="root"{root=a.clone()}else{go_program=a.clone()};next="";continue}
+  if a=="updateflakes"{continue};if a=="--repo"{next="root";continue};if a=="--go"{next="go";continue}
+  if a.starts_with("--repo="){root=a[7..a.len()].clone();continue};if a.starts_with("--go="){go_program=a[5..a.len()].clone();continue}
+  if a=="--help"||a=="-h"{std.sys.Stdio.write_out("Usage: bloodcat updateflakes [--repo <dir>] [--go <path>]\n")??();return ""}
+  return "unsupported updateflakes argument"
+ }
+ if next!=""{return "missing updateflakes argument"};execute_updateflakes(root,go_program)
+}
+

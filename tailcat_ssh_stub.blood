@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Omit-SSH/unsupported-platform branch only; this never starts SSH.
+namespace bloodcat
+pub struct SSHStubHandler {}
+pub fn ssh_stub_supported()->bool{false}
+pub fn ssh_stub_handle(conn:u64) needs {ConnectionDependency}{let _=ConnectionDependency.close(conn)}
+pub fn ssh_stub_handler(opts:SSHOptions)->SSHStubHandler{SSHStubHandler{}}
+pub fn SSHStubHandler.handle(h:SSHStubHandler,conn:u64) needs {ConnectionDependency}{ssh_stub_handle(conn)}
+test "SSH omitted branch reports unsupported and closes both direct and factory handlers"{
+ provide {PipeFixture,ConnectionDependency,NativeConnIO}{
+  assert !ssh_stub_supported()
+  let a:[u64;2]=[0,0];let b:[u64;2]=[0,0]
+  assert PipeFixture.pair(mut a,2)==0;assert PipeFixture.pair(mut b,2)==0
+  ssh_stub_handle(a[0]);let h=ssh_stub_handler(SSHOptions{shell:true,exec:.Some(["ignored"]),authorized_keys:.None,files:.None});h.handle(b[0])
+  let buf:Vec<u8>=Vec.filled(1,0u8);let ad=native_conn_read(a[1],mut buf);let bd=native_conn_read(b[1],mut buf)
+  assert ad.count==0&&ad.status==1&&bd.count==0&&bd.status==1
+  let _=ConnectionDependency.close(a[1]);let _=ConnectionDependency.close(b[1])
+ }
+}

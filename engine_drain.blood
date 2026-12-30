@@ -1,0 +1,35 @@
+// SPDX-License-Identifier: BSD-3-Clause
+namespace bloodcat
+shareable extern service EngineDrainDependency{
+ fn snapshot(h:u64)->u64="bc_engine_ep_snapshot";
+ fn count(h:u64)->i64="bc_engine_ep_count";
+ fn wait(h:u64,index:u64,ctx:u64)->i32="bc_engine_ep_wait";
+ fn close(h:u64)->i32="bc_engine_ep_close";
+ fn states(h:u64)->i64="bc_engine_ep_states";
+ fn delay(ctx:u64,ms:u32)->i32="bc_context_delay";
+}
+priv fn drain_error(status:i32)->str{if status==0{""}else if status==1{"context canceled"}else if status==2{"context deadline exceeded"}else{"invalid engine/context handle"}}
+pub fn server_drain_tcp(h:u64,ctx:u64)->str needs {EngineDrainDependency}{
+ let sub=EngineDrainDependency.snapshot(h);if sub==0{return "invalid engine/context handle"}
+ let count=EngineDrainDependency.count(sub);let result=0i32
+ if count>=0{for i in 0..count.to_u64(){result=EngineDrainDependency.wait(sub,i,ctx);if result!=0{break}}}else{result= -1}
+ let _=EngineDrainDependency.close(sub)
+ drain_error(result)
+}
+// Pinned gVisor state IDs 1,2,3,4,8,9,11 correspond to the original
+// Established/SynSent/SynRecv/FinWait1/CloseWait/LastAck/Closing.
+pub fn drain_client_busy(mask:u64)->bool{(mask & 2846u64)!=0}
+pub fn client_drain_tcp(h:u64,ctx:u64)->str needs {EngineDrainDependency}{
+ while true{
+  let states=EngineDrainDependency.states(h);if states<0{return "invalid engine/context handle"}
+  if !drain_client_busy(states.to_u64()){return drain_error(EngineDrainDependency.delay(ctx,50))}
+  let result=EngineDrainDependency.delay(ctx,1);if result!=0{return drain_error(result)}
+ }
+ ""
+}
+test "Client drain endpoint states match seven pinned TCP states"{
+ for i in 0..16{let expected=i==1||i==2||i==3||i==4||i==8||i==9||i==11;assert drain_client_busy(1u64<<i)==expected}
+ assert !drain_client_busy(0)
+ provide {EngineDrainDependency}{assert EngineDrainDependency.delay(0,1)==0}
+}
+pub fn NativeClientRuntime.drain_tcp(c:NativeClientRuntime,ctx:u64)->str needs {EngineDrainDependency}{client_drain_tcp(c.handle(),ctx)}

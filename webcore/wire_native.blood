@@ -1,0 +1,26 @@
+namespace bloodcat_web
+extern service CborBridge {
+ fn encode(@ptr input:[u8],n:u64,@ptr mut out:[u8],cap:u64)->i64="bc_cbor_encode";
+ fn decode_typed(@ptr input:[u8],n:u64,@ptr mut out:[u8],cap:u64)->i64="bc_cbor_decode_typed";
+}
+priv fn wire_request(text:str)->Vec<u8>{let a:Vec<u8>=[];for i in 0..text.len(){a.push(text.byte(i))};a}
+pub fn wire_native_encode(descriptor:str)->Option<str> needs {CborBridge}{
+
+  let req=wire_request(descriptor); let out:[u8;65536]=[0;65536]
+  let n=CborBridge.encode(req.view_of(),req.len(),mut out,65536)
+  if n<0{return .None}
+  let hex:str="";for i in 0..n.to_u64(){std.text.push_hex_u64(mut hex,out[i].to_u64(),2u64)}
+  .Some(hex)
+}
+pub fn wire_native_decode(hex:str)->Option<WireConnInfo> needs {CborBridge}{
+
+  let text="[${wire_schema()},${std.json.encode(hex)}]"
+  let req=wire_request(text);let out:[u8;65536]=[0;65536]
+  let n=CborBridge.decode_typed(req.view_of(),req.len(),mut out,65536)
+  if n<0{return .None}
+  let bytes:Vec<u8>=[];for i in 0..n.to_u64(){bytes.push(out[i])}
+  let raw=std.text.from_utf8(bytes)??"null";let v=std.json.decode<std.json.Value>(raw)??.Null
+  wire_conn_from_desc(v)
+}
+pub fn wire_native_encode_case(v:std.json.Value)->str needs {CborBridge}{std.json.encode(wire_native_encode(wire_conn_descriptor_case(v))??"")}
+pub fn wire_native_decode_case(v:std.json.Value)->str needs {CborBridge}{if wire_native_decode(v.as_str()??"") is .Some(w){std.json.encode(wire_conn_raw_json(w))}else{"null"}}

@@ -1,0 +1,79 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Server.startLocked preparation: preflight, identity/PSK defaults and DERP
+// selection. This does not instantiate, start, or expose a networking engine.
+namespace bloodcat
+pub struct ServerStartConfig {pub started:bool,pub udp_idle_ns:i64,pub key:Option<NodePrivate>,pub psk:PresharedKey,pub disable_psk:bool,pub hybrid:bool,pub region_json:Option<str>,pub region_id:i64,pub derp_url:str}
+pub struct ServerStartPlan {pub key:NodePrivate,pub psk:PresharedKey,pub hybrid:bool,pub region_json:str,pub udp_idle_ns:i64}
+pub enum ServerStartPreparation {Prepared {plan:ServerStartPlan},Invalid {error:str}}
+pub fn server_udp_idle_timeout(ns:i64)->i64{if ns!=0{ns}else{120000000000i64}}
+pub fn server_start_preflight(started:bool,ns:i64)->str{
+ if started{return "tailcat: Server.Start called twice"}
+ if ns<0{return "tailcat: Server.UDPIdleTimeout must not be negative"}
+ ""
+}
+pub fn server_start_key(k:Option<NodePrivate>)->Option<NodePrivate> needs {IdentityDependency,CryptoDependency}{
+ if k is .Some(v){if !v.clone().is_zero(){return .Some(v.clone())}}
+ new_node_private()
+}
+pub fn server_start_psk(p:PresharedKey,disabled:bool,hybrid:bool)->Option<PresharedKey> needs {CryptoDependency}{
+ let p=if disabled{PresharedKey.zero()}else if p.is_zero(){let .Some(k)=new_preshared_key() else{return .None};k}else{p}
+ .Some(if hybrid{p.for_hybrid()}else{p})
+}
+pub fn server_start_region(ctx:u64,region_json:Option<str>,id:i64,url:str,local_only:bool)->ExpandResult needs {DerpJSONDependency,HTTPBytesDependency,BoundedIO,NetcheckDependency,DerpStore}{
+ let selected=""
+ if region_json is .Some(r){selected=r.clone()}else{
+  let opts:Vec<DerpOption>=[.ForServer];if url!=""{opts.push(.URL {url:url.clone()})}
+  let exp=expand_derp_options(ctx,if id==0{-1}else{id},[],opts,false,local_only)
+  if exp is .Invalid {error}{return .Invalid {error:error.clone()}}
+  let .Ok {expanded}=exp else{return .Invalid {error:"region selection failed"}}
+  selected=expanded.regions.get(0)??"null"
+ }
+ let .Some(raw)=canonical_derp_region(selected) else{return .Invalid {error:"invalid DERP region"}}
+ let v=std.json.decode<std.json.Value>(raw)??.Null
+ if w_int(v,"RegionID")==0{return .Invalid {error:"missing RegionID in $raw"}}
+ .Ok {expanded:ExpandedRegions {id:w_int(v,"RegionID"),regions:[raw]}}
+}
+pub fn prepare_server_start(ctx:u64,c:ServerStartConfig,local_only:bool)->ServerStartPreparation needs {IdentityDependency,CryptoDependency,DerpJSONDependency,HTTPBytesDependency,BoundedIO,NetcheckDependency,DerpStore}{
+ let error=server_start_preflight(c.started,c.udp_idle_ns)
+ if error!=""{return .Invalid {error:error.clone()}}
+ let .Some(k)=server_start_key(c.key) else{return .Invalid {error:"generating node key failed"}}
+ let .Some(p)=server_start_psk(c.psk,c.disable_psk,c.hybrid) else{return .Invalid {error:"generating WireGuard pre-shared key failed"}}
+ let reg=server_start_region(ctx,c.region_json,c.region_id,c.derp_url,local_only)
+ if reg is .Invalid {error:e}{return .Invalid {error:e.clone()}}
+ let .Ok {expanded}=reg else{return .Invalid {error:"region selection failed"}}
+ .Prepared {plan:ServerStartPlan {key:k,psk:p,hybrid:c.hybrid,region_json:expanded.regions.get(0)??"null",udp_idle_ns:server_udp_idle_timeout(c.udp_idle_ns)}}
+}
+// Synthetic fixtures only. Never emit generated private or preshared key bytes.
+pub fn server_start_case(v:std.json.Value)->str needs {IdentityDependency,CryptoDependency,DerpJSONDependency,HTTPBytesDependency,BoundedIO,NetcheckDependency,DerpStore,std.sys.Env}{
+ let key=NodePrivate.from_raw32(disco_json_bytes(v.get("key")??.Null))
+ let psk=PresharedKey.from_binary(disco_json_bytes(v.get("psk")??.Null))??PresharedKey.zero()
+ let reg:Option<str>=if (v.get("region")??.Null) is .Null{.None}else{.Some(std.json.encode(v.get("region")??.Null))}
+ let url=w_text(v,"url");let started=w_bool(v,"started");let idle=w_int(v,"idle_ns")
+ if reg is .None&&server_start_preflight(started,idle)==""{
+  let base=std.os.env("BLOODCAT_ISOLATED_DERP_BASE")??""
+  if !base.starts_with("http://127.0.0.1:")||!base.ends_with("/")||!url.starts_with(base){return "{\"error\":\"isolated fixture required\"}"}
+ }
+ let synthetic_key=if key is .Some(k){!k.is_zero()}else{false}
+ let generated_psk=psk.is_zero()&&!w_bool(v,"disable_psk")
+ let config=ServerStartConfig {started:started,udp_idle_ns:idle,key:key,psk:psk,disable_psk:w_bool(v,"disable_psk"),hybrid:w_bool(v,"hybrid"),region_json:reg,region_id:w_int(v,"region_id"),derp_url:url}
+ let r=prepare_server_start(0,config,true);let o=std.json.object()
+ if r is .Invalid {error}{o.push("error",.Str {value:error.clone()})}
+ if r is .Prepared {plan}{
+  o.push("region",std.json.decode<std.json.Value>(plan.region_json)??.Null);o.push("idle_ns",w_json_int(plan.udp_idle_ns))
+  o.push("hybrid",.Bool {value:plan.hybrid});o.push("key_nonzero",.Bool {value:!plan.key.is_zero()})
+  if synthetic_key{if plan.key.public() is .Some(n){o.push("node",.Str {value:n.text()})}}
+  o.push("psk_zero",.Bool {value:plan.psk.is_zero()})
+  o.push("hybrid_padding_ok",.Bool {value:if plan.hybrid{plan.psk.equal(plan.psk.for_hybrid())}else{true}})
+  if !generated_psk{o.push("psk",.Str {value:plan.psk.marshal_text()})}
+ }
+ std.json.encode(o.finish())
+}
+pub fn server_start_fixture(v:std.json.Value)->str needs {IdentityDependency,CryptoDependency,DerpJSONDependency,HTTPBytesDependency,BoundedIO,NetcheckDependency,std.sys.Env}{
+ let cache=DerpCache.new();let r=server_start_with_cache(v,cache);DerpCache.close(move cache);r
+}
+
+
+priv fn server_start_with_cache(v:std.json.Value,cache:DerpCache)->str needs {IdentityDependency,CryptoDependency,DerpJSONDependency,HTTPBytesDependency,BoundedIO,NetcheckDependency,std.sys.Env}{
+ provide {DerpStore.Memory(cache)}{server_start_case(v)}
+}
+

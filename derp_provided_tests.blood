@@ -1,0 +1,41 @@
+namespace bloodcat
+test "Expand rejects null selected without modifying caller map"{
+ let raw="{\"Regions\":{\"1\":null}}"
+ let dm=std.json.decode<std.json.Value>(raw)?
+ let r=select_provided_derp(dm,1,"provided DERP map")
+ assert r is .Missing
+ assert std.json.encode(dm)==raw
+}
+test "provided map cleans null nodes but retains full DERP fields"{
+ let dm=std.json.decode<std.json.Value>("{\"Regions\":{\"1\":{\"RegionID\":7,\"Latitude\":1.25,\"NoMeasureNoHome\":true,\"Nodes\":[null,{\"Name\":\"s\",\"STUNOnly\":true,\"STUNTestIP\":\"192.0.2.1\"},null]}}}")?
+ let .Selected {selected}=select_provided_derp(dm,1,"provided DERP map") else{assert false;return}
+ assert w_int(selected,"RegionID")==7
+ assert w_bool(selected,"NoMeasureNoHome")
+ assert (selected.get("Latitude")??.Null).as_f64()==.Some(1.25)
+ let ns=selected.get("Nodes")??.Null;assert ns.len()==1;assert w_bool(ns.at(0)??.Null,"STUNOnly")
+ assert (((dm.get("Regions")??.Null).get("1")??.Null).get("Nodes")??.Null).len()==3
+}
+test "Resolve embeds first two usable relays, preserving original map"{
+ provide {CborBridge,CryptoDependency}{
+  let .Some(k)=NodePublic.from_raw32(Vec.filled(32,5u8)) else{assert false;return}
+  let .Some(short)=conn_info_addr(ConnInfo {server_public:move k,server_disco_public:zero_disco(),psk:Vec.filled(32,0u8),hybrid:false,regions:[],region_id:1}) else{assert false;return}
+  let cases:Vec<(str,str)>=[
+   ("[{\"HostName\":\"s1\",\"STUNOnly\":true},{\"HostName\":\"s2\",\"STUNOnly\":true},{\"HostName\":\"d1\"},{\"HostName\":\"d2\"},{\"HostName\":\"d3\"}]","d1,d2"),
+   ("[{\"HostName\":\"d1\"},{\"HostName\":\"s1\",\"STUNOnly\":true},{\"HostName\":\"d2\"},{\"HostName\":\"s2\",\"STUNOnly\":true},{\"HostName\":\"d3\"}]","d1,d2"),
+   ("[{\"HostName\":\"d1\"},{\"HostName\":\"d2\"},{\"HostName\":\"d3\"}]","d1,d2"),
+   ("[{\"HostName\":\"s1\",\"STUNOnly\":true},{\"HostName\":\"d1\"}]","d1")
+  ]
+  for (nodes,want) in cases{
+   let dm=std.json.decode<std.json.Value>("{\"Regions\":{\"1\":{\"RegionID\":1,\"RegionCode\":\"tst\",\"Nodes\":$nodes}}}")?
+   let orig=std.json.encode(dm)
+   let .Ok {address}=resolve_provided_addr(short,dm) else{assert false;return}
+   let .Ok {conn}=parse_addr(address) else{assert false;return}
+   assert conn.regions.len()==1
+   let hosts:Vec<str>=[];for r in conn.regions{for n in r.nodes{if n is .Some(v){hosts.push(v.host_name.clone())}}}
+   assert std.text.join(hosts,",")==want
+   assert std.json.encode(dm)==orig
+  }
+ }
+}
+
+

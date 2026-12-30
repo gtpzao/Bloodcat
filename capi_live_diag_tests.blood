@@ -1,0 +1,14 @@
+namespace bloodcat
+priv fn capi_live_diag_fixture(store:CapiLiveStore,cache:DerpCache,h:u64) needs {std.r#test.Asserts,IdentityDependency,CryptoDependency,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,EngineTransportDependency,DERPQueueDependency,BroadcastLatchDependency,CborBridge,HTTPBytesDependency,DerpJSONDependency,BoundedIO,NetcheckDependency,PeerCallbacksDependency,NetworkMapDependency,TimerDependency,ContextStatusDependency,EngineDiscoDependency,EngineContextDial,ConnectionDependency,NativeConnIO,std.tasks.Tasks}{
+ provide {DerpStore.Memory(cache)}{
+  let expired=store.registry.new_token_at(0,TimerDependency.now_ns());assert store.client_diag(h,expired.handle,false).code==CAPI_TIMEOUT;assert store.client_diag(h,expired.handle,true).code==CAPI_TIMEOUT;assert store.client_diag(999,0,false).code==CAPI_CLOSED;assert store.client_dial(h,expired.handle,8080,CAPI_TCP).code==CAPI_TIMEOUT;assert store.client_dial(h,0,0,CAPI_TCP).code==CAPI_INVALID_ARGUMENT
+ }
+}
+
+priv fn capi_live_conn_fixture(store:CapiLiveStore,parent:u64) needs {std.r#test.Asserts,PipeFixture,NativeConnIO,ConnectionDependency,TimerDependency,std.tasks.Tasks,DERPQueueDependency,EngineLifecycleDependency,SystemDependency,BroadcastLatchDependency,RendezvousDependency,FlowQueueDependency,ServerEngine}{
+ let ids:[u64;2]=[0,0];assert PipeFixture.pair(mut ids,2)==0;let h=store.publish_conn(parent,ids[0],CAPI_TCP);assert h.code==0
+ let received=scope(max_concurrency=2){let job=fork{let out=store.conn_io(h.handle,0,true,[1u8,2u8,3u8],0);out.code==0&&out.count==3};let b:Vec<u8>=Vec.filled(3,0u8);let n=native_conn_read(ids[1],mut b);let w=std.tasks.Task.join_ok(move job);w&&n.count==3&&b==[1u8,2u8,3u8]};assert received
+ let read=scope(max_concurrency=2){let job=fork{let w=native_conn_write(ids[1],[9u8,8u8]);w.count==2&&w.status==0};let o=store.conn_io(h.handle,0,false,[],2);let ok=std.tasks.Task.join_ok(move job);ok&&o.code==0&&o.bytes==[9u8,8u8]};assert read
+ let info=store.conn_info(h.handle,0);assert w_int(info,"code")==0&&w_int(info.get("info")??.Null,"network")==CAPI_TCP
+ assert store.conn_halfclose(h.handle,0)==CAPI_INVALID_ARGUMENT;assert store.close(h.handle)==0;let stale=store.conn_readable(h.handle);assert stale.ready&&stale.code==CAPI_CLOSED;assert store.conn_io(h.handle,0,true,[1u8],0).code==CAPI_CLOSED;let _=ConnectionDependency.close(ids[1])
+}

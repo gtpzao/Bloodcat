@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Typed control JSON projection with Go-compatible field casing and scalar errors.
+namespace bloodcat
+pub struct PerfTypedResult{pub value:std.json.Value,pub error:str}
+priv fn perf_json_kind(v:std.json.Value)->str{if v.is_object(){"object"}else if v.is_array(){"array"}else if v.is_str(){"string"}else if v.is_bool(){"bool"}else if v.is_number(){"number"}else{"null"}}
+priv fn perf_field_type(model:str,k:str)->str{
+ if model=="message"{if k=="type"||k=="id"||k=="error"{return "string"};if k=="stream"{return "int"};if k=="t"{return "int64"};if k=="params"{return "perf.Params"};if k=="stats"{return "perf.Stats"}}
+ else if model=="perf.Params"{if k=="proto"{return "perf.Proto"};if k=="dir"{return "perf.Direction"};if k=="duration"||k=="interval"{return "time.Duration"};if k=="streams"||k=="length"{return "int"};if k=="bytes"||k=="bitrate"{return "int64"}}
+ else if model=="perf.Stats"{if k=="duration"||k=="jitter"{return "time.Duration"};if k=="bytes"||k=="datagrams"||k=="reordered"{return "int64"};if k=="intervals"{return "[]perf.Interval"}}
+ else if model=="perf.Interval"{if k=="bytes"||k=="datagrams"{return "int64"}}
+ ""
+}
+priv fn perf_type_error(kind:str,field:str,typ:str,entry:bool)->str{
+ if entry{"bad control message: json: cannot unmarshal $kind into $field of type $typ"}else{"bad control message: json: cannot unmarshal $kind into Go struct field $field of type $typ"}
+}
+priv fn perf_typed_field(v:std.json.Value,typ:str,path:str,old:std.json.Value)->PerfTypedResult{
+ if v.is_null(){if typ=="perf.Params"||typ=="perf.Stats"||typ=="[]perf.Interval"{return PerfTypedResult{value:.Null,error:""}};return PerfTypedResult{value:old.clone(),error:""}}
+ let kind=perf_json_kind(v)
+ if typ=="string"||typ=="perf.Proto"||typ=="perf.Direction"{if !v.is_str(){return PerfTypedResult{value:.Null,error:perf_type_error(kind,path,typ,false)}};return PerfTypedResult{value:v.clone(),error:""}}
+ if typ=="int"||typ=="int64"||typ=="time.Duration"{
+  if !v.is_number(){return PerfTypedResult{value:.Null,error:perf_type_error(kind,path,typ,false)}}
+  let text=std.json.encode(v);try{let n=std.num.parse_i64(text)?;return PerfTypedResult{value:std.json.Value.from_i64(n),error:""}}catch{_=>{}};return PerfTypedResult{value:.Null,error:perf_type_error("number $text",path,typ,false)}
+ }
+ if typ=="[]perf.Interval"{
+  if v is .List{items}{let out:Vec<std.json.Value>=[];for i in 0..items.len(){let q=items.get(i);let field="$path.$i";if q.is_null(){out.push(std.json.object().finish());continue};if !q.is_object(){return PerfTypedResult{value:.Null,error:perf_type_error(perf_json_kind(q),field,"perf.Interval",true)}};let scan=perf_typed_object(q,"perf.Interval",field,.Null);if scan.error!=""{return scan};out.push(scan.value.clone())};return PerfTypedResult{value:std.json.decode<std.json.Value>(std.json.encode(out))??.Null,error:""}}
+  return PerfTypedResult{value:.Null,error:perf_type_error(kind,path,typ,false)}
+ }
+ if !v.is_object(){return PerfTypedResult{value:.Null,error:perf_type_error(kind,path,typ,false)}}
+ perf_typed_object(v,typ,path,old)
+}
+pub fn perf_typed_object(v:std.json.Value,model:str,path:str,old:std.json.Value)->PerfTypedResult{
+ let fields:Map<str,std.json.Value>=Map.new()
+ if old is .Object{keys,values}{for i in 0..keys.len(){fields.insert(keys.get(i).clone(),values.get(i).clone())}}
+ if v is .Object{keys,values}{for i in 0..keys.len(){let k=std.text.lower(keys.get(i));let typ=perf_field_type(model,k);if typ==""{continue};let q=values.get(i);let last=fields.get(k)??.Null;let field="$path.$k";let res=perf_typed_field(q,typ,field,last);if res.error!=""{return res};fields.insert(k.clone(),res.value.clone())}}
+ let out=std.json.object();for k in fields.keys(){out.push(k.clone(),fields.get(k)??.Null)};PerfTypedResult{value:out.finish(),error:""}
+}

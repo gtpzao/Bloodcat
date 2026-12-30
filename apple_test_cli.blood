@@ -1,0 +1,5 @@
+// SPDX-License-Identifier: BSD-3-Clause
+namespace bloodcat
+pub fn execute_apple_test(args:Vec<str>)->str needs {DebugRelayDependency,std.sys.Process,std.sys.Env,std.sys.Stdio}{
+ let dir="apple";let count=0i64;for a in args{if a!="apple-test"{dir=a.clone();count+=1}};if count>1{return "usage: bloodcat apple-test [Swift package directory]"};let .Some(relay)=debug_relay_start() else{return "could not start isolated relay"};let cmd=std.sys.command("swift");std.sys.in_dir(mut cmd,dir);for a in ["test","-Xswiftc","-warnings-as-errors"]{std.sys.arg(mut cmd,a)};let env:Vec<str>=[];for entry in std.sys.Env.vars(){let (k,v)=entry;if k!="TAILCAT_TEST_REGION"{env.push("$k=$v")}};let reg=relay.region_json;env.push("TAILCAT_TEST_REGION=$reg");cmd.env=.Some(env);let result=try{let out=std.sys.Process.run(cmd)?;std.sys.Stdio.write_out(out.stdout)??();std.sys.Stdio.write_err_bytes(wire_request(out.stderr).view_of())??();""}catch{_=>"Swift test process failed"};let _=DebugRelayDependency.close(relay.handle);result
+}

@@ -1,0 +1,61 @@
+// Copyright (c) Tailscale Inc & contributors
+// SPDX-License-Identifier: BSD-3-Clause
+// CLI derpMapCache slice. Explicit cache root for test isolation;
+// caller resolves the platform user cache directory at runtime.
+namespace bloodcat
+pub struct DerpDiskPaths {pub dir:str,pub data:str,pub etag:str}
+pub fn derp_disk_paths(root:str,url:str)->DerpDiskPaths{
+ let escaped="";std.enc.push_percent(mut escaped,url,.Component)
+ escaped=std.text.replace(escaped,"%20","+")
+ let dir=std.path.join(root,"tailcat")
+ let stem=std.path.join(dir,"derpmap-$escaped")
+ DerpDiskPaths {dir:dir.clone(),data:"$stem.json",etag:"$stem.etag"}
+}
+pub fn derp_disk_get(root:str,url:str)->Option<DerpCacheEntry> needs {std.sys.Fs,std.sys.Clock,HTTPBytesDependency}{
+ let p=derp_disk_paths(root,url)
+ try{
+  let st=std.sys.Fs.stat(p.data)?
+  let raw=std.sys.Fs.read(p.data)?
+  let tag=ssh_trim_space(std.sys.Fs.read_text(p.etag)??"")
+  let age=std.time.wall_ns().saturating_sub(st.modified.ns)
+  let stored=HTTPBytesDependency.now_ns().saturating_sub(age)
+  .Some(DerpCacheEntry {data:move raw,etag:tag.clone(),stored_at:stored})
+ }catch{std.sys.IoError {..}=>.None}
+}
+pub fn derp_disk_put(root:str,url:str,data:Vec<u8>,etag:str)->Option<str> needs {std.sys.Fs}{
+ let p=derp_disk_paths(root,url)
+ try{
+  std.sys.Fs.make_dir_all(root)?
+  if !std.sys.Fs.exists(p.dir)?{std.sys.Fs.create_dir_mode(p.dir,448)?}
+  // Native atomic replacement keeps contents coherent, mtime refreshed.
+  // New cache files are private (0600), a stricter default than upstream.
+  std.sys.Fs.write(p.data,data)?
+  if etag==""{let _=std.sys.Fs.remove(p.etag)??()}else{std.sys.Fs.write(p.etag,wire_request(etag))?}
+  .None
+ }catch{std.sys.IoError {kind,path}=>.Some("cache write failed: $path")}
+}
+pub layer DerpStore.Disk(root:str):DerpStore needs {std.sys.Fs,std.sys.Clock,HTTPBytesDependency}{
+ fn get(url:str)->Option<DerpCacheEntry>{derp_disk_get(root,url)}
+ fn put(url:str,data:Vec<u8>,etag:str,stored_at:i64)->Option<str>{derp_disk_put(root,url,data,etag)}
+}
+
+
+// NDJSON test harness. The root is explicitly supplied by the isolated oracle.
+pub fn derp_disk_case(v:std.json.Value)->str needs {std.sys.Fs,std.sys.Clock,HTTPBytesDependency}{
+ let root=w_text(v,"root");let url=w_text(v,"url");let op=w_text(v,"op");let o=std.json.object()
+ if op=="paths"{
+  let p=derp_disk_paths(root,url)
+  o.push("data",.Str {value:p.data.clone()});o.push("etag",.Str {value:p.etag.clone()})
+ }else if op=="put"{
+  let b64=wire_request(w_text(v,"data"));let bytes=std.enc.base64_decode_vec(b64.view_of(),.Standard)??[]
+  let r=derp_disk_put(root,url,bytes,w_text(v,"etag"))
+  o.push("ok",.Bool {value:r is .None})
+ }else if op=="get"{
+  if derp_disk_get(root,url) is .Some(entry){
+   let text="";std.enc.push_base64(mut text,entry.data.view_of(),entry.data.len(),.Standard)
+   o.push("ok",.Bool {value:true});o.push("data",.Str {value:text});o.push("etag",.Str {value:entry.etag.clone()})
+   o.push("stale",.Bool {value:HTTPBytesDependency.now_ns().saturating_sub(entry.stored_at)>=3600000000000i64})
+  }else{o.push("ok",.Bool {value:false})}
+ }
+ std.json.encode(o.finish())
+}

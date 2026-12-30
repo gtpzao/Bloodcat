@@ -1,0 +1,106 @@
+// Tailcat v0.8.0 fetchDERPMap / in-memory cache slice.
+// All cache/freshness/revalidation decisions in Blood.
+namespace bloodcat
+extern service HTTPBytesDependency {
+ fn get(@ptr input:[u8],n:u64,@ptr mut out:[u8],cap:u64)->i64="bc_http_get_bytes";
+ fn now_ns()->i64="bc_clock_monotonic_ns";
+ fn cache_io(@ptr input:[u8],n:u64,@ptr mut out:[u8],cap:u64)->i64="bc_user_cache_io";
+}
+pub struct DerpCacheEntry {pub data:Vec<u8>,pub etag:str,pub stored_at:i64}
+pub struct DerpCache {priv entries:std.sync.Mutex<Map<str,DerpCacheEntry>>}
+pub fn DerpCache.new()->DerpCache{
+ let m:Map<str,DerpCacheEntry>=Map.new();DerpCache {entries:std.sync.Mutex.new(move m)}
+}
+pub fn DerpCache.get(c:DerpCache,url:str)->Option<DerpCacheEntry>{
+ c.entries.with(|mut m:Map<str,DerpCacheEntry>|->Option<DerpCacheEntry>{
+  let v=m.get(url)??DerpCacheEntry {data:[],etag:"",stored_at:0}
+  if !m.contains(url){return .None}
+  .Some(DerpCacheEntry {data:v.data.clone(),etag:v.etag.clone(),stored_at:v.stored_at})
+ })
+}
+pub fn DerpCache.put_at(c:DerpCache,url:str,data:Vec<u8>,etag:str,at:i64){
+ c.entries.with(|mut m:Map<str,DerpCacheEntry>|{m.insert(url.clone(),DerpCacheEntry {data:data.clone(),etag:etag.clone(),stored_at:at});()})
+}
+pub fn DerpCache.close(move c:DerpCache){let _=std.sync.Mutex.into_inner(move c.entries)}
+// Storage contract: raw JSON and opaque ETag. Age is relative to the
+// dependency monotonic clock; persistent layers convert wall timestamps
+// to this clock when retrieving a record. Failed writes are advisory.
+pub service DerpStore {
+ fn get(url:str)->Option<DerpCacheEntry>;
+ fn put(url:str,data:Vec<u8>,etag:str,stored_at:i64)->Option<str>;
+}
+pub layer DerpStore.Memory(cache:DerpCache):DerpStore {
+ fn get(url:str)->Option<DerpCacheEntry>{cache.get(url)}
+ fn put(url:str,data:Vec<u8>,etag:str,stored_at:i64)->Option<str>{
+  cache.put_at(url,data,etag,stored_at);.None
+ }
+}
+pub enum DerpFetch {Ok {map_json:str},Invalid {error:str}}
+priv fn derp_http(ctx:u64,url:str,mode:str,etag:str)->std.json.Value needs {HTTPBytesDependency}{
+ let headers=std.json.object();headers.push("Tailcat-Mode",.Str {value:mode.clone()})
+ if etag!=""{headers.push("If-None-Match",.Str {value:etag.clone()})}
+ let o=std.json.object();o.push("URL",.Str {value:url.clone()});o.push("Headers",headers.finish());o.push("Limit",w_json_int(8388608));o.push("TimeoutMS",w_json_int(10000));o.push("Context",w_json_int(ctx.to_i64()))
+ let req=wire_request(std.json.encode(o.finish()))
+ let cap=33554432u64;let out:Vec<u8>=Vec.filled(cap,0u8)
+ let n=HTTPBytesDependency.get(req.view_of(),req.len(),mut out.view_of_mut(),cap)
+ if n<0{return .Null}
+ let text=std.text.from_utf8(out.slice(0,n.to_u64()))??"null"
+ std.json.decode<std.json.Value>(text)??.Null
+}
+priv fn stale_or(stale:Option<str>,err:str)->DerpFetch{
+ if stale is .Some(s){.Ok {map_json:s.clone()}}else{.Invalid {error:err.clone()}}
+}
+pub fn fetch_derp_map(ctx:u64,url:str,mode:str,c:DerpCache)->DerpFetch needs {HTTPBytesDependency,DerpJSONDependency}{
+ provide {DerpStore.Runtime(c)}{fetch_derp_map_using_store(ctx,url,mode)}
+}
+pub fn fetch_derp_map_using_store(ctx:u64,url:str,mode:str)->DerpFetch needs {HTTPBytesDependency,DerpJSONDependency,DerpStore}{
+ let cached_data:Vec<u8>=[];let cached_etag="";let stale:Option<str>=.None
+ if DerpStore.get(url) is .Some(entry){
+  if decode_derp_bytes(entry.data) is .Some(dm){
+   if HTTPBytesDependency.now_ns().saturating_sub(entry.stored_at)<3600000000000i64{return .Ok {map_json:dm.clone()}}
+   cached_data=entry.data.clone();cached_etag=entry.etag.clone();stale=.Some(dm.clone())
+  }
+ }
+ let res=derp_http(ctx,url,mode,cached_etag)
+ if res is .Null{return stale_or(stale,"HTTP dependency error")}
+ let err=w_text(res,"Error")
+ if err!=""{
+  if w_text(res,"Stage")=="request"{return .Invalid {error:err.clone()}}
+  return stale_or(stale,err)
+ }
+ let status=w_int(res,"Status")
+ if status==304&&stale is .Some(dm){
+  let _=DerpStore.put(url,cached_data,cached_etag,HTTPBytesDependency.now_ns())
+  return .Ok {map_json:dm.clone()}
+ }
+ if status!=200{return stale_or(stale,"fetching $url: ${w_text(res,"HTTPStatus")}")}
+ let b64=wire_request(w_text(res,"Body"));let body=std.enc.base64_decode_vec(b64.view_of(),.Standard)??[]
+ if decode_derp_bytes(body) is .Some(dm){
+  let _=DerpStore.put(url,body,w_text(res,"ETag"),HTTPBytesDependency.now_ns())
+  return .Ok {map_json:dm.clone()}
+ }
+ stale_or(stale,"invalid DERP map JSON from $url")
+}
+pub fn derp_fetch_case(v:std.json.Value)->str needs {HTTPBytesDependency,DerpJSONDependency,BoundedIO}{
+ let c=DerpCache.new();let url=w_text(v,"url")
+ if (v.get("cached")??.Null) is .Str {value}{
+  let age=w_int(v,"age_ns");c.put_at(url,wire_request(value),w_text(v,"etag"),HTTPBytesDependency.now_ns()-age)
+ }
+ let ctx:u64=if w_bool(v,"cancel"){BoundedIO.context_new()}else{0};if ctx!=0{let _=BoundedIO.context_cancel(ctx)}
+ let results:Vec<str>=[]
+ let count:u64=if w_bool(v,"twice"){2}else{1}
+ for _i in 0..count{
+  let r=fetch_derp_map(ctx,url,w_text(v,"mode"),c);let o=std.json.object()
+  if r is .Ok {map_json}{o.push("map",std.json.decode<std.json.Value>(map_json)??.Null)}
+  if r is .Invalid {error}{o.push("error",.Str {value:error.clone()})}
+  results.push(std.json.encode(o.finish()))
+ }
+ if ctx!=0{let _=BoundedIO.context_close(ctx)}
+ let out=std.json.object();out.push("results",std.json.decode<std.json.Value>("[${std.text.join(results,",")}]")??.Null)
+ if c.get(url) is .Some(entry){out.push("cached",.Str {value:std.text.from_utf8(entry.data)??""});out.push("etag",.Str {value:entry.etag.clone()})}
+ DerpCache.close(move c);std.json.encode(out.finish())
+}
+
+
+
+

@@ -1,0 +1,33 @@
+namespace bloodcat
+test "DERP memory cache stores by URL and replaces previous entry"{
+ let c=DerpCache.new()
+ assert c.get("a") is .None
+ c.put_at("a",wire_request("first"),"one",1)
+ c.put_at("b",wire_request("second"),"two",2)
+ c.put_at("a",wire_request("third"),"three",3)
+ let .Some(a)=c.get("a") else{assert false;return}
+ let .Some(b)=c.get("b") else{assert false;return}
+ assert a.etag=="three"&&a.stored_at==3&&a.data==wire_request("third")
+ assert b.etag=="two"&&b.stored_at==2&&b.data==wire_request("second")
+ DerpCache.close(move c)
+}
+test "DERP fetch fresh cache, HTTP revalidation, stale fallback via loopback"{
+ provide {std.sys.Host,BoundedIO,HTTPBytesDependency,DerpJSONDependency}{
+  let base=w_text(source_test_config(),"base");assert base.starts_with("http://127.0.0.1:")
+  let c=DerpCache.new()
+  let good="{\"Regions\":{\"1\":{\"RegionID\":1}}}"
+  let fresh=fetch_derp_map(0,"${base}derp-ok","client",c)
+  assert fresh is .Ok;let .Some(a)=c.get("${base}derp-ok") else{assert false;return};assert a.etag=="new"
+  assert fetch_derp_map(0,"${base}derp-ok","client",c) is .Ok
+  let old=HTTPBytesDependency.now_ns()-3601000000000i64
+  c.put_at("${base}derp-revalidate",wire_request(good),"old",old)
+  assert fetch_derp_map(0,"${base}derp-revalidate","client",c) is .Ok
+  let .Some(b)=c.get("${base}derp-revalidate") else{assert false;return}
+  assert b.etag=="old"&&b.stored_at>old
+  c.put_at("${base}derp-bad",wire_request(good),"old",old)
+  assert fetch_derp_map(0,"${base}derp-bad","client",c) is .Ok
+  let .Some(s)=c.get("${base}derp-bad") else{assert false;return};assert s.stored_at==old
+  assert fetch_derp_map(0,"${base}derp-503","client",c) is .Invalid
+  DerpCache.close(move c)
+ }
+}

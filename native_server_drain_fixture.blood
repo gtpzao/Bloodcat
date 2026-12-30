@@ -1,0 +1,51 @@
+namespace bloodcat
+pub fn run_server_drain_fixture(data:str) needs {std.sys.Stdio,IdentityDependency,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,NetworkMapDependency,EngineTransportDependency,PeerCallbacksDependency,DERPQueueDependency,TimerDependency,FlowQueueDependency,NetParseDependency,RendezvousDependency,BoundedIO,ConnectionDependency,PipeFixture,std.tasks.Tasks,NativeConnIO,EngineDrainDependency}{
+ let v=std.json.decode<std.json.Value>(data)??.Null
+ let .Some(allowed)=NodePublic.parse(w_text(v,"allowed")) else{std.sys.Stdio.write_out("error allowlist\n")??();return}
+ let .Some(node)=NodePrivate.from_raw32(disco_json_bytes(v.get("key")??.Null)) else{std.sys.Stdio.write_out("error key\n")??();return}
+ let .Some(k)=node.public() else{std.sys.Stdio.write_out("error public key\n")??();return}
+ let .Some(d)=disco_public_for_node(node) else{std.sys.Stdio.write_out("error disco\n")??();return}
+ let .Some(psk)=PresharedKey.from_binary(disco_json_bytes(v.get("psk")??.Null)) else{std.sys.Stdio.write_out("error psk\n")??();return}
+ let p1:u16=8080;let rid=w_int(v,"region");let q=derp_queue_new();let flow=FlowQueueDependency.new()
+ if q==0||flow==0{if q!=0{let _=DERPQueueDependency.close(q)};if flow!=0{let _=FlowQueueDependency.close(flow)};std.sys.Stdio.write_out("error queues\n")??();return}
+ let .Ready {handle}=system_prepare_static() else{let _=DERPQueueDependency.close(q);let _=FlowQueueDependency.close(flow);std.sys.Stdio.write_out("error system\n")??();return}
+ let listeners=ListenerRegistry.new()
+ let a=listeners.open_at("tcp",false,p1,0)
+ if !(a is .Opened{..}){ListenerRegistry.dispose(move listeners);let _=DERPQueueDependency.close(q);let _=FlowQueueDependency.close(flow);isolated_engine_close(handle);std.sys.Stdio.write_out("error listeners\n")??();return}
+ let err=isolated_backend_start_with_flow(handle,node,std.json.encode(v.get("derp")??.Null),rid,psk,false,q,flow,[p1],[])
+ if err!=""{ListenerRegistry.dispose(move listeners);let _=DERPQueueDependency.close(q);let _=FlowQueueDependency.close(flow);isolated_engine_close(handle);std.sys.Stdio.write_out("error $err\n")??();return}
+ let peers=PeerRegistry.new(rid,true);let prefix=ula_text(k);let host=prefix[0..prefix.len()-4]
+ let accepted=0u64;let acks=0i64
+ std.sys.Stdio.write_out("ready\n")??();let end=TimerDependency.now_ns()+8000000000i64
+ provide {PeerApproval.ServerDrainFixture(allowed),PeerMapPublish.Native(handle,k,d,rid,psk,false,true)}{
+  while TimerDependency.now_ns()<end&&accepted==0{
+   if derp_queue_next(q,20) is .Some(ev){if derp_accept_event(q,ev,peers,handle){acks=acks+1}}
+   if flow_queue_next(flow,20) is .Some(ev){
+    if ev is .Route{id,udp:kind,destination,..}{let t=flow_route_token(listeners,kind,host,destination);let _=FlowQueueDependency.respond(flow,id,t)}
+    else if ev is .Delivery{token,udp:kind,conn}{
+     if !kind{if listeners.lookup("tcp",p1) is .Some(binding){if token==binding.generation{accepted=conn}}}
+     if accepted!=conn{let _=ConnectionDependency.close(conn)}
+    }
+   }
+  }
+ }
+ let busy_error="";let drain_result="no connection";let exact=false;let eof=false
+ if accepted!=0{
+  let short=BoundedIO.context_timeout(0,40);busy_error=server_drain_tcp(handle,short);let _=BoundedIO.context_close(short)
+  std.sys.Stdio.write_out("accepted\n")??()
+  let _=NativeConnIO.deadline(accepted,0,2000000000i64);let got:Vec<u8>=[]
+  while true{
+   let buf:Vec<u8>=Vec.filled(32,0u8);let r=native_conn_read(accepted,mut buf)
+   if r.count>0{for i in 0..r.count.to_u64(){got.push(buf.get(i)??0)}}
+   if r.status==1{eof=true;break};if r.status!=0||r.count<=0{break}
+  }
+  let payload:Vec<u8>=[4,6,8,10,12];exact=eof&&got.len()==5
+  for i in 0..got.len(){if (got.get(i)??0)!=(payload.get(i)??0){exact=false;break}}
+  if exact{let w=native_conn_write(accepted,got);exact=w.status==0&&w.count==5}
+  let _=ConnectionDependency.close(accepted)
+  let ctx=BoundedIO.context_timeout(0,1500);drain_result=server_drain_tcp(handle,ctx);let _=BoundedIO.context_close(ctx)
+ }
+ let _=DERPQueueDependency.close(q);let _=FlowQueueDependency.close(flow);ListenerRegistry.dispose(move listeners);isolated_engine_close(handle);PeerRegistry.dispose(move peers)
+ let o=std.json.object();o.push("busy_error",.Str {value:busy_error});o.push("drain_result",.Str {value:drain_result});o.push("echo",.Bool {value:exact});o.push("eof",.Bool {value:eof});o.push("closed",.Bool {value:SystemDependency.step(handle,10)== -1});o.push("acks",w_json_int(acks));let text=std.json.encode(o.finish());std.sys.Stdio.write_out("$text\n")??()
+}
+priv layer PeerApproval.ServerDrainFixture(allowed:NodePublic):PeerApproval{fn allow(k:NodePublic)->bool{allowed.equal(k)}}

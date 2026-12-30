@@ -1,0 +1,15 @@
+namespace bloodcat
+test "identity public derivation deterministic, independent disco key"{
+ provide {IdentityDependency,CryptoDependency}{
+  let .Some(k)=NodePrivate.from_raw32(Vec.filled(32,7u8)) else{assert false;return}
+  let .Some(n)=k.public() else{assert false;return};let .Some(d)=disco_public_for_node(k) else{assert false;return}
+  let .Some(d2)=disco_public_for_node(k) else{assert false;return}
+  assert d.equal(d2);assert n.raw_bytes()!=d.raw_bytes()
+  assert NodePrivate.from_raw32([]) is .None
+ }
+}
+test "new private identity contains matching node/disco keys and nonzero PSK; no secrets emitted"{
+ provide {IdentityDependency,CryptoDependency}{
+  let .Some(k)=new_private_key() else{assert false;return};assert identity_self_check(k)
+ }
+}

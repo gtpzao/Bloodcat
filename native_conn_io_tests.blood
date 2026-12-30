@@ -1,0 +1,17 @@
+namespace bloodcat
+test "Native connection IO preserves EOF and deadline separately from byte count"{
+ provide {NativeConnIO,ConnectionDependency,PipeFixture}{
+  let ids:[u64;2]=[0;2];assert PipeFixture.pair(mut ids,2)==0
+  let buf:Vec<u8>=Vec.filled(8,0u8)
+  assert NativeConnIO.deadline(ids[0],1,-1)==0
+  let timed=native_conn_read(ids[0],mut buf)
+  assert timed.count==0&&timed.status==3
+  assert NativeConnIO.deadline(ids[0],1,0)==0
+  assert ConnectionDependency.close(ids[1])==0
+  let eof=native_conn_read(ids[0],mut buf)
+  assert eof.count==0&&eof.status==1
+  assert ConnectionDependency.close(ids[0])==0
+  let failed=native_conn_read(ids[0],mut buf)
+  assert failed.count<0&&failed.status!=0
+ }
+}

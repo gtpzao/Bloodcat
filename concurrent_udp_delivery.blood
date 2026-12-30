@@ -1,0 +1,34 @@
+// Each TimerDependency worker belongs to the delivered id. Each Accept may
+// acquire a different handle; idle operations resolve the accepted id.
+namespace bloodcat
+pub fn fixture_accept_udp_registry_echo(r:IdleRegistry,b:ListenerBinding,conn:u64,payload:Vec<u8>,timeout_ns:i64,packet_mode:bool)->bool needs {RendezvousDependency,BoundedIO,ConnectionDependency,TimerDependency,NativeConnIO,std.tasks.Tasks}{
+ if !r.register(conn,timeout_ns){let _=ConnectionDependency.close(conn);return false}
+ let channel=b.generation;let port=b.port;let ctx=BoundedIO.context_timeout(0,1500)
+ let jobs:Vec<u64>=[0,1,2]
+ let results:Vec<u64>=provide {Arena,std.tasks.Tasks=std.tasks.PoolTasks}{std.tasks.par_map(jobs.view_of()){i=>
+  if i==0{
+   let bind=ListenerBinding {udp:true,port:port,generation:channel}
+   let accepted=bind.accept_context(ctx)
+   if accepted is .Accepted {token}{
+    let _=NativeConnIO.deadline(token,0,2000000000)
+    let buf:Vec<u8>=Vec.filled(1232,0u8);let addr=""
+    let got:NativeIOResult=if packet_mode{let packet=native_packet_read_from(token,mut buf);addr=packet.address.clone();packet.io}else{native_conn_read(token,mut buf)}
+    r.touch(token,got.status==0)
+    let equal=got.status==0&&got.count==payload.len().to_i64()
+    if packet_mode&&addr==""{equal=false}
+    if equal{for j in 0..payload.len(){if (buf.get(j)??0)!=(payload.get(j)??0){equal=false;break}}}
+    let sent:NativeIOResult=if equal{if packet_mode{native_packet_write_to_peer(token,payload,addr)}else{native_conn_write(token,payload)}}else{NativeIOResult {count:-1,status:4}}
+    if equal{r.touch(token,sent.status==0)}
+    if equal&&sent.status==0&&sent.count==payload.len().to_i64(){1u64}else{0u64}
+   }else{let _=listener_channel_close(channel);0u64}
+  }else if i==1{
+   if listener_deliver(channel,conn) is .Delivered{1u64}else{let _=r.close(conn);0u64}
+  }else{
+   r.run(conn);if r.closed(conn){1u64}else{0u64}
+  }
+ }}
+ let _=BoundedIO.context_close(ctx)
+ let closed=r.closed(conn)&&ConnectionDependency.close(conn)!=0
+ r.retire(conn)
+ closed&&(results.get(0)??0)==1&&(results.get(1)??0)==1&&(results.get(2)??0)==1
+}

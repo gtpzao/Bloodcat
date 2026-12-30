@@ -1,0 +1,39 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Pure CP/LS preflight: never resolves DNS or starts external processes.
+namespace bloodcat
+pub struct SSHPortValidation{pub value:str,pub error:str}
+pub fn validated_ssh_port(input:str)->SSHPortValidation needs {NetParseDependency}{
+ let digit=input.len()>0;for b in wire_request(input){if b<48||b>57{digit=false;break}}
+ if digit{let n=std.num.parse_u64(input)??0;if n>0&&n<=65535{return SSHPortValidation{value:"$n",error:""}}}
+ let a=net_parse("ip","","",input,"");if w_bool(a,"valid"){let ip=w_text(a,"ip");let destination=if ip.contains(":"){"[$ip]:22"}else{"$ip:22"};return SSHPortValidation{value:destination,error:""}}
+ let d=net_parse("flow","",input,"","");if w_bool(d,"valid")&&w_int(d,"port")>0{return SSHPortValidation{value:w_text(d,"destination"),error:""}}
+ let q=w_text(net_parse("quote","",input,"",""),"quote");SSHPortValidation{value:"",error:"invalid port or IP:port $q"}
+}
+pub fn cp_preflight(port:str,args:Vec<str>)->str needs {NetParseDependency,CborBridge,CodecDisplayDependency}{
+ if args.len()<2{return "cp requires at least one source and a target"}
+ let p=validated_ssh_port(port);if p.error!=""{return p.error.clone()};let host=""
+ for arg in args{let q=split_remote_arg(arg);if !q.ok{continue};if host!=""&&host!=q.host{let a=w_text(net_parse("quote","",host,"",""),"quote");let b=w_text(net_parse("quote","",q.host,"",""),"quote");return "all remote paths must name the same server ($a and $b differ)"};host=q.host.clone()}
+ if host==""{return "no remote <tc-addr>:path argument; nothing to copy through tailcat"}
+ if host.contains("."){return "DNS resolution requires a separately authorized fixture"}
+ let quoted=w_text(net_parse("quote","",host,"",""),"quote")
+ let v=parse_cli_display(host);if v is .Invalid{error}{return "invalid tailcat address $quoted: $error"}
+ let q=parse_addr(host);if q is .Invalid{error}{return "invalid tailcat address $quoted: $error"}
+ ""
+}
+pub fn ls_preflight(args:Vec<str>)->str{if args.len()!=1{"ls requires one <tc-addr>[:path] argument"}else{""}}
+pub fn cp_preflight_case(v:std.json.Value)->str needs {NetParseDependency,CborBridge,CodecDisplayDependency}{
+ let op=w_text(v,"op");let o=std.json.object();if op=="port"{let p=validated_ssh_port(w_text(v,"port"));o.push("port",.Str{value:p.value.clone()});o.push("error",.Str{value:p.error.clone()})}else{let args:Vec<str>=[];if (v.get("args")??.Null) is .List{items}{for i in 0..items.len(){args.push(items.get(i).as_str()??"")}};let err=if op=="cp"{cp_preflight(w_text(v,"port"),args)}else{ls_preflight(args)};o.push("error",.Str{value:err})};std.json.encode(o.finish())
+}
+
+test "CP preflight rejects original usage errors before network or processes"{
+ provide {NetParseDependency,CborBridge,CodecDisplayDependency}{
+  assert cp_preflight("22",["foo.txt"])=="cp requires at least one source and a target"
+  assert cp_preflight("22",["foo.txt","bar.txt"])=="no remote <tc-addr>:path argument; nothing to copy through tailcat"
+  assert cp_preflight("22",["tcAAA:x","tcBBB:y"]).contains("all remote paths must name the same server")
+  assert cp_preflight("22",["local.txt","tc%:remote.txt"]).contains("base64 decode")
+  assert validated_ssh_port("00022").value=="22"
+  assert validated_ssh_port("::1").value=="[::1]:22"
+  assert validated_ssh_port("0").error!=""
+  assert ls_preflight([])=="ls requires one <tc-addr>[:path] argument"
+ }
+}

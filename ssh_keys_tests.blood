@@ -1,0 +1,22 @@
+namespace bloodcat
+test "SSH public key handler checks only listed synthetic key"{
+ provide {SSHKeyDependency}{
+  let a="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB fixture";let b="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIC fixture"
+  let h=ssh_public_key_handler(.Some(["#trusted\n$a"]))
+  assert ssh_key_allowed(h,w_text(ssh_parse_line(a),"Fingerprint"))
+  assert !ssh_key_allowed(h,w_text(ssh_parse_line(b),"Fingerprint"))
+  assert ssh_check_public_key(h,w_text(ssh_parse_line(b),"Fingerprint"))==.Some("SSH public key is not authorized")
+  assert ssh_public_key_handler(.None) is .Disabled
+  assert ssh_public_key_handler(.Some([])) is .Invalid {..}
+ }
+}
+test "SSH options forbidden, malformed and empty rejected, comments and Unicode whitespace allowed"{
+ provide {SSHKeyDependency}{
+  let key="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB fixture"
+  assert validate_ssh_authorized_keys([key.clone()]) is .None
+  assert validate_ssh_authorized_keys(["# only comments","","
+"])==.Some("no SSH public keys found")
+  assert validate_ssh_authorized_keys(["command=\"echo no\" $key"])==.Some("authorized keys entry 1, line 1: options are not supported")
+  assert validate_ssh_authorized_keys(["ssh-ed25519 bad"]) is .Some
+ }
+}

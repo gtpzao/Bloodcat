@@ -1,0 +1,104 @@
+// Original TestListen behavioral counterpart on a guarded native engine.
+// Fixed trusted synthetic client; no forwarding or external network.
+namespace bloodcat
+priv layer PeerApproval.OriginalListenFixture(allowed:NodePublic):PeerApproval{
+ fn allow(key:NodePublic)->bool{key.equal(allowed)}
+}
+priv fn fixture_listener_send(b:ListenerBinding,conn:u64,msg:str)->bool needs {RendezvousDependency,BoundedIO,ConnectionDependency,PipeFixture,std.tasks.Tasks}{
+ let accepted=fixture_accept_handle(b,conn);if accepted==0{return false}
+ let bytes=wire_request(msg);let n=PipeFixture.write(accepted,bytes.view_of(),bytes.len())
+ let _=ConnectionDependency.close(accepted);n==bytes.len().to_i64()
+}
+priv fn fixture_local_send(conn:u64)->bool needs {ConnectionDependency,PipeFixture}{
+ let bytes=wire_request("hook\n");let n=PipeFixture.write(conn,bytes.view_of(),bytes.len())
+ let _=ConnectionDependency.close(conn);n==bytes.len().to_i64()
+}
+priv fn fixture_listener_udp_upper(b:ListenerBinding,conn:u64,timeout_ns:i64)->bool needs {RendezvousDependency,BoundedIO,ConnectionDependency,NativeConnIO,TimerDependency,std.tasks.Tasks}{
+ let .Some(idle)=IdlePacketControl.new(conn,timeout_ns) else{let _=ConnectionDependency.close(conn);return false}
+ let accepted=fixture_accept_handle(b,conn);if accepted==0{IdlePacketControl.dispose(move idle);return false}
+ let _=NativeConnIO.deadline(accepted,0,2000000000)
+ let buf:Vec<u8>=Vec.filled(65535,0u8);let n=idle.read(mut buf)
+ let expected=wire_request("meow");let exact=n.status==0&&n.count==4
+ if exact{for i in 0..4{if (buf.get(i)??0)!=(expected.get(i)??0){exact=false;break}}}
+ let out=wire_request("MEOW")
+ let sent:NativeIOResult=if exact{idle.write(out)}else{NativeIOResult {count:-1,status:4}}
+ let _=idle.close();idle.run_timer();IdlePacketControl.dispose(move idle)
+ exact&&sent.status==0&&sent.count==4
+}
+pub fn run_original_listen_fixture(data:str) needs {std.sys.Stdio,std.sys.Env,IdentityDependency,CryptoDependency,CborBridge,EngineEndpointStatusDependency,DerpJSONDependency,HTTPBytesDependency,BoundedIO,NetcheckDependency,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,NetworkMapDependency,EngineTransportDependency,PeerCallbacksDependency,DERPQueueDependency,FlowQueueDependency,TimerDependency,NetParseDependency,RendezvousDependency,ConnectionDependency,PipeFixture,NativeConnIO,std.tasks.Tasks}{
+ let v=std.json.decode<std.json.Value>(data)??.Null
+ let .Some(node)=NodePrivate.from_raw32(disco_json_bytes(v.get("key")??.Null)) else{std.sys.Stdio.write_out("error key\n")??();return}
+ let .Some(allowed)=NodePublic.parse(w_text(v,"allowed")) else{std.sys.Stdio.write_out("error allowlist\n")??();return}
+ let .Some(psk)=PresharedKey.from_binary(disco_json_bytes(v.get("psk")??.Null)) else{std.sys.Stdio.write_out("error psk\n")??();return}
+ let rid=w_int(v,"region");let dm=v.get("derp")??.Null;let regs=dm.get("Regions")??.Null;let region_json=std.json.encode(regs.get("$rid")??.Null)
+ let q=derp_queue_new();let flow=FlowQueueDependency.new();if q==0||flow==0{if q!=0{let _=DERPQueueDependency.close(q)};if flow!=0{let _=FlowQueueDependency.close(flow)};std.sys.Stdio.write_out("error queues\n")??();return}
+ let owner=NativeServerOwner.new(q,flow);let cache=DerpCache.new()
+ original_listen_inner(node,allowed,psk,rid,region_json,q,flow,owner,cache)
+ DerpCache.close(move cache);NativeServerOwner.dispose(move owner);let _=FlowQueueDependency.close(flow);let _=DERPQueueDependency.close(q)
+}
+priv fn original_listen_inner(node:NodePrivate,allowed:NodePublic,psk:PresharedKey,rid:i64,region_json:str,q:u64,flow:u64,owner:NativeServerOwner,cache:DerpCache) needs {std.sys.Stdio,std.sys.Env,IdentityDependency,CryptoDependency,CborBridge,EngineEndpointStatusDependency,DerpJSONDependency,HTTPBytesDependency,BoundedIO,NetcheckDependency,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,NetworkMapDependency,EngineTransportDependency,PeerCallbacksDependency,DERPQueueDependency,FlowQueueDependency,TimerDependency,NetParseDependency,RendezvousDependency,ConnectionDependency,PipeFixture,NativeConnIO,std.tasks.Tasks}{
+ provide {ServerEngine.NativeIsolated(owner),DerpStore.Memory(cache)}{
+  let runtime=ServerRuntime.new()
+  let cfg=ServerStartConfig {started:false,udp_idle_ns:0,key:.Some(node.clone()),psk:psk.clone(),disable_psk:false,hybrid:false,region_json:.Some(region_json.clone()),region_id:rid,derp_url:""}
+  let f=ServerFilterConfig {addr_prefix:"",tcp_ports:.Some([PortRange {first:80,last:81}]),udp_ports:.Some([]),tcp_listeners:[],udp_listeners:[],on_udp:false,tcp_forward:false,udp_forward:false}
+  let a=runtime.listen(0,cfg,f,"tcp",":80",true)
+  let b=runtime.listen(0,cfg,f,"tcp",":0",true)
+  let u=runtime.listen(0,cfg,f,"udp",":9999",true)
+  if a is .Opened {binding:ln80}{if b is .Opened {binding:lnAuto}{if u is .Opened {binding:lnUDP}{
+   let .Some(p)=owner.plan() else{ServerRuntime.dispose(move runtime);std.sys.Stdio.write_out("error plan\n")??();return}
+   let .Some(k)=p.node.public() else{ServerRuntime.dispose(move runtime);std.sys.Stdio.write_out("error key\n")??();return}
+   let .Some(d)=disco_public_for_node(p.node) else{ServerRuntime.dispose(move runtime);std.sys.Stdio.write_out("error disco\n")??();return}
+   let handle=owner.handle();let prefix=ula_text(k);let host=prefix[0..prefix.len()-4].clone()
+   let auto_port=lnAuto.port;let bad=0i64
+   if runtime.listen(0,cfg,f,"tcp4",":80",true) is .Invalid{..}{bad=bad+1}
+   if runtime.listen(0,cfg,f,"unix",":80",true) is .Invalid{..}{bad=bad+1}
+   if runtime.listen(0,cfg,f,"tcp","80",true) is .Invalid{..}{bad=bad+1}
+   if runtime.listen(0,cfg,f,"tcp",":80",true) is .Invalid{..}{bad=bad+1}
+   if runtime.listen(0,cfg,f,"udp",":9999",true) is .Invalid{..}{bad=bad+1}
+   if runtime.listen(0,cfg,f,"tcp","1.2.3.4:99",true) is .Invalid{..}{bad=bad+1}
+   let self_ok=false
+   if runtime.listen(0,cfg,f,"tcp","[$host]:0",true) is .Opened {binding:self_binding}{self_ok=runtime.close_listener(self_binding,f)==""}
+   let start_twice=runtime.start(0,cfg,f,true)=="tailcat: Server.Start called twice"
+   let auto_addr=listener_address(lnAuto,host);let udp_addr=listener_address(lnUDP,host)
+   let addresses_ok=auto_port!=0&&auto_addr.network=="tcp"&&auto_addr.text.ends_with(":$auto_port")&&udp_addr.network=="udp"&&udp_addr.text.ends_with(":9999")&&lnUDP.port==9999
+   if owner.error()!=""||bad!=6||!self_ok||!start_twice||!addresses_ok{ServerRuntime.dispose(move runtime);std.sys.Stdio.write_out("error listener assertions\n")??();return}
+   std.sys.Stdio.write_out("ready $auto_port\n")??()
+   let peers=PeerRegistry.new(rid,true);let deadline=TimerDependency.now_ns()+10000000000
+   let events=0i64;let acks=0i64;let listener80=0i64;let listener_auto=0i64;let hook80=0i64;let hook81=0i64;let udp_echo=0i64;let closed_checks=false
+   let hook_base=1000000000000u64
+   provide {PeerApproval.OriginalListenFixture(allowed),PeerMapPublish.Native(handle,k,d,rid,p.psk,p.hybrid,true)}{
+    while TimerDependency.now_ns()<deadline{
+     if derp_queue_next(q,20) is .Some(ev){events=events+1;if derp_accept_event(q,ev,peers,handle){acks=acks+1}}
+     if flow_queue_next(flow,20) is .Some(ev){
+      if ev is .Route {id,udp,destination,..}{
+       let route=runtime.flow(udp,host,destination,FlowPolicy {local_callback:!udp,forward_callback:false})
+       let token=0u64
+       if route is .Listener {binding}{token=binding.generation}
+       else if route is .Local {port}{if port==80||port==81{token=hook_base+port.to_u64()}}
+       let _=FlowQueueDependency.respond(flow,id,token)
+      }else if ev is .Delivery {token,udp,conn}{
+       if udp&&token==lnUDP.generation{
+        // As in original test, close 80 only after prior listener/hook checks;
+        // do it before the UDP reply so the following dial observes fallback.
+        let first=runtime.close_listener(ln80,f);let second=runtime.close_listener(ln80,f);let accept=ln80.accept()
+        closed_checks=first==""&&second=="use of closed network connection"&&accept is .Invalid {error:"use of closed network connection"}
+        if fixture_listener_udp_upper(lnUDP,conn,p.udp_idle_ns){udp_echo=udp_echo+1}
+       }else if !udp&&token==ln80.generation{if fixture_listener_send(ln80,conn,"listener 80\n"){listener80=listener80+1}}
+       else if !udp&&token==lnAuto.generation{if fixture_listener_send(lnAuto,conn,"listener auto\n"){listener_auto=listener_auto+1}}
+       else if !udp&&token==hook_base+80{if fixture_local_send(conn){hook80=hook80+1}}
+       else if !udp&&token==hook_base+81{if fixture_local_send(conn){hook81=hook81+1}}
+       else{let _=ConnectionDependency.close(conn)}
+      }
+     }
+    }
+   }
+   PeerRegistry.dispose(move peers);runtime.close()
+   let o=std.json.object();o.push("bad",w_json_int(bad));o.push("auto",w_json_int(auto_port.to_i64()));o.push("addresses",.Bool {value:addresses_ok});o.push("self",.Bool {value:self_ok});o.push("start_twice",.Bool {value:start_twice});o.push("closed_checks",.Bool {value:closed_checks});o.push("listener80",w_json_int(listener80));o.push("listener_auto",w_json_int(listener_auto));o.push("hook80",w_json_int(hook80));o.push("hook81",w_json_int(hook81));o.push("udp_echo",w_json_int(udp_echo));o.push("closed",.Bool {value:SystemDependency.step(handle,10)== -1});o.push("acks",w_json_int(acks))
+   let out=std.json.encode(o.finish());std.sys.Stdio.write_out("$out\n")??()
+  }else{std.sys.Stdio.write_out("error UDP listen\n")??()}}else{std.sys.Stdio.write_out("error auto listen\n")??()}}else{std.sys.Stdio.write_out("error TCP listen\n")??()}
+  ServerRuntime.dispose(move runtime)
+ }
+}
+
+
+

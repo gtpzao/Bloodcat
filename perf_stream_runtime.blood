@@ -1,0 +1,53 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Data-plane stream pump. Reuse the payload/read buffers across iterations.
+namespace bloodcat
+pub struct PerfStreamMeasure{pub first:i64,pub last:i64,pub reordered:i64,pub jitter:f64}
+priv fn perf_wait_ns(n:i64) needs {std.tasks.Tasks}{if n>0{try{std.tasks.sleep(std.time.nanos(n.to_u64()))?}catch{std.tasks.Cancelled{}=>()}}}
+pub fn perf_stream_send(t:PerfRuntimeTest,index:i64,start:i64) needs {NativeConnIO,TimerDependency,ConnectionDependency,std.sys.Clock,std.tasks.Tasks}{
+ let .Some(s)=t.stream(index) else{return}
+ let length=t.params.length.to_u64();let capacity=if length>65536{65536}else{length};let buf:Vec<u8>=Vec.filled(capacity,0u8)
+ for i in 0..capacity{buf[i]=(i&255u64).to_u8()}
+ let udp=t.params.proto=="udp";let sent=0i64;let seq=0u64;let next=0i64
+ let step=if t.params.bitrate>0{(t.params.length.to_f64()*8.0*1000000000.0/t.params.bitrate.to_f64()).to_i64()}else{0}
+ while !t.snapshot().ended{
+  let now=TimerDependency.now_ns();if t.params.bytes>0{if sent>=t.params.bytes{break}}else if now-start>=t.params.duration{break}
+  if step>0{if next==0{next=now};if next>now{perf_wait_ns(next-now)};next+=step}
+  let n=length
+  if udp{
+   if !perf_header_write(mut buf,PerfUDPHeader{id:t.id.clone(),stream:index.to_u16(),flags:0,seq:seq,send_time:std.time.wall_ns()}){t.finish("invalid test id");return};seq+=1
+  }else if t.params.bytes>0&&t.params.bytes-sent<length.to_i64(){n=(t.params.bytes-sent).to_u64()}
+  let offset=0u64;while offset<n{let left=n-offset;let size=if left>capacity{capacity}else{left};let status:[i32;1]=[4];let wrote=NativeConnIO.io(s.handle,1,mut buf.view_of_mut(),size,mut status);if status[0]!=0||wrote!=size.to_i64(){let code=status[0];if !t.snapshot().ended{t.finish("stream $index: write failed ($code)")};return};offset+=size}
+  sent+=n.to_i64();t.count(true,n.to_i64(),if udp{1}else{0})
+ }
+}
+pub fn perf_stream_end(t:PerfRuntimeTest,index:i64)->bool needs {NativeConnIO,TimerDependency,std.sys.Clock}{
+ let .Some(s)=t.stream(index) else{return false}
+ if t.params.proto=="tcp"{return NativeConnIO.halfclose(s.handle)==0}
+ let payload=perf_header_encode(PerfUDPHeader{id:t.id.clone(),stream:index.to_u16(),flags:2,seq:0,send_time:std.time.wall_ns()})??[]
+ for i in 0..PERF_FIN_REPEAT{let w=native_conn_write(s.handle,payload);if w.status!=0||w.count!=32{return false}};true
+}
+pub fn perf_stream_receive(t:PerfRuntimeTest,index:i64)->PerfStreamMeasure needs {NativeConnIO,TimerDependency,ConnectionDependency,std.sys.Clock}{
+ let m=PerfStreamMeasure{first:0,last:0,reordered:0,jitter:0.0}
+ let .Some(s)=t.stream(index) else{return m}
+ let udp=t.params.proto=="udp";let st=PerfRecvStats.new(t.id)
+ if s.pending.len()>0{
+  let now=TimerDependency.now_ns()
+  if udp{if st.process(s.pending,std.time.wall_ns()){return m};t.count(false,st.bytes,st.datagrams)}
+  else{m.first=now;m.last=now;t.count(false,s.pending.len().to_i64(),0)}
+ }
+ let cap=65536u64;let buf:Vec<u8>=Vec.filled(cap,0u8)
+ while !t.snapshot().ended{
+  let r=native_conn_read(s.handle,mut buf);let now=TimerDependency.now_ns()
+  if r.count>0&&r.count.to_u64()<=cap{
+   if udp{
+    let bytes=st.bytes;let datagrams=st.datagrams;let fin=st.process_n(buf,r.count.to_u64(),std.time.wall_ns());t.count(false,st.bytes-bytes,st.datagrams-datagrams);if fin{break}
+   }else{if m.first==0{m.first=now};m.last=now;t.count(false,r.count,0)}
+  }
+  if r.status!=0{if r.status!=1&&!t.snapshot().peer_done&&!t.snapshot().ended{let code=r.status;t.finish("stream $index: read failed ($code)")};break}
+ }
+ if udp{m.first=st.first_recv;m.last=st.last_recv;m.reordered=st.reordered;m.jitter=st.jitter};m
+}
+
+
+
+

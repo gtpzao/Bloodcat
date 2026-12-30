@@ -1,0 +1,178 @@
+// Copyright (c) Tailscale Inc & contributors
+// SPDX-License-Identifier: BSD-3-Clause
+// Port of wire.go: wire models and DERP projection. CBOR serialization boundary pending.
+namespace bloodcat_web
+pub struct WireNode {
+ pub name:str, pub region_id:i64, pub host_name:str, pub cert_name:str,
+ pub ipv4:str, pub ipv6:str, pub stun_port:i64, pub derp_port:i64, pub insecure_for_tests:bool
+}
+pub struct WireRegion {pub region_id:i64,pub region_code:str,pub region_name:str,pub nodes:Vec<Option<WireNode>>}
+pub struct WireConnInfo {pub server_public:NodePublic,pub server_disco_public:Option<DiscoPublic>,pub preshared_key:Option<Vec<u8>>,pub hybrid:bool,pub regions:Vec<Option<WireRegion>>,pub region_id:i64}
+pub fn wire_psk_text(bytes:Vec<u8>)->str{let out:str="psk:";for b in bytes{std.text.push_hex_u64(mut out,b.to_u64(),2u64)};out}
+pub fn wire_field_names()->Vec<(str,str)>{
+ [("p","ServerPublic"),("k","ServerDiscoPublic"),("q","PresharedKey"),("y","Hybrid"),("r","Region"),("i","RegionID"),("c","RegionCode"),("m","RegionName"),("N","Nodes"),("n","Name"),("h","HostName"),("t","CertName"),("4","IPv4"),("6","IPv6"),("s","STUNPort"),("d","DERPPort"),("x","InsecureForTests")]
+}
+priv fn w_text(v:std.json.Value,k:str)->str{(v.get(k)??.Null).as_str()??""}
+priv fn w_int(v:std.json.Value,k:str)->i64{(v.get(k)??.Null).as_i64()??0}
+priv fn w_bool(v:std.json.Value,k:str)->bool{(v.get(k)??.Null).as_bool()??false}
+pub fn wire_region_of(r:std.json.Value)->WireRegion{
+ let nodes:Vec<Option<WireNode>>=[]
+ if (r.get("Nodes")??.Null) is .List {items}{
+  for i in 0..items.len(){let n=items.get(i);if !w_bool(n,"STUNOnly"){
+    nodes.push(.Some(WireNode {name:w_text(n,"Name"),region_id:w_int(n,"RegionID"),host_name:w_text(n,"HostName"),cert_name:w_text(n,"CertName"),ipv4:w_text(n,"IPv4"),ipv6:w_text(n,"IPv6"),stun_port:w_int(n,"STUNPort"),derp_port:w_int(n,"DERPPort"),insecure_for_tests:w_bool(n,"InsecureForTests")}))
+  }}
+ }
+ WireRegion { region_id:w_int(r,"RegionID"),region_code:w_text(r,"RegionCode"),region_name:w_text(r,"RegionName"),nodes:move nodes }
+}
+priv fn w_json_int(n:i64)->std.json.Value{std.json.Value.from_i64(n)}
+pub fn wire_node_json(n:WireNode)->std.json.Value{
+ let o=std.json.object()
+ if n.name!=""{o.push("Name",.Str {value:n.name.clone()})}
+ if n.region_id!=0{o.push("RegionID",w_json_int(n.region_id))}
+ if n.host_name!=""{o.push("HostName",.Str {value:n.host_name.clone()})}
+ if n.cert_name!=""{o.push("CertName",.Str {value:n.cert_name.clone()})}
+ if n.ipv4!=""{o.push("IPv4",.Str {value:n.ipv4.clone()})}
+ if n.ipv6!=""{o.push("IPv6",.Str {value:n.ipv6.clone()})}
+ if n.stun_port!=0{o.push("STUNPort",w_json_int(n.stun_port))}
+ if n.derp_port!=0{o.push("DERPPort",w_json_int(n.derp_port))}
+ if n.insecure_for_tests{o.push("InsecureForTests",.Bool {value:true})}
+ o.finish()
+}
+pub fn wire_region_json(r:WireRegion)->std.json.Value{
+ let o=std.json.object()
+ if r.region_id!=0{o.push("RegionID",w_json_int(r.region_id))}
+ if r.region_code!=""{o.push("RegionCode",.Str {value:r.region_code.clone()})}
+ if r.region_name!=""{o.push("RegionName",.Str {value:r.region_name.clone()})}
+ if r.nodes.len()>0{let ns:Vec<str>=[];for n in r.nodes{if n is .Some(v){ns.push(std.json.encode(wire_node_json(v)))}else{ns.push("null")}};let joined=std.text.join(ns,",");o.push("Nodes",std.json.decode<std.json.Value>("[$joined]")??.Null)}
+ o.finish()
+}
+pub fn wire_case(v:std.json.Value)->str{
+ let op=w_text(v,"op")
+ if op=="psk"{let bytes=disco_json_bytes(v.get("bytes")??.Null);return std.json.encode(wire_psk_text(bytes))}
+ std.json.encode(wire_region_json(wire_region_of(v.get("region")??.Null)))
+}
+priv fn wire_scalar(v:std.json.Value)->str{"[\"v\",${std.json.encode(v)}]"}
+priv fn wire_pair(k:str,v:str)->str{"[${std.json.encode(k)},$v]"}
+priv fn wire_str_pair(k:str,s:str)->str{wire_pair(k,wire_scalar(.Str {value:s.clone()}))}
+priv fn wire_int_pair(k:str,n:i64)->str{wire_pair(k,wire_scalar(w_json_int(n)))}
+priv fn wire_map(fields:Vec<str>)->str{"[\"m\",[${std.text.join(fields,",")}]]"}
+priv fn wire_array(items:Vec<str>)->str{"[\"a\",[${std.text.join(items,",")}]]"}
+pub fn wire_node_descriptor(n:WireNode)->str{
+ let fields:Vec<str>=[]
+ if n.name!=""{fields.push(wire_str_pair("n",n.name))}
+ if n.region_id!=0{fields.push(wire_int_pair("i",n.region_id))}
+ if n.host_name!=""{fields.push(wire_str_pair("h",n.host_name))}
+ if n.cert_name!=""{fields.push(wire_str_pair("t",n.cert_name))}
+ if n.ipv4!=""{fields.push(wire_str_pair("4",n.ipv4))}
+ if n.ipv6!=""{fields.push(wire_str_pair("6",n.ipv6))}
+ if n.stun_port!=0{fields.push(wire_int_pair("s",n.stun_port))}
+ if n.derp_port!=0{fields.push(wire_int_pair("d",n.derp_port))}
+ if n.insecure_for_tests{fields.push(wire_pair("x","[\"v\",true]"))}
+ wire_map(fields)
+}
+pub fn wire_region_descriptor(r:WireRegion)->str{
+ let fields:Vec<str>=[]
+ if r.region_id!=0{fields.push(wire_int_pair("i",r.region_id))}
+ if r.region_code!=""{fields.push(wire_str_pair("c",r.region_code))}
+ if r.region_name!=""{fields.push(wire_str_pair("m",r.region_name))}
+ if r.nodes.len()>0{let ns:Vec<str>=[];for n in r.nodes{if n is .Some(v){ns.push(wire_node_descriptor(v))}else{ns.push("[\"v\",null]")}};fields.push(wire_pair("N",wire_array(ns)))}
+ wire_map(fields)
+}
+pub fn wire_descriptor_case(v:std.json.Value)->str{
+ wire_region_descriptor(wire_region_of(v.get("region")??.Null))
+}
+pub fn derp_node_json(n:WireNode)->std.json.Value{
+ let o=std.json.object()
+ o.push("Name",.Str {value:n.name.clone()});o.push("RegionID",w_json_int(n.region_id));o.push("HostName",.Str {value:n.host_name.clone()})
+ if n.cert_name!=""{o.push("CertName",.Str {value:n.cert_name.clone()})}
+ if n.ipv4!=""{o.push("IPv4",.Str {value:n.ipv4.clone()})}
+ if n.ipv6!=""{o.push("IPv6",.Str {value:n.ipv6.clone()})}
+ if n.stun_port!=0{o.push("STUNPort",w_json_int(n.stun_port))}
+ if n.derp_port!=0{o.push("DERPPort",w_json_int(n.derp_port))}
+ if n.insecure_for_tests{o.push("InsecureForTests",.Bool {value:true})}
+ o.finish()
+}
+pub fn derp_region(r:WireRegion)->std.json.Value{
+ let o=std.json.object()
+ o.push("RegionID",w_json_int(r.region_id));o.push("RegionCode",.Str {value:r.region_code.clone()});o.push("RegionName",.Str {value:r.region_name.clone()})
+ if r.nodes.len()==0{o.push("Nodes",.Null)}else{
+  let ns:Vec<str>=[];for n in r.nodes{if n is .Some(v){ns.push(std.json.encode(derp_node_json(v)))}else{ns.push("null")}}
+  let joined=std.text.join(ns,",");o.push("Nodes",std.json.decode<std.json.Value>("[$joined]")??.Null)
+ }
+ o.finish()
+}
+priv fn wire_bytes_descriptor(v:Vec<u8>)->str{let hex:str="";for b in v{std.text.push_hex_u64(mut hex,b.to_u64(),2u64)};"[\"b\",\"$hex\"]"}
+pub fn wire_conn_descriptor(w:WireConnInfo)->str{
+ let fields:Vec<str>=[]
+ fields.push(wire_pair("p",wire_bytes_descriptor(w.server_public.raw_bytes())))
+ if w.server_disco_public is .Some(d){fields.push(wire_pair("k",wire_bytes_descriptor(d.raw_bytes())))}
+ if w.preshared_key is .Some(v){if v.len()>0{fields.push(wire_pair("q",wire_bytes_descriptor(v)))}}
+ if w.hybrid{fields.push(wire_pair("y","[\"v\",true]"))}
+ if w.regions.len()>0{
+  let rs:Vec<str>=[]; for r in w.regions{if r is .Some(v){rs.push(wire_region_descriptor(v))}else{rs.push("[\"v\",null]")}}
+  fields.push(wire_pair("r",wire_array(rs)))
+ }
+ if w.region_id!=0{fields.push(wire_int_pair("i",w.region_id))}
+ wire_map(fields)
+}
+pub fn wire_conn_descriptor_case(v:std.json.Value)->str{
+ let .Some(k)=NodePublic.from_raw32(disco_json_bytes(v.get("server")??.Null)) else{return "null"}
+ let d=DiscoPublic.from_raw32(disco_json_bytes(v.get("disco")??.Null))
+ let regions:Vec<Option<WireRegion>>=[]
+ if (v.get("regions")??.Null) is .List {items}{
+  for i in 0..items.len(){let r=items.get(i);if r is .Null{regions.push(.None)}else{regions.push(.Some(wire_region_of(r)))}}
+ }
+ let w=WireConnInfo {server_public:move k,server_disco_public:move d,preshared_key:.Some(disco_json_bytes(v.get("psk")??.Null)),hybrid:w_bool(v,"hybrid"),regions:move regions,region_id:w_int(v,"id")}
+ wire_conn_descriptor(w)
+}
+pub fn wire_schema()->str{
+ let n="[\"struct\",[[\"n\",\"str\"],[\"i\",\"int\"],[\"h\",\"str\"],[\"t\",\"str\"],[\"4\",\"str\"],[\"6\",\"str\"],[\"s\",\"int\"],[\"d\",\"int\"],[\"x\",\"bool\"]]]"
+ let r="[\"struct\",[[\"i\",\"int\"],[\"c\",\"str\"],[\"m\",\"str\"],[\"N\",[\"slice\",[\"ptr\",$n]]]]]"
+ "[\"struct\",[[\"p\",\"bytes\"],[\"k\",[\"ptr\",\"bytes\"]],[\"q\",\"bytes\"],[\"y\",\"bool\"],[\"r\",[\"slice\",[\"ptr\",$r]]],[\"i\",\"int\"]]]"
+}
+priv fn desc_kind(v:std.json.Value)->str{(v.at(0)??.Null).as_str()??""}
+priv fn desc_value(v:std.json.Value)->std.json.Value{v.at(1)??.Null}
+priv fn desc_field(v:std.json.Value,k:str)->std.json.Value{
+ if desc_kind(v)!="m"{return .Null}
+ if desc_value(v) is .List {items}{for i in 0..items.len(){let pair=items.get(i);if ((pair.at(0)??.Null).as_str()??"")==k{return pair.at(1)??.Null}}}
+ .Null
+}
+priv fn desc_str(v:std.json.Value,k:str)->str{desc_value(desc_field(v,k)).as_str()??""}
+priv fn desc_int(v:std.json.Value,k:str)->i64{desc_value(desc_field(v,k)).as_i64()??0}
+priv fn desc_bool(v:std.json.Value,k:str)->bool{desc_value(desc_field(v,k)).as_bool()??false}
+priv fn desc_bytes(v:std.json.Value)->Option<Vec<u8>>{
+ if desc_kind(v)!="b"{return .None}
+ let hex=desc_value(v).as_str()??"";if hex.len()%2!=0{return .None}
+ let out:Vec<u8>=[];for i in 0..(hex.len()/2){let a=hex.byte(i*2);let b=hex.byte(i*2+1);if !hex_digit(a)||!hex_digit(b){return .None};out.push(hex_value(a)*16+hex_value(b))}
+ .Some(out)
+}
+priv fn wire_node_from_desc(v:std.json.Value)->WireNode{
+ WireNode {name:desc_str(v,"n"),region_id:desc_int(v,"i"),host_name:desc_str(v,"h"),cert_name:desc_str(v,"t"),ipv4:desc_str(v,"4"),ipv6:desc_str(v,"6"),stun_port:desc_int(v,"s"),derp_port:desc_int(v,"d"),insecure_for_tests:desc_bool(v,"x")}
+}
+priv fn wire_region_from_desc(v:std.json.Value)->WireRegion{
+ let ns:Vec<Option<WireNode>>=[]
+ if desc_value(desc_field(v,"N")) is .List{items}{for i in 0..items.len(){let item=items.get(i);if desc_kind(item)=="m"{ns.push(.Some(wire_node_from_desc(item)))}else{ns.push(.None)}}}
+ WireRegion {region_id:desc_int(v,"i"),region_code:desc_str(v,"c"),region_name:desc_str(v,"m"),nodes:move ns}
+}
+pub fn wire_conn_from_desc(v:std.json.Value)->Option<WireConnInfo>{
+ if desc_kind(v)!="m"{return .None}
+ let p=desc_bytes(desc_field(v,"p"))??Vec.filled(32,0u8)
+ let .Some(k)=NodePublic.from_raw32(p) else{return .None}
+ let d:Option<DiscoPublic>=if desc_bytes(desc_field(v,"k")) is .Some(b){let .Some(x)=DiscoPublic.from_raw32(b) else{return .None};.Some(x)}else{.None}
+ let rs:Vec<Option<WireRegion>>=[]
+ if desc_value(desc_field(v,"r")) is .List{items}{for i in 0..items.len(){let item=items.get(i);if desc_kind(item)=="m"{rs.push(.Some(wire_region_from_desc(item)))}else{rs.push(.None)}}}
+ .Some(WireConnInfo {server_public:move k,server_disco_public:move d,preshared_key:desc_bytes(desc_field(v,"q")),hybrid:desc_bool(v,"y"),regions:move rs,region_id:desc_int(v,"i")})
+}
+pub fn wire_conn_raw_json(w:WireConnInfo)->std.json.Value{
+ let o=std.json.object();o.push("ServerPublic",.Str {value:w.server_public.text()})
+ if w.server_disco_public is .Some(d){o.push("ServerDiscoPublic",.Str {value:d.text()})}
+ if w.preshared_key is .Some(b){if b.len()>0{o.push("PresharedKey",.Str {value:wire_psk_text(b)})}}
+ if w.hybrid{o.push("Hybrid",.Bool {value:true})}
+ if w.regions.len()>0{
+  let rs:Vec<str>=[];for r in w.regions{if r is .Some(v){rs.push(std.json.encode(wire_region_json(v)))}else{rs.push("null")}}
+  let joined=std.text.join(rs,",");o.push("Region",std.json.decode<std.json.Value>("[$joined]")??.Null)
+ }
+ if w.region_id!=0{o.push("RegionID",w_json_int(w.region_id))}
+ o.finish()
+}
+pub fn wire_decode_case(v:std.json.Value)->str{if wire_conn_from_desc(v) is .Some(w){std.json.encode(wire_conn_raw_json(w))}else{"null"}}

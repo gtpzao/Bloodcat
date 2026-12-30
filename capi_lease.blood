@@ -1,0 +1,34 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Live lease state for native C API callbacks. No real resource IO in this layer.
+namespace bloodcat
+pub struct CapiLease{pub resource:u64,pub token:u64,pub initial_status:i64,pub has_deadline:bool,pub deadline:i64}
+pub enum CapiLeaseResult{Ready{lease:CapiLease},Invalid{code:i64}}
+pub fn CapiRegistry.is_live(r:CapiRegistry,id:u64)->bool{r.state.with(|mut s:CapiRegistryState|->bool{s.entries.contains(id)})}
+pub fn CapiRegistry.token_entry(r:CapiRegistry,id:u64)->Option<CapiEntry>{
+ r.state.with(|mut s:CapiRegistryState|->Option<CapiEntry>{let .Some(e)=s.entries.get_cloned(id) else{return .None};if e.kind!="token"{return .None};.Some(e)})
+}
+pub fn CapiRegistry.begin_lease_at(r:CapiRegistry,id:u64,token:u64,kind:str,now:i64)->CapiLeaseResult{
+ let .Some(e)=r.borrow(id) else{return .Invalid{code:CAPI_CLOSED}}
+ if e.kind!=kind{let _=r.release(id);return .Invalid{code:CAPI_INVALID_ARGUMENT}}
+ let q=r.token_context_at(token,now);if q.code!=0{let _=r.release(id);return .Invalid{code:q.code}}
+ if q.context!=0{let _=r.release(id);return .Invalid{code:q.context}}
+ let tok=r.token_entry(token);let deadline=0i64;let has_deadline=false;if tok is .Some(t){deadline=t.deadline;has_deadline=t.has_deadline}
+ if !r.is_live(id){let _=r.release(id);return .Invalid{code:CAPI_CLOSED}}
+ .Ready{lease:CapiLease{resource:id,token:token,initial_status:q.context,has_deadline:has_deadline,deadline:deadline}}
+}
+pub fn CapiRegistry.lease_status_at(r:CapiRegistry,c:CapiLease,now:i64)->i64{
+ if !r.is_live(c.resource){return CAPI_CLOSED};if c.token==0{return CAPI_OK}
+ let q=r.token_context_at(c.token,now);if q.code==CAPI_CLOSED{if c.has_deadline&&now>=c.deadline{return CAPI_TIMEOUT};return CAPI_CANCELLED}
+ if q.code!=0{return q.code};q.context
+}
+pub fn CapiRegistry.end_lease(r:CapiRegistry,c:CapiLease,error:i64)->i64{
+ let live=r.is_live(c.resource);let _=r.release(c.resource);if error!=0&&!live{CAPI_CLOSED}else{error}
+}
+test "C API borrowed lease observes retirement and token cancellation"{
+ let r=CapiRegistry.new();let parent=r.register("dummy",0,CAPI_OK);let child=r.register("dummy",parent.handle,CAPI_OK);let token=r.new_token_at(100,1000)
+ let .Ready{lease}=r.begin_lease_at(child.handle,token.handle,"dummy",1001) else{assert false;return}
+ assert r.lease_status_at(lease,1099)==CAPI_OK;assert r.lease_status_at(lease,1100)==CAPI_TIMEOUT
+ let retired=r.retire_tree(parent.handle);assert retired.len()==2;assert !r.finalize_retired(child.handle);assert r.lease_status_at(lease,1101)==CAPI_CLOSED
+ assert r.end_lease(lease,CAPI_CANCELLED)==CAPI_CLOSED;assert r.finalize_retired(child.handle);assert r.finalize_retired(parent.handle)
+ let resource=r.register("dummy",0,CAPI_OK);let tok=r.new_token(-1);let .Ready{lease:c}=r.begin_lease_at(resource.handle,tok.handle,"dummy",0) else{assert false;return};assert r.close_idle_tree(tok.handle)==CAPI_OK;assert r.lease_status_at(c,0)==CAPI_CANCELLED;assert r.end_lease(c,CAPI_CANCELLED)==CAPI_CANCELLED;CapiRegistry.dispose(move r)
+}

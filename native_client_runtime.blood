@@ -1,0 +1,312 @@
+// Split client initLocked and backend Start as in the original. Under the
+// existing guard, no external DERP or non-isolated engine is allowed.
+namespace bloodcat
+pub fn native_client_init(h:u64,node:NodePrivate,queue:u64)->str needs {IdentityDependency,EngineConfigDependency,EngineLifecycleDependency,EngineTransportDependency,DERPQueueDependency}{
+ if !prepare_engine_config(h,node,false){return "configure"}
+ if DERPQueueDependency.bind(h,queue)!=0{return "derp queue"}
+ if EngineLifecycleDependency.step(h,1,1)!=0{return "createEngine: engine"}
+ if EngineLifecycleDependency.step(h,2,5000000000)!=0{return "newNetstack: netstack"}
+ if EngineLifecycleDependency.step(h,3,1)!=0{return "configure netstack"}
+ if EngineLifecycleDependency.client_deny_inbound(h)!=0{return "client inbound gate"}
+ let .Some(k)=node.public() else{return "public key"}
+ let plan=FilterPlan {matches:[],local:[ula_text(k)],log_ula:true}
+ let raw=wire_request(filter_plan_json(plan,""))
+ if EngineTransportDependency.filter_set(h,raw.view_of(),raw.len())!=0{return "filter"}
+ if EngineLifecycleDependency.step(h,4,0)!=0{return "tun"}
+ ""
+}
+pub fn native_client_begin(h:u64,node:NodePrivate,server:NodePublic,server_disco:DiscoPublic,derp_json:str,rid:i64,psk:PresharedKey,hybrid:bool)->str needs {IdentityDependency,EngineLifecycleDependency,EngineTransportDependency,PeerCallbacksDependency,NetworkMapDependency}{
+ let .Some(k)=node.public() else{return "public key"}
+ let .Some(d)=disco_public_for_node(node) else{return "disco public"}
+ if EngineLifecycleDependency.step(h,5,0)!=0{return "start netstack"}
+ if !isolated_transport_private(h,node,wire_request(derp_json)){return "transport"}
+ let plan=backend_start_plan(k,d,.Some(server.clone()),server_disco,rid)
+ if !peer_callbacks_publish(h,plan.map,psk,hybrid,.Some(server.clone()),true){return "map callbacks"}
+ let o=std.json.object();o.push("WG",prefixes_json(plan.wg_addresses));o.push("Router",prefixes_json(plan.router_local))
+ let conf=wire_request(std.json.encode(o.finish()))
+ if EngineTransportDependency.reconfig(h,conf.view_of(),conf.len())!=0{return "reconfig"}
+ ""
+}
+pub struct NativeClientConfig {pub server:str,pub configured_key:Option<NodePrivate>,pub derp_url:str,pub provided_map:Option<str>}
+priv struct NativeClientState {priv key:Option<NodePrivate>,priv conn:Option<ConnInfo>,priv handle:u64,priv queue:u64,priv started:bool,priv acknowledged:bool,priv region_id:i64,priv region_json:str,priv closed:bool,priv latch:u64,priv worker_active:bool,priv worker_stop:bool,priv endpoints:Vec<str>,priv worker_acks:i64,priv worker_ads:i64}
+pub struct NativeClientRuntime {priv config:NativeClientConfig,priv state:std.sync.Mutex<NativeClientState>}
+pub fn NativeClientRuntime.new(cfg:NativeClientConfig)->NativeClientRuntime{
+ NativeClientRuntime {config:NativeClientConfig {server:cfg.server.clone(),configured_key:if cfg.configured_key is .Some(k){.Some(k.clone())}else{.None},derp_url:cfg.derp_url.clone(),provided_map:if cfg.provided_map is .Some(m){.Some(m.clone())}else{.None}},state:std.sync.Mutex.new(NativeClientState {key:.None,conn:.None,handle:0,queue:0,started:false,acknowledged:false,region_id:0,region_json:"",closed:false,latch:0,worker_active:false,worker_stop:false,endpoints:[],worker_acks:0,worker_ads:0})}
+}
+priv fn client_key_locked(mut s:NativeClientState,cfg:NativeClientConfig)->Option<NodePrivate> needs {IdentityDependency,CryptoDependency}{
+ if s.key is .Some(k){return .Some(k.clone())}
+ let .Some(k)=server_start_key(cfg.configured_key) else{return .None}
+ s.key=.Some(k.clone());.Some(k)
+}
+pub fn NativeClientRuntime.public_key(c:NativeClientRuntime)->Option<NodePublic> needs {IdentityDependency,CryptoDependency}{
+ c.state.with(|mut s:NativeClientState|->Option<NodePublic>{
+  if client_key_locked(mut s,c.config) is .Some(k){k.public()}else{.None}
+ })
+}
+pub fn NativeClientRuntime.derp_region(c:NativeClientRuntime)->Option<str>{
+ c.state.with(|mut s:NativeClientState|->Option<str>{if s.started&&s.region_json!=""{.Some(s.region_json.clone())}else{.None}})
+}
+pub fn NativeClientRuntime.handle(c:NativeClientRuntime)->u64{c.state.with(|mut s:NativeClientState|->u64{s.handle})}
+priv fn client_release_locked(mut s:NativeClientState) needs {DERPQueueDependency,EngineLifecycleDependency,SystemDependency,BroadcastLatchDependency}{
+ if s.latch!=0{let _=BroadcastLatchDependency.close(s.latch);s.latch=0}
+ if s.queue!=0{let _=DERPQueueDependency.close(s.queue);s.queue=0}
+ if s.handle!=0{isolated_engine_close(s.handle);s.handle=0}
+ s.started=false;s.conn=.None
+}
+priv fn client_init_locked(mut s:NativeClientState,cfg:NativeClientConfig)->str needs {IdentityDependency,CryptoDependency,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,EngineTransportDependency,DERPQueueDependency,BroadcastLatchDependency,CborBridge}{
+ if s.handle!=0{return ""}
+ let parsed=parse_addr(cfg.server)
+ if parsed is .Invalid {error}{return error.clone()}
+ let .Ok {conn}=parsed else{return "invalid tailcat address"}
+ if conn.server_disco_public.is_zero(){return "legacy tailcat address lacks a separate disco key; generate a new address with an updated tailcat server"}
+ let .Some(node)=client_key_locked(mut s,cfg) else{return "generating node key failed"}
+ let q=derp_queue_new();if q==0{return "derp queue"}
+ let .Ready {handle}=system_prepare_static() else{let _=DERPQueueDependency.close(q);return "system"}
+ let error=native_client_init(handle,node,q)
+ if error!=""{let _=DERPQueueDependency.close(q);isolated_engine_close(handle);return error.clone()}
+ let latch=BroadcastLatchDependency.new();if latch==0{let _=DERPQueueDependency.close(q);isolated_engine_close(handle);return "ack channel"}
+ s.handle=handle;s.queue=q;s.latch=latch;s.conn=.Some(conn);s.closed=false;""
+}
+priv fn client_start_locked(mut s:NativeClientState,cfg:NativeClientConfig,ctx:u64)->str needs {IdentityDependency,CryptoDependency,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,EngineTransportDependency,DERPQueueDependency,BroadcastLatchDependency,CborBridge,HTTPBytesDependency,DerpJSONDependency,BoundedIO,NetcheckDependency,DerpStore,PeerCallbacksDependency,NetworkMapDependency}{
+ if s.closed{return "use of closed network connection"}
+ if s.started{return ""}
+ let error=client_init_locked(mut s,cfg);if error!=""{return error.clone()}
+ let .Some(conn)=s.conn else{return "missing connection descriptor"}
+ let regions:Vec<str>=[];for r in conn.regions{regions.push(std.json.encode(derp_region(r)))}
+ // The runtime remains isolated; never fetch a public map in this test path.
+ if regions.len()==0&&conn.region_id!=0&&cfg.provided_map is .None&&!runtime_map_allowed(cfg.derp_url){return "isolated DERP map required"}
+ let result=expand_regions_using_store(ctx,conn.region_id,regions,cfg.provided_map,cfg.derp_url,"client",false,true)
+ if result is .Invalid {error}{return error.clone()}
+ let .Ok {expanded}=result else{return "region expansion failed"}
+ if expanded.regions.len()==0{return "no DERP regions in tailcat address"}
+ let first=expanded.regions.get(0)??"null";let rid=w_int(std.json.decode<std.json.Value>(first)??.Null,"RegionID")
+ let map=std.json.object()
+ for text in expanded.regions{let r=std.json.decode<std.json.Value>(text)??.Null;let id=w_int(r,"RegionID");map.push("$id",r)}
+ let dm=std.json.object();dm.push("Regions",map.finish())
+ let .Some(node)=s.key else{return "missing node key"}
+ let .Some(psk)=PresharedKey.from_binary(conn.psk) else{return "invalid preshared key"}
+ let begin=native_client_begin(s.handle,node,conn.server_public,conn.server_disco_public,std.json.encode(dm.finish()),rid,psk,conn.hybrid)
+ if begin!=""{client_release_locked(mut s);return begin.clone()}
+ s.region_id=rid;s.region_json=first.clone();s.started=true;""
+}
+pub fn NativeClientRuntime.ensure_started(c:NativeClientRuntime,ctx:u64)->str needs {IdentityDependency,CryptoDependency,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,EngineTransportDependency,DERPQueueDependency,BroadcastLatchDependency,CborBridge,HTTPBytesDependency,DerpJSONDependency,BoundedIO,NetcheckDependency,DerpStore,PeerCallbacksDependency,NetworkMapDependency}{
+ c.state.with(|mut s:NativeClientState|->str{client_start_locked(mut s,c.config,ctx)})
+}
+pub fn NativeClientRuntime.close(c:NativeClientRuntime) needs {DERPQueueDependency,EngineLifecycleDependency,SystemDependency,BroadcastLatchDependency}{
+
+ let pair=c.state.with(|mut s:NativeClientState|->(u64,u64,u64){
+  if s.handle==0{return (0u64,0u64,0u64)}
+  let h=s.handle;let q=s.queue;let latch=s.latch;s.handle=0;s.queue=0;s.latch=0;s.closed=true;s.worker_stop=true;(h,q,latch)
+ })
+ let (handle,queue,latch)=pair
+ if latch!=0{let _=BroadcastLatchDependency.close(latch)}
+ if queue!=0{let _=DERPQueueDependency.close(queue)}
+ if handle!=0{isolated_engine_close(handle)}
+}
+pub fn NativeClientRuntime.dispose(move c:NativeClientRuntime) needs {DERPQueueDependency,EngineLifecycleDependency,SystemDependency,BroadcastLatchDependency}{
+ c.close();let _=std.sync.Mutex.into_inner(move c.state)
+}
+
+shareable extern service ContextStatusDependency{
+ fn status(h:u64)->i32="bc_io_context_status";
+}
+shareable extern service EngineContextDial{
+ fn dial(h:u64,ctx:u64,udp:i32,@ptr addr:[u8],n:u64,port:u16,@ptr mut out:[u8],cap:u64)->i64="bc_engine_dial_context";
+}
+pub enum ClientPingResult {Ok {latency_ns:i64},Invalid {error:str}}
+pub enum ClientConnectionResult {Opened {handle:u64},Invalid {error:str}}
+priv struct ClientSnapshot {priv handle:u64,priv queue:u64,priv latch:u64,priv node:NodePrivate,priv server:NodePublic,priv server_disco:DiscoPublic,priv region_id:i64}
+priv fn NativeClientRuntime.snapshot(c:NativeClientRuntime)->Option<ClientSnapshot>{
+ c.state.with(|mut s:NativeClientState|->Option<ClientSnapshot>{
+  if s.closed||!s.started{return .None}
+  if s.key is .Some(k){if s.conn is .Some(ci){return .Some(ClientSnapshot {handle:s.handle,queue:s.queue,latch:s.latch,node:k.clone(),server:ci.server_public.clone(),server_disco:ci.server_disco_public.clone(),region_id:s.region_id})}}
+  .None
+ })
+}
+pub fn NativeClientRuntime.acknowledged(c:NativeClientRuntime)->bool{c.state.with(|mut s:NativeClientState|->bool{s.acknowledged})}
+priv fn NativeClientRuntime.mark_ack(c:NativeClientRuntime)->bool needs {BroadcastLatchDependency}{c.state.with(|mut s:NativeClientState|->bool{if s.acknowledged{return false};s.acknowledged=true;let _=BroadcastLatchDependency.signal(s.latch);true})}
+priv fn client_send_meow(p:ClientSnapshot)->str needs {IdentityDependency,DERPQueueDependency}{
+ let .Some(k)=p.node.public() else{return "public key"}
+ let .Some(d)=disco_public_for_node(p.node) else{return "disco public"}
+ let dest=p.server.raw_bytes();let packet=encode_meow_ping(k,d)
+ let out:Vec<u8>=Vec.filled(4096,0u8);let n=DERPQueueDependency.send_detail(p.handle,p.region_id,dest.view_of(),32,packet.view_of(),packet.len(),mut out.view_of_mut(),4096)
+ if n<=0{return format_meow_send_error(false,"transport error")}
+ let raw:Vec<u8>=[];for i in 0..n.to_u64(){raw.push(out.get(i)??0)}
+ let v=std.json.decode<std.json.Value>(std.text.from_utf8(raw)??"null")??.Null;format_meow_send_error(w_bool(v,"sent"),w_text(v,"error"))
+}
+priv fn context_error(h:u64)->str needs {ContextStatusDependency}{
+ let r=ContextStatusDependency.status(h)
+ if r==0{""}else if r==1{"context canceled"}else if r==2{"context deadline exceeded"}else{"invalid context handle"}
+}
+priv fn client_ping_started(c:NativeClientRuntime,p:ClientSnapshot,ctx:u64)->ClientPingResult needs {IdentityDependency,DERPQueueDependency,TimerDependency,BoundedIO,ContextStatusDependency,BroadcastLatchDependency}{
+ let child=BoundedIO.context_timeout(ctx,10000);if child==0{return .Invalid {error:"invalid context handle"}}
+ let t0=TimerDependency.now_ns();let last_send=client_send_meow(p);let next=t0+1000000000
+ let result:ClientPingResult=.Invalid {error:"context deadline exceeded"}
+ while true{
+  if c.acknowledged(){result=.Ok {latency_ns:TimerDependency.now_ns()-t0};break}
+  let error=context_error(child)
+  if error!=""{result=.Invalid {error:if last_send!=""{"$error (last send error: $last_send)"}else{error.clone()}};break}
+  let now=TimerDependency.now_ns()
+  if now>=next{last_send=client_send_meow(p);next=now+1000000000}
+  if c.worker_active(){
+   let left=(next-TimerDependency.now_ns())/1000000
+   let ms=if left<1{1u32}else if left>1000{1000u32}else{left.to_u32()}
+   if BroadcastLatchDependency.wait(p.latch,child,ms)== -2{result=.Invalid {error:"use of closed network connection"};break}
+  }else if derp_queue_next(p.queue,20) is .Some(ev){
+   let meow=is_meow_packet(ev.packet);let r=DERPQueueDependency.respond(p.queue,ev.id,if meow{1}else{0})
+   if r==0&&is_meowed_packet(ev.packet){let _=c.mark_ack()}
+  }
+ }
+ let _=BoundedIO.context_close(child);result
+}
+pub fn NativeClientRuntime.ping(c:NativeClientRuntime,ctx:u64)->ClientPingResult needs {IdentityDependency,CryptoDependency,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,EngineTransportDependency,DERPQueueDependency,BroadcastLatchDependency,CborBridge,HTTPBytesDependency,DerpJSONDependency,BoundedIO,NetcheckDependency,DerpStore,PeerCallbacksDependency,NetworkMapDependency,TimerDependency,ContextStatusDependency}{
+ let error=c.ensure_started(ctx);if error!=""{return .Invalid {error:error.clone()}}
+ let .Some(p)=c.snapshot() else{return .Invalid {error:"use of closed network connection"}}
+ client_ping_started(c,p,ctx)
+}
+pub fn NativeClientRuntime.up(c:NativeClientRuntime,ctx:u64)->str needs {IdentityDependency,CryptoDependency,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,EngineTransportDependency,DERPQueueDependency,BroadcastLatchDependency,CborBridge,HTTPBytesDependency,DerpJSONDependency,BoundedIO,NetcheckDependency,DerpStore,PeerCallbacksDependency,NetworkMapDependency,TimerDependency,ContextStatusDependency}{
+ if c.acknowledged(){return ""}
+ let r=c.ping(ctx);if r is .Invalid {error}{error.clone()}else{""}
+}
+pub fn NativeClientRuntime.dial_port(c:NativeClientRuntime,ctx:u64,udp:bool,port:u16)->ClientConnectionResult needs {IdentityDependency,CryptoDependency,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,EngineTransportDependency,DERPQueueDependency,BroadcastLatchDependency,CborBridge,HTTPBytesDependency,DerpJSONDependency,BoundedIO,NetcheckDependency,DerpStore,PeerCallbacksDependency,NetworkMapDependency,TimerDependency,ContextStatusDependency,EngineContextDial}{
+ let error=c.up(ctx);if error!=""{return .Invalid {error:error.clone()}}
+ c.dial_ready_port(ctx,udp,port)
+}
+pub fn NativeClientRuntime.dial_ready_port(c:NativeClientRuntime,ctx:u64,udp:bool,port:u16)->ClientConnectionResult needs {EngineContextDial}{
+ let .Some(p)=c.snapshot() else{return .Invalid {error:"use of closed network connection"}}
+ let prefix=ula_text(p.server);let host=wire_request(prefix[0..prefix.len()-4])
+ let out:Vec<u8>=Vec.filled(2048,0u8);let cap=out.len()
+ let n=EngineContextDial.dial(p.handle,ctx,if udp{1}else{0},host.view_of(),host.len(),port,mut out.view_of_mut(),cap)
+ if n<=0{return .Invalid {error:"native dial failed"}}
+ let raw:Vec<u8>=[];for i in 0..n.to_u64(){raw.push(out.get(i)??0)}
+ let v=std.json.decode<std.json.Value>(std.text.from_utf8(raw)??"null")??.Null
+ let h=w_int(v,"handle").to_u64();if h==0{return .Invalid {error:w_text(v,"error")}}
+ .Opened {handle:h}
+}
+
+
+// Append to native_client_runtime.blood and extend ClientSnapshot with
+// server disco public key. Test-only advertise uses current actual status.
+// Both probes use locked peer/context lookup and per-call buffers/channels; runtime owns engine lifetime.
+shareable extern service EngineDiscoDependency{
+ fn tsmp(h:u64)->i32="bc_engine_tsmp_probe";
+ fn disco(h:u64,ctx:u64,@ptr mut out:[u8],cap:u64)->i64="bc_engine_disco_probe";
+}
+pub fn NativeClientRuntime.disco_ping(c:NativeClientRuntime,ctx:u64)->std.json.Value needs {IdentityDependency,CryptoDependency,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,EngineTransportDependency,DERPQueueDependency,BroadcastLatchDependency,CborBridge,HTTPBytesDependency,DerpJSONDependency,BoundedIO,NetcheckDependency,DerpStore,PeerCallbacksDependency,NetworkMapDependency,TimerDependency,ContextStatusDependency,EngineDiscoDependency}{
+ let error=c.up(ctx);if error!=""{let o=std.json.object();o.push("error",.Str {value:error.clone()});return o.finish()}
+ c.disco_ping_started(ctx)
+}
+pub fn NativeClientRuntime.disco_ping_started(c:NativeClientRuntime,ctx:u64)->std.json.Value needs {EngineDiscoDependency}{
+ let .Some(p)=c.snapshot() else{return .Null}
+ if EngineDiscoDependency.tsmp(p.handle)!=0{return .Null}
+ let raw:Vec<u8>=Vec.filled(8192,0u8);let cap=raw.len();let n=EngineDiscoDependency.disco(p.handle,ctx,mut raw.view_of_mut(),cap)
+ if n<=0{return .Null}
+ let bytes:Vec<u8>=[];for i in 0..n.to_u64(){bytes.push(raw.get(i)??0)}
+ std.json.decode<std.json.Value>(std.text.from_utf8(bytes)??"null")??.Null
+}
+pub fn NativeClientRuntime.advertise_current_test_endpoints(c:NativeClientRuntime)->i64 needs {IdentityDependency,DERPQueueDependency,TimerDependency,EngineEndpointStatusDependency,DiscoSealDependency,NetParseDependency}{
+ if !c.acknowledged(){return -1}
+ let .Some(p)=c.snapshot() else{return -1}
+ let .Some(d)=disco_private_for_node(p.node) else{return -1}
+ if EngineEndpointStatusDependency.bind(p.handle)!=0{return -1}
+ let version=0u64;let eps:Vec<str>=[];let deadline=TimerDependency.now_ns()+1000000000
+ while TimerDependency.now_ns()<deadline&&eps.len()==0{
+  if engine_endpoint_next(p.handle,version,100) is .Some(ev){version=ev.version;if ev.valid{eps=canonical_endpoints(ev.endpoints)}}
+ }
+ let _=EngineEndpointStatusDependency.close(p.handle)
+ if eps.len()==0{return 0}
+ for ep in eps{if !runtime_endpoint_allowed(ep){return -1}}
+ let .Some(packet)=d.call_me_maybe(p.server_disco,eps) else{return -1}
+ let key=p.server.raw_bytes()
+ if DERPQueueDependency.send(p.handle,p.region_id,key.view_of(),32,packet.view_of(),packet.len())==0{eps.len().to_i64()}else{-1i64}
+}
+
+
+// Append in native_client_runtime.blood. Original meowWait is a broadcast
+// channel closed once; this generic latch only provides the wait primitive.
+shareable extern service BroadcastLatchDependency{
+ fn new()->u64="bc_latch_new";
+ fn signal(h:u64)->i32="bc_latch_signal";
+ fn wait(h:u64,ctx:u64,timeout_ms:u32)->i32="bc_latch_wait";
+ fn close(h:u64)->i32="bc_latch_close";
+}
+priv fn NativeClientRuntime.worker_active(c:NativeClientRuntime)->bool{
+ c.state.with(|mut s:NativeClientState|->bool{s.worker_active&&!s.worker_stop&&!s.closed})
+}
+pub fn NativeClientRuntime.start_event_worker(c:NativeClientRuntime)->bool needs {EngineEndpointStatusDependency}{
+ let .Some(p)=c.snapshot() else{return false}
+ let ok=c.state.with(|mut s:NativeClientState|->bool{if s.worker_active||s.closed{return false};s.worker_active=true;s.worker_stop=false;true})
+ if !ok{return false}
+ if EngineEndpointStatusDependency.bind(p.handle)!=0{c.state.with(|mut s:NativeClientState|{s.worker_active=false;()});return false}
+ true
+}
+pub fn NativeClientRuntime.stop_event_worker(c:NativeClientRuntime){c.state.with(|mut s:NativeClientState|{s.worker_stop=true;()})}
+priv fn NativeClientRuntime.worker_ep_snapshot(c:NativeClientRuntime)->Vec<str>{c.state.with(|mut s:NativeClientState|->Vec<str>{s.endpoints.clone()})}
+priv fn NativeClientRuntime.worker_update_endpoints(c:NativeClientRuntime,eps:Vec<str>)->bool{
+ c.state.with(|mut s:NativeClientState|->bool{
+  let changed=s.endpoints.len()!=eps.len()
+  if !changed{for i in 0..eps.len(){if (s.endpoints.get(i)??"")!=(eps.get(i)??""){changed=true;break}}}
+  if changed{s.endpoints=eps.clone()}
+  changed&&eps.len()>0
+ })
+}
+priv fn NativeClientRuntime.worker_advertise(c:NativeClientRuntime,p:ClientSnapshot) needs {IdentityDependency,DiscoSealDependency,DERPQueueDependency}{
+ let eps=c.worker_ep_snapshot();if eps.len()==0{return}
+ for ep in eps{if !runtime_endpoint_allowed(ep){return}}
+ let .Some(d)=disco_private_for_node(p.node) else{return}
+ let .Some(packet)=d.call_me_maybe(p.server_disco,eps) else{return}
+ let key=p.server.raw_bytes()
+ if DERPQueueDependency.send(p.handle,p.region_id,key.view_of(),32,packet.view_of(),packet.len())==0{
+  c.state.with(|mut s:NativeClientState|{s.worker_ads=s.worker_ads+1;()})
+ }
+}
+pub fn NativeClientRuntime.run_event_worker(c:NativeClientRuntime) needs {IdentityDependency,DiscoSealDependency,DERPQueueDependency,TimerDependency,NetParseDependency,EngineEndpointStatusDependency,BroadcastLatchDependency}{
+ let .Some(p)=c.snapshot() else{return}
+ let version=0u64
+ while c.worker_active(){
+  if derp_queue_next(p.queue,20) is .Some(ev){
+   let meow=is_meow_packet(ev.packet);let r=DERPQueueDependency.respond(p.queue,ev.id,if meow{1}else{0})
+   if r==0&&is_meowed_packet(ev.packet){
+    c.state.with(|mut s:NativeClientState|{s.worker_acks=s.worker_acks+1;()})
+    if c.mark_ack(){c.worker_advertise(p)}
+   }
+  }
+  if engine_endpoint_next(p.handle,version,20) is .Some(ev){
+   version=ev.version
+   if ev.valid&&c.worker_update_endpoints(canonical_endpoints(ev.endpoints)){c.worker_advertise(p)}
+  }
+ }
+ let _=EngineEndpointStatusDependency.close(p.handle)
+ c.state.with(|mut s:NativeClientState|{s.worker_active=false;()})
+}
+pub struct ClientWorkerStats {pub acks:i64,pub ads:i64,pub endpoints:u64}
+pub fn NativeClientRuntime.worker_stats(c:NativeClientRuntime)->ClientWorkerStats{
+ c.state.with(|mut s:NativeClientState|->ClientWorkerStats{ClientWorkerStats {acks:s.worker_acks,ads:s.worker_ads,endpoints:s.endpoints.len()}})
+}
+// Engine startup is serialized once by ensure_started outside this proof;
+// two concurrent first pings then race on the same original broadcast latch.
+pub fn NativeClientRuntime.two_pings_worker_fixture(c:NativeClientRuntime,ctx:u64)->bool needs {IdentityDependency,DiscoSealDependency,DERPQueueDependency,TimerDependency,NetParseDependency,EngineEndpointStatusDependency,BroadcastLatchDependency,BoundedIO,ContextStatusDependency,std.tasks.Tasks}{
+ let .Some(p)=c.snapshot() else{return false}
+ if !c.start_event_worker(){return false}
+ provide {Arena,std.tasks.Tasks=std.tasks.PoolTasks}{
+  scope(max_concurrency=3){
+   let worker=fork{c.run_event_worker()}
+   let first=fork{client_ping_started(c,p,ctx) is .Ok{..}}
+   let second=fork{client_ping_started(c,p,ctx) is .Ok{..}}
+   let a=std.tasks.Task.join_ok(move first);let b=std.tasks.Task.join_ok(move second)
+   let deadline=TimerDependency.now_ns()+1000000000;while c.worker_stats().ads==0&&TimerDependency.now_ns()<deadline{let wait=TimerDependency.new(50000000);if wait==0{break};let _=TimerDependency.wait(wait);let _=TimerDependency.stop(wait)}
+   c.stop_event_worker()
+   std.tasks.Task.join_ok(move worker)
+   a&&b
+  }
+ }
+}
+
+
+
+pub fn format_meow_send_error(sent:bool,error:str)->str{if error!=""{"sending meow: $error"}else if !sent{"meow not sent"}else{""}}
+test "Meow send error retains original dependency message"{provide {BoundedIO}{let ctx=BoundedIO.context_new();assert ctx!=0;let _=BoundedIO.context_close(ctx)};assert format_meow_send_error(true,"")=="";assert format_meow_send_error(false,"")=="meow not sent";assert format_meow_send_error(false,"network unavailable")=="sending meow: network unavailable";assert format_meow_send_error(true,"closed")=="sending meow: closed"}
+
+pub fn NativeClientRuntime.ping_started(c:NativeClientRuntime,ctx:u64)->ClientPingResult needs {IdentityDependency,DERPQueueDependency,TimerDependency,BoundedIO,ContextStatusDependency,BroadcastLatchDependency}{let .Some(p)=c.snapshot() else{return .Invalid{error:"use of closed network connection"}};client_ping_started(c,p,ctx)}
+
+

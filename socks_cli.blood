@@ -1,0 +1,96 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Fixed-server SOCKS translation: original protocol engine remains encapsulated.
+namespace bloodcat
+shareable extern service SocksDependency{fn open(@ptr input:[u8],n:u64,@ptr mut out:[u8],cap:u64)->i64="bc_socks_open";fn next(h:u64,@ptr mut out:[u8],cap:u64,ms:u32)->i64="bc_socks_next";fn respond(h:u64,id:u64,conn:u64)->i32="bc_socks_respond";fn close(h:u64)->i32="bc_socks_close";}
+shareable extern service SocksLocalDependency{
+ fn lookup(ctx:u64,@ptr raw:[u8],n:u64,@ptr mut out:[u8],cap:u64)->i64="bc_socks_dns_lookup";
+ fn child_start(@ptr raw:[u8],n:u64,@ptr mut out:[u8],cap:u64)->i64="bc_socks_child_start";
+ fn child_status(h:u64,@ptr mut out:[u8],cap:u64)->i64="bc_socks_child_status";
+ fn child_close(h:u64)->i32="bc_socks_child_close";
+}
+pub struct SocksListener{pub handle:u64,pub address:str}
+pub enum SocksTarget{Peer{port:u16},Address{address:str,port:u16},Exit{destination:str},Invalid{error:str}}
+pub fn classify_socks_literal(addr:str)->SocksTarget needs {NetParseDependency,CborBridge}{provide {SocksLookupPolicy.NoNetwork}{classify_socks_address(0,addr)}}
+priv fn socks_json(raw:Vec<u8>,n:i64)->std.json.Value{if n<=0{return .Null};let b:Vec<u8>=[];for i in 0..n.to_u64(){b.push(raw.get(i)??0)};std.json.decode<std.json.Value>(std.text.from_utf8(b)??"null")??.Null}
+pub layer SocksLookupPolicy.Native:SocksLookupPolicy needs {SocksLocalDependency}{
+ fn lookup(ctx:u64,host:str)->SocksIPLookup{let inb=wire_request(host);let out:Vec<u8>=Vec.filled(65536,0u8);let n=SocksLocalDependency.lookup(ctx,inb.view_of(),inb.len(),mut out.view_of_mut(),65536);let v=socks_json(out,n);if v.is_null(){return SocksIPLookup{ips:[],error:"isolated DNS lookup failed"}};let ips:Vec<str>=[];if (v.get("ips")??.Null) is .List{items}{for i in 0..items.len(){ips.push(items.get(i).as_str()??"")}};SocksIPLookup{ips:move ips,error:w_text(v,"error")}}
+}
+pub fn open_socks_listener(addr:str)->Option<SocksListener> needs {SocksDependency}{let b=wire_request(addr);let out:Vec<u8>=Vec.filled(2048,0u8);let n=SocksDependency.open(b.view_of(),b.len(),mut out.view_of_mut(),2048);let v=socks_json(out,n);let h=w_int(v,"handle").to_u64();if h==0{.None}else{.Some(SocksListener{handle:h,address:w_text(v,"address")})}}
+pub struct SocksChildStart{pub handle:u64,pub error:str}
+pub fn socks_child_start(argv:Vec<str>,proxy:str)->SocksChildStart needs {SocksLocalDependency}{
+ let o=std.json.object();o.push("Argv",std.json.decode<std.json.Value>(std.json.encode(argv))??.Null);o.push("Proxy",.Str{value:proxy.clone()});let raw=wire_request(std.json.encode(o.finish()));let out:Vec<u8>=Vec.filled(2048,0u8);let n=SocksLocalDependency.child_start(raw.view_of(),raw.len(),mut out.view_of_mut(),2048);let v=socks_json(out,n)
+ if v.is_null(){return SocksChildStart{handle:0,error:"isolated fixture child required"}};SocksChildStart{handle:w_int(v,"handle").to_u64(),error:w_text(v,"error")}
+}
+pub struct SocksChildStatus{pub done:bool,pub error:str}
+pub fn socks_child_status(h:u64)->SocksChildStatus needs {SocksLocalDependency}{
+ let out:Vec<u8>=Vec.filled(2048,0u8);let n=SocksLocalDependency.child_status(h,mut out.view_of_mut(),2048);if n==0{return SocksChildStatus{done:false,error:""}};if n<0{return SocksChildStatus{done:true,error:"child status unavailable"}};let v=socks_json(out,n);SocksChildStatus{done:w_bool(v,"done"),error:w_text(v,"error")}
+}
+priv fn socks_worker(c:NativeClientRuntime,fixed:str,h:u64,ctx:u64,child:u64)->str needs {SocksDependency,SocksLocalDependency,ContextStatusDependency,BoundedIO,NetParseDependency,CborBridge,EngineContextDial,EngineLocalDialDependency}{
+ while ContextStatusDependency.status(ctx)==0{
+  if child!=0{let st=socks_child_status(child);if st.done{return st.error}}
+  let out:Vec<u8>=Vec.filled(2048,0u8);let n=SocksDependency.next(h,mut out.view_of_mut(),2048,50);if n<0{break};if n==0{continue}
+  let v=socks_json(out,n);let id=w_int(v,"id").to_u64();let udp=w_text(v,"network")=="udp";let dc=BoundedIO.context_timeout(ctx,15000)
+  let t=provide {SocksLookupPolicy.Native}{classify_socks_address(dc,w_text(v,"address"))}
+  let r=if t is .Peer{port}{c.dial_ready_port(dc,udp,port)}else if t is .Address{address,port}{if address==fixed{c.dial_ready_port(dc,udp,port)}else{ClientConnectionResult.Invalid{error:"other server not yet supported"}}}else if t is .Exit{destination}{c.dial_ready_ip(dc,udp,destination)}else{ClientConnectionResult.Invalid{error:"invalid destination"}}
+  let _=BoundedIO.context_close(dc);let conn=if r is .Opened{handle}{handle}else{0u64};let _=SocksDependency.respond(h,id,conn)
+ }; ""
+}
+pub layer ClientSessionRunner.SocksCLI(fixed:str,h:u64,proxy:str,program:Vec<str>):ClientSessionRunner needs {SocksDependency,SocksLocalDependency,ContextStatusDependency,BoundedIO,NetParseDependency,CborBridge,EngineContextDial,EngineLocalDialDependency}{
+ fn run(c:NativeClientRuntime,ctx:u64)->str{
+  let child=0u64;if program.len()>0{let start=socks_child_start(program,proxy);if start.handle==0{return start.error};child=start.handle}
+  let e=socks_worker(c,fixed,h,ctx,child);if child!=0{let _=SocksLocalDependency.child_close(child)};e
+ }
+}
+pub fn is_socks_cli(args:Vec<str>)->bool{for a in args{if a=="socks"{return true}};false}
+pub struct SocksCLIConfig{pub fixed:str,pub url:str,pub key:str,pub listen:str,pub program:Vec<str>}
+pub enum SocksCLIParse{Ready{config:SocksCLIConfig},Invalid{error:str}}
+pub fn parse_socks_cli(args:Vec<str>)->SocksCLIParse needs {NetParseDependency,CborBridge}{
+ let fixed="";let url="";let key="";let listen="127.0.0.1:0";let pending="";let after=false;let program:Vec<str>=[];let seen=false
+ for a in args{
+  if pending!=""{if pending=="listen"{listen=a.clone()}else if pending=="key"{key=a.clone()}else{url=a.clone()};pending="";continue}
+  if after{program.push(a.clone());continue}
+  if a=="socks"&&!seen{seen=true;continue};if a=="--verbose"{continue}
+  if a=="--listen"{pending="listen";continue};if a=="--key"{pending="key";continue};if a=="--derpmap-url"{pending="url";continue}
+  if a.starts_with("--listen="){listen=a[9..a.len()].clone();continue};if a.starts_with("--key="){key=a[6..a.len()].clone();continue};if a.starts_with("--derpmap-url="){url=a[14..a.len()].clone();continue}
+  if a=="--"{after=true;continue}
+  if fixed==""&&(parse_addr(a) is .Ok{..}||a.contains(".")){fixed=a.clone();continue}
+  if a.starts_with("-"){return .Invalid{error:"unsupported SOCKS argument"}}
+  after=true;program.push(a.clone())
+ }
+ if pending!=""{return .Invalid{error:"missing SOCKS flag value"}}
+ .Ready{config:SocksCLIConfig{fixed:fixed,url:url,key:key,listen:socks_normalize_listen(listen),program:move program}}
+}
+pub fn execute_socks_cli(args:Vec<str>)->str needs {std.sys.Stdio,IdentityDependency,CryptoDependency,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,EngineTransportDependency,DERPQueueDependency,BroadcastLatchDependency,CborBridge,HTTPBytesDependency,DerpJSONDependency,BoundedIO,NetcheckDependency,PeerCallbacksDependency,NetworkMapDependency,TimerDependency,ContextStatusDependency,EngineEndpointStatusDependency,DiscoSealDependency,NetParseDependency,std.tasks.Tasks,EngineContextDial,EngineLocalDialDependency,EngineDrainDependency,LocalListenerDependency,SocksDependency,SocksLocalDependency,KeyFixtureIO,CLITXTDependency,std.sys.Threads,ConnectionDependency}{
+ let parsed=parse_socks_cli(args);if parsed is .Invalid{error}{return error.clone()};let .Ready{config}=parsed else{return "invalid SOCKS arguments"}
+ if !runtime_map_allowed(config.url){return "isolated DERP map required"}
+ if config.fixed!=""{let a=resolve_cli_address(config.fixed);if a is .Invalid{error}{return error.clone()};let .Address{value}=a else{return "invalid address"};config.fixed=value.clone()}
+ let k=forward_client_key(ForwardConfig{address:config.fixed.clone(),derp_url:config.url.clone(),key:config.key.clone(),verbose:false,mappings:[],open_browser:false});if k is .Invalid{error}{return error.clone()};let .Ready{key}=k else{return "invalid key"}
+ let ctx=LocalListenerDependency.signal_context();if ctx==0{return "isolated network required"}
+ let cache=DerpCache.new();let pool=SocksClientPool.new()
+ let result=socks_mode(mut pool,config,key,cache,ctx)
+ SocksClientPool.dispose(move pool);DerpCache.close(move cache);let _=BoundedIO.context_close(ctx);result
+}
+priv fn socks_mode(mut pool:SocksClientPool,cfg:SocksCLIConfig,key:NodePrivate,cache:DerpCache,ctx:u64)->str needs {std.sys.Stdio,IdentityDependency,CryptoDependency,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,EngineTransportDependency,DERPQueueDependency,BroadcastLatchDependency,CborBridge,HTTPBytesDependency,DerpJSONDependency,BoundedIO,NetcheckDependency,PeerCallbacksDependency,NetworkMapDependency,TimerDependency,ContextStatusDependency,EngineEndpointStatusDependency,DiscoSealDependency,NetParseDependency,std.tasks.Tasks,EngineContextDial,EngineLocalDialDependency,EngineDrainDependency,LocalListenerDependency,SocksDependency,SocksLocalDependency,KeyFixtureIO,CLITXTDependency,std.sys.Threads,ConnectionDependency}{
+ if cfg.fixed!=""{let startup=BoundedIO.context_timeout(ctx,15000);let handle=pool.get(cfg.fixed,key,cfg.url,cache,startup);let _=BoundedIO.context_close(startup);match move handle{.Some(r)=>{socks_runtime_release(move r)},.None=>{return "tailcat Ping: fixed server unavailable"}}}
+ let .Some(l)=open_socks_listener(cfg.listen) else{return "SOCKS listener failed"}
+ let addr=l.address.clone();let proxy="socks5h://$addr";std.sys.Stdio.write_err_bytes(wire_request("SOCKS running at $proxy\n").view_of())??()
+ let child=0u64;if cfg.program.len()>0{let start=socks_child_start(cfg.program,proxy);if start.handle==0{let _=SocksDependency.close(l.handle);return start.error};child=start.handle}
+ let result=socks_pool_loop(mut pool,cfg,key,cache,l.handle,ctx,child);if child!=0{let _=SocksLocalDependency.child_close(child)};let _=SocksDependency.close(l.handle);result
+}
+priv fn socks_pool_loop(mut pool:SocksClientPool,cfg:SocksCLIConfig,key:NodePrivate,cache:DerpCache,h:u64,ctx:u64,child:u64)->str needs {std.sys.Stdio,IdentityDependency,CryptoDependency,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,EngineTransportDependency,DERPQueueDependency,BroadcastLatchDependency,CborBridge,HTTPBytesDependency,DerpJSONDependency,BoundedIO,NetcheckDependency,PeerCallbacksDependency,NetworkMapDependency,TimerDependency,ContextStatusDependency,EngineEndpointStatusDependency,DiscoSealDependency,NetParseDependency,std.tasks.Tasks,EngineContextDial,EngineLocalDialDependency,EngineDrainDependency,LocalListenerDependency,SocksDependency,SocksLocalDependency,KeyFixtureIO,CLITXTDependency,std.sys.Threads,ConnectionDependency}{
+ while ContextStatusDependency.status(ctx)==0{
+  if child!=0{let status=socks_child_status(child);if status.done{return status.error}}
+  let out:Vec<u8>=Vec.filled(2048,0u8);let n=SocksDependency.next(h,mut out.view_of_mut(),2048,50);if n<0{break};if n==0{continue}
+  let v=socks_json(out,n);let id=w_int(v,"id").to_u64();let udp=w_text(v,"network")=="udp";let dc=BoundedIO.context_timeout(ctx,15000)
+  let target=provide {SocksLookupPolicy.Native}{classify_socks_address(dc,w_text(v,"address"))}
+  let addr=cfg.fixed.clone();if target is .Address{address,port}{addr=address.clone()}
+  let conn=0u64;if addr!=""&&!(target is .Invalid{..}){
+   let rr=pool.get(addr,key,cfg.url,cache,dc)
+   match move rr{.Some(r)=>{
+    let answer=r.with(|c:NativeClientRuntime|->ClientConnectionResult{if target is .Peer{port}{c.dial_ready_port(dc,udp,port)}else if target is .Address{address,port}{c.dial_ready_port(dc,udp,port)}else if target is .Exit{destination}{c.dial_ready_ip(dc,udp,destination)}else{.Invalid{error:"invalid destination"}}})
+    if answer is .Opened{handle}{conn=handle};socks_runtime_release(move r)
+   },.None=>{()}}
+  }
+  let _=BoundedIO.context_close(dc);let _=SocksDependency.respond(h,id,conn)
+ };""
+}

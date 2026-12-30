@@ -1,0 +1,39 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Pure CLI formatting/validation policy; stdlib formatting via generic adapter only.
+namespace bloodcat
+pub struct PerfSIResult{pub value:i64,pub error:str}
+pub fn perf_parse_si(input:str)->PerfSIResult needs {NetParseDependency}{
+ let s:str=input.clone();let multiplier:f64=1.0;if s.ends_with("K")||s.ends_with("k"){multiplier=1000.0}else if s.ends_with("M")||s.ends_with("m"){multiplier=1000000.0}else if s.ends_with("G")||s.ends_with("g"){multiplier=1000000000.0};if multiplier!=1.0{s=s[0..s.len()-1].clone()}
+ let q=net_parse("float_parse","",s,"","");let e=w_text(q,"error");if e!=""{return PerfSIResult{value:0,error:e}}
+ let f=w_text(q,"text");if f=="NaN"||f=="+Inf"||f=="-Inf"||f=="Inf"{return PerfSIResult{value:0,error:"out of range"}}
+ let v=(std.num.parse_f64(f)??0.0)*multiplier
+ if v>9223372036854775808.0||v< -9223372036854775808.0||!std.f64.is_finite(v){return PerfSIResult{value:0,error:"out of range"}}
+ let n=if v==9223372036854775808.0{-9223372036854775807i64-1}else{v.to_i64()};PerfSIResult{value:n,error:""}
+}
+priv fn perf_fixed(v:f64,prec:i64)->str needs {NetParseDependency}{
+ let n=std.json.encode(std.json.Value.from_f64(v));w_text(net_parse("float_fixed","",n,"$prec",""),"text")
+}
+pub fn perf_fmt_si(v:f64,unit:str)->str needs {NetParseDependency}{
+ let prefixes:Vec<str>=["","K","M","G","T"];let x=v;let i=0u64;while x>=1000.0&&i<4{x/=1000.0;i+=1};let p=prefixes.get(i)??"";let digits:i64=if i==0||x>=100.0{0}else if x>=10.0{1}else{2};let n=perf_fixed(x,digits);"$n $p$unit"
+}
+pub fn perf_fmt_bytes(n:i64)->str needs {NetParseDependency}{perf_fmt_si(n.to_f64(),"B")}
+pub fn perf_fmt_rate(n:i64,d:i64)->str needs {NetParseDependency}{if d<=0{"-"}else{perf_fmt_si(n.to_f64()*8.0/(d.to_f64()/1000000000.0),"bit/s")}}
+pub fn perf_fmt_rtt(d:i64)->str needs {NetParseDependency}{w_text(net_parse("duration_round_unit","","$d","10000",""),"text")}
+pub fn perf_direction_name(dir:str)->str{if dir=="up"{"client -> server"}else if dir=="down"{"server -> client"}else{"both directions"}}
+priv fn perf_format_pad(s:str,width:u64)->str{let out="";if s.len()<width{for i in 0..(width-s.len()){out="${out} "}};"${out}$s"}
+pub fn perf_describe(p:PerfParams)->str needs {NetParseDependency}{
+ let proto=if p.proto=="tcp"{"TCP"}else if p.proto=="udp"{"UDP"}else{p.proto.clone()};let dir=perf_direction_name(p.direction);let streams=p.streams;let plural=if streams==1{""}else{"s"};let out="$proto, $dir, $streams stream$plural"
+ if p.bytes>0{let b=perf_fmt_bytes(p.bytes);out="${out}, $b per stream"}else{let d=perf_duration(p.duration);out="${out}, $d"}
+ if p.bitrate>0{let b=perf_fmt_si(p.bitrate.to_f64(),"bit/s");out="${out}, $b per stream"};out
+}
+pub fn perf_progress(p:PerfParams,elapsed:i64,sent:i64,received:i64,rtt:i64)->str needs {NetParseDependency}{
+ let secs=perf_format_pad(perf_fixed(elapsed.to_f64()/1000000000.0,1),6);let out="[${secs}s]"
+ if p.direction!="down"{let b=perf_format_pad(perf_fmt_bytes(sent),9);let rate=perf_format_pad(perf_fmt_rate(sent,p.interval),13);out="${out}  sent $b $rate"}
+ if p.direction!="up"{let b=perf_format_pad(perf_fmt_bytes(received),9);let rate=perf_format_pad(perf_fmt_rate(received,p.interval),13);out="${out}  received $b $rate"}
+ if rtt>0{let d=perf_fmt_rtt(rtt);out="${out}  rtt $d"};out
+}
+pub fn perf_cli_case(v:std.json.Value)->str needs {NetParseDependency}{
+ let op=w_text(v,"op");let o=std.json.object();if op=="parse"{let r=perf_parse_si(w_text(v,"text"));o.push("value",std.json.Value.from_i64(r.value));o.push("error",.Str{value:r.error.clone()})}
+ else if op=="format"{let n=w_int(v,"bytes");let d=w_int(v,"duration");o.push("bytes",.Str{value:perf_fmt_bytes(n)});o.push("rate",.Str{value:perf_fmt_rate(n,d)});o.push("rtt",.Str{value:perf_fmt_rtt(d)})}
+ else{let p=perf_params_from(v.get("params")??.Null);o.push("describe",.Str{value:perf_describe(p)});o.push("progress",.Str{value:perf_progress(p,w_int(v,"elapsed"),w_int(v,"sent"),w_int(v,"received"),w_int(v,"rtt"))})};std.json.encode(o.finish())
+}

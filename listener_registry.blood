@@ -1,0 +1,123 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Listener registry: native Blood state, per-protocol port namespace and
+// generation identity (globally unique rendezvous handle) under one lock. Does not start transport or open sockets.
+namespace bloodcat
+pub struct ListenerBinding {pub udp:bool,pub port:u16,pub generation:u64}
+pub enum RegistryOpen {Opened {binding:ListenerBinding},Invalid {error:str}}
+priv struct RegistryState {priv active:Map<u64,u64>,priv revision:u64}
+pub struct ListenerRegistry {priv state:std.sync.Mutex<RegistryState>}
+priv fn listener_key(udp:bool,port:u16)->u64{port.to_u64()+if udp{65536u64}else{0u64}}
+priv fn binding_from_key(key:u64,generation:u64)->ListenerBinding{ListenerBinding {udp:key>=65536,port:(key%65536).to_u16(),generation:generation}}
+pub fn ListenerRegistry.new()->ListenerRegistry{
+ let m:Map<u64,u64>=Map.new()
+ ListenerRegistry {state:std.sync.Mutex.new(RegistryState {active:move m,revision:0})}
+}
+priv fn registry_open_locked(mut s:RegistryState,network:str,udp:bool,port:u16,start:u64)->RegistryOpen needs {RendezvousDependency}{
+  let p=port
+  if p==0{
+   let found=false
+   for i in 0..28232u64{
+    let candidate=(32768u64+(start%28232+i)%28232).to_u16()
+    if !s.active.contains(listener_key(udp,candidate)){p=candidate;found=true;break}
+   }
+   if !found{return .Invalid {error:"tailcat: Listen: no unused ports"}}
+  }
+  let k=listener_key(udp,p)
+  if s.active.contains(k){return .Invalid {error:"tailcat: Listen: $network port $p already in use"}}
+  let channel=listener_channel_new();if channel==0{return .Invalid {error:"listener channel allocation failed"}}
+  s.revision=s.revision+1
+  s.active.insert(k,channel)
+  .Opened {binding:binding_from_key(k,channel)}
+}
+pub fn ListenerRegistry.open_at(r:ListenerRegistry,network:str,udp:bool,port:u16,start:u64)->RegistryOpen needs {RendezvousDependency}{
+ r.state.with(|mut s:RegistryState|->RegistryOpen{registry_open_locked(mut s,network,udp,port,start)})
+}
+// Only a successful startup and host validation may call this runtime seam.
+pub fn ListenerRegistry.open(r:ListenerRegistry,network:str,udp:bool,port:u16)->RegistryOpen needs {BoundedIO,RendezvousDependency}{
+ r.open_at(network,udp,port,if port==0{BoundedIO.rand_intn(28232)}else{0})
+}
+pub fn ListenerRegistry.lookup(r:ListenerRegistry,network:str,port:u16)->Option<ListenerBinding>{
+ let udp=network=="udp";let k=listener_key(udp,port)
+ r.state.with(|mut s:RegistryState|->Option<ListenerBinding>{
+  if s.active.lookup(k) is .Some(g){.Some(binding_from_key(k,g))}else{.None}
+ })
+}
+// close is idempotent in effect, but a repeated close returns net.ErrClosed.
+// A stale handle must never remove a new listener at the same port.
+priv fn registry_close_locked(mut s:RegistryState,b:ListenerBinding)->str needs {RendezvousDependency}{
+ let k=listener_key(b.udp,b.port);let generation=b.generation
+ if (s.active.get(k)??0)!=generation||generation==0{return "use of closed network connection"}
+ let _=s.active.remove(k);let _=listener_channel_close(generation);s.revision=s.revision+1;""
+}
+pub fn ListenerRegistry.close_binding(r:ListenerRegistry,b:ListenerBinding)->str needs {RendezvousDependency}{
+ r.state.with(|mut s:RegistryState|->str{registry_close_locked(mut s,b)})
+}
+pub fn ListenerRegistry.close_all(r:ListenerRegistry)->u64 needs {RendezvousDependency}{
+ r.state.with(|mut s:RegistryState|->u64{let n=s.active.len();for channel in s.active.values(){let _=listener_channel_close(channel)};s.active.clear();if n>0{s.revision=s.revision+1};n})
+}
+pub fn ListenerRegistry.dispose(move r:ListenerRegistry) needs {RendezvousDependency}{let _=r.close_all();let _=std.sync.Mutex.into_inner(move r.state)}
+pub struct ListenerSnapshot {pub tcp:Vec<u16>,pub udp:Vec<u16>,pub revision:u64}
+priv fn listener_snapshot(s:RegistryState)->ListenerSnapshot{
+ let tcp:Vec<u16>=[];let udp:Vec<u16>=[]
+ for k in s.active.keys(){if k>=65536{udp.push((k%65536).to_u16())}else{tcp.push(k.to_u16())}}
+ ListenerSnapshot {tcp:move tcp,udp:move udp,revision:s.revision}
+}
+pub fn ListenerRegistry.snapshot(r:ListenerRegistry)->ListenerSnapshot{
+ r.state.with(|mut s:RegistryState|->ListenerSnapshot{listener_snapshot(s)})
+}
+pub struct ListenerFilterSnapshot {pub plan:FilterPlan,pub revision:u64}
+priv fn registry_filter_locked(s:RegistryState,c:ServerFilterConfig)->FilterPlan{
+ let ports=listener_snapshot(s)
+ let cfg=ServerFilterConfig {addr_prefix:c.addr_prefix.clone(),tcp_ports:c.tcp_ports.clone(),udp_ports:c.udp_ports.clone(),tcp_listeners:ports.tcp,udp_listeners:ports.udp,on_udp:c.on_udp,tcp_forward:c.tcp_forward,udp_forward:c.udp_forward}
+ server_filter_plan(cfg)
+}
+pub fn ListenerRegistry.filter_snapshot(r:ListenerRegistry,c:ServerFilterConfig)->ListenerFilterSnapshot{
+ r.state.with(|mut s:RegistryState|->ListenerFilterSnapshot{ListenerFilterSnapshot {plan:registry_filter_locked(s,c),revision:s.revision}})
+}
+pub fn ListenerRegistry.install_filter(r:ListenerRegistry,backend:u64,c:ServerFilterConfig) needs {ServerEngine}{
+ r.state.with(|mut s:RegistryState|{ServerEngine.install_filter(backend,registry_filter_locked(s,c));()})
+}
+pub fn ListenerRegistry.open_filtered(r:ListenerRegistry,backend:u64,c:ServerFilterConfig,network:str,udp:bool,port:u16,start:u64)->RegistryOpen needs {RendezvousDependency,ServerEngine}{
+ r.state.with(|mut s:RegistryState|->RegistryOpen{
+  let result=registry_open_locked(mut s,network,udp,port,start)
+  if result is .Opened{..}{ServerEngine.install_filter(backend,registry_filter_locked(s,c))}
+  result
+ })
+}
+pub fn ListenerRegistry.close_filtered(r:ListenerRegistry,backend:u64,c:ServerFilterConfig,b:ListenerBinding)->str needs {RendezvousDependency,ServerEngine}{
+ r.state.with(|mut s:RegistryState|->str{
+  let error=registry_close_locked(mut s,b)
+  if error==""{ServerEngine.install_filter(backend,registry_filter_locked(s,c))}
+  error
+ })
+}
+pub fn listener_registry_case(v:std.json.Value)->str needs {RendezvousDependency}{
+ let r=ListenerRegistry.new();let handles:Vec<ListenerBinding>=[];let rows:Vec<str>=[]
+ if (v.get("ops")??.Null) is .List {items}{
+  for i in 0..items.len(){
+   let op=items.get(i);let action=w_text(op,"op");let net=w_text(op,"network");let p=w_int(op,"port").to_u16()
+   let o=std.json.object();let err="";let found=0u64;let selected=0u16
+   if action=="open"{
+    let a=r.open_at(net,net=="udp"||net=="udp6",p,w_int(op,"start").to_u64())
+    if a is .Opened {binding:b}{handles.push(ListenerBinding {udp:b.udp,port:b.port,generation:b.generation});found=handles.len();selected=b.port}
+    else if a is .Invalid {error:e}{err=e.clone()}
+   }else if action=="close"{
+    let h=w_int(op,"handle")
+    if h>0&&h.to_u64()<=handles.len(){
+     let b=handles.get(h.to_u64()-1)??ListenerBinding {udp:false,port:0,generation:0};err=r.close_binding(b)
+    }else{err="use of closed network connection"}
+   }else if action=="lookup"{
+    if r.lookup(net,p) is .Some(b){
+     for j in 0..handles.len(){let h=handles.get(j)??ListenerBinding {udp:false,port:0,generation:0};if h.generation==b.generation{found=j+1;selected=b.port;break}}
+    }
+   }else if action=="close_all"{let _=r.close_all()}
+   let ports=r.snapshot()
+   o.push("error",.Str {value:err.clone()});o.push("handle",w_json_int(found.to_i64()));o.push("port",w_json_int(selected.to_i64()));o.push("tcp",std.json.decode<std.json.Value>(std.json.encode(ports.tcp))??.Null);o.push("udp",std.json.decode<std.json.Value>(std.json.encode(ports.udp))??.Null)
+   rows.push(std.json.encode(o.finish()))
+  }
+ }
+ ListenerRegistry.dispose(move r)
+ "[${std.text.join(rows,",")}]"
+}
+
+

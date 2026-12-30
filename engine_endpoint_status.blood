@@ -1,0 +1,28 @@
+namespace bloodcat
+shareable extern service EngineEndpointStatusDependency{
+ fn bind(h:u64)->i32="bc_engine_endpoint_bind";
+ fn next(h:u64,after:u64,@ptr mut out:[u8],cap:u64,timeout_ms:u32)->i64="bc_engine_endpoint_next";
+ fn close(h:u64)->i32="bc_engine_endpoint_close";
+ fn status(h:u64,@ptr mut out:[u8],cap:u64)->i64="bc_engine_status_json";
+ fn derp_received(h:u64,rid:i64)->i32="bc_derp_received_health";
+}
+pub struct EngineEndpointEvent {pub version:u64,pub valid:bool,pub endpoints:Vec<str>}
+pub fn engine_endpoint_next(h:u64,after:u64,timeout_ms:u32)->Option<EngineEndpointEvent> needs {EngineEndpointStatusDependency}{
+ let out:Vec<u8>=Vec.filled(65536,0u8);let cap=out.len();let n=EngineEndpointStatusDependency.next(h,after,mut out.view_of_mut(),cap,timeout_ms)
+ if n<=0{return .None}
+ let raw:Vec<u8>=[];for i in 0..n.to_u64(){raw.push(out.get(i)??0)}
+ let v=std.json.decode<std.json.Value>(std.text.from_utf8(raw)??"null")??.Null;let eps:Vec<str>=[]
+ if (v.get("endpoints")??.Null) is .List {items}{for i in 0..items.len(){if items.get(i) is .Str {value}{eps.push(value.clone())}}}
+ .Some(EngineEndpointEvent {version:w_int(v,"version").to_u64(),valid:w_bool(v,"valid"),endpoints:move eps})
+}
+pub fn engine_status_json(h:u64)->std.json.Value needs {EngineEndpointStatusDependency}{
+ let out:Vec<u8>=Vec.filled(1048576,0u8);let cap=out.len();let n=EngineEndpointStatusDependency.status(h,mut out.view_of_mut(),cap)
+ if n<=0{return .Null}
+ let raw:Vec<u8>=[];for i in 0..n.to_u64(){raw.push(out.get(i)??0)}
+ std.json.decode<std.json.Value>(std.text.from_utf8(raw)??"null")??.Null
+}
+pub fn status_peer_count(h:u64)->i64 needs {EngineEndpointStatusDependency}{
+ let status=engine_status_json(h)
+ if (status.get("Peer")??.Null) is .Object {keys,..}{keys.len().to_i64()}else{0}
+}
+

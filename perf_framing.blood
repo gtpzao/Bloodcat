@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Bounded, offline control-frame decoder. No network or transport I/O.
+namespace bloodcat
+pub struct PerfReadResult{pub message:std.json.Value,pub error:str}
+pub fn perf_read_frame(data:str,buffer:u64)->PerfReadResult needs {NetParseDependency}{
+ let bytes=wire_request(data);let limit=if buffer<16{16}else{buffer};let i=0u64
+ while i<bytes.len()&&i<limit&&(bytes.get(i)??0)!=10u8{i+=1}
+ if i>=limit{return PerfReadResult{message:.Null,error:"bufio: buffer full"}}
+ if i>=bytes.len(){return PerfReadResult{message:.Null,error:"EOF"}}
+ let b:Vec<u8>=[];for j in 0..(i+1){b.push(bytes.get(j)??0)};let line=std.text.from_utf8(b)??""
+ let check=net_parse("json_syntax","",line,"","");let fault=w_text(check,"error");if fault!=""{return PerfReadResult{message:.Null,error:"bad control message: $fault"}}
+ let v=std.json.decode<std.json.Value>(line)??.Null
+ if v.is_null(){return PerfReadResult{message:perf_message_json(perf_message_from(.Null)),error:""}}
+ if !v.is_object(){let kind=if v.is_array(){"array"}else if v.is_str(){"string"}else if v.is_bool(){"bool"}else{"number"};return PerfReadResult{message:.Null,error:"bad control message: json: cannot unmarshal $kind into Go value of type perf.message"}}
+ let typed=perf_typed_object(v,"message","message",.Null);if typed.error!=""{return PerfReadResult{message:.Null,error:typed.error.clone()}};PerfReadResult{message:perf_message_json(perf_message_from(typed.value)),error:""}
+}
+pub fn perf_framing_case(v:std.json.Value)->str needs {NetParseDependency}{
+ let r=perf_read_frame(w_text(v,"data"),w_int(v,"buffer").to_u64());let o=std.json.object();o.push("message",r.message.clone());o.push("error",.Str{value:r.error.clone()});std.json.encode(o.finish())
+}

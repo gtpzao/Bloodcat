@@ -1,0 +1,31 @@
+namespace bloodcat
+shareable extern service PacketPairFixtureDependency{
+ fn new(@ptr mut out:[u64],n:u64)->i32="bc_packet_pair_fixture";
+}
+priv fn packet_proxy_boundary_client(a:u64,b:u64)->bool needs {NativeConnIO,ConnectionDependency}{
+ let data:Vec<u8>=Vec.filled(65535,0u8)
+ for i in 0..data.len(){data.set(i,((i*13+19)%256).to_u8())??()}
+ let r1=native_conn_write(a,data)
+ let r2=native_conn_write(a,[])
+ let r3=native_conn_write(b,[17u8])
+ let forward:Vec<u8>=Vec.filled(65535,0u8);let other:Vec<u8>=Vec.filled(65535,0u8)
+ let n1=native_conn_read(b,mut forward);let n2=native_conn_read(b,mut other);let n3=native_conn_read(a,mut other)
+ let exact=r1.count==65535&&r1.status==0&&r2.count==0&&r2.status==0&&r3.count==1&&r3.status==0&&n1.count==65535&&n1.status==0&&n2.count==0&&n2.status==0&&n3.count==1&&n3.status==0&&(other.get(0)??0)==17u8
+ if exact{for i in 0..data.len(){if (forward.get(i)??0)!=(data.get(i)??0){exact=false;break}}}
+ let _=ConnectionDependency.close(a);let _=ConnectionDependency.close(b)
+ exact
+}
+test "Proxy packet 65535 bytes and zero length preserve datagram boundaries"{
+ provide {PacketPairFixtureDependency,NativeConnIO,ConnectionDependency,std.tasks.Tasks=std.tasks.PoolTasks,Arena}{
+  let a:[u64;2]=[0,0];let b:[u64;2]=[0,0]
+  assert PacketPairFixtureDependency.new(mut a,2)==0;assert PacketPairFixtureDependency.new(mut b,2)==0
+  let good=scope(max_concurrency=2){
+   let worker=fork{proxy_packet_conns(a[0],b[0])}
+   let check=fork{packet_proxy_boundary_client(a[1],b[1])}
+   let r=std.tasks.Task.join_ok(move check);std.tasks.Task.join_ok(move worker);r
+  }
+  assert good
+  assert ConnectionDependency.close(a[0])== -1
+  assert ConnectionDependency.close(b[0])== -1
+ }
+}

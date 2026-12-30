@@ -1,0 +1,12 @@
+// Experimental cross-call native runtime ownership probe; no transport startup.
+namespace bloodcat
+pub layer ServerEngine.ProbeOnly:ServerEngine{
+ fn initialize(plan:ServerStartPlan)->EngineAllocation{.Invalid{error:"probe does not start networking"}} fn create_engine(handle:u64)->str{"probe only"} fn new_netstack(handle:u64)->str{"probe only"} fn configure_netstack(handle:u64){()} fn start_tun(handle:u64){()} fn install_filter(handle:u64,plan:FilterPlan){()} fn start_backend(handle:u64)->str{"probe only"} fn close(handle:u64){()} fn tailcat_addr(handle:u64)->Option<str>{.None} fn status(handle:u64)->std.json.Value{.Null}
+}
+@export("bloodcat_hot_probe") pub fn bloodcat_hot_probe(op:i32,root:u64,arg:u64)->u64{
+ provide {TimerDependency,DERPQueueDependency,EngineLifecycleDependency,SystemDependency,BroadcastLatchDependency,RendezvousDependency,ConnectionDependency,FlowQueueDependency,ServerEngine.ProbeOnly}{
+  if op==0{let r=capi_hot_store_new();return match move r{.Ok(h)=>h,.Err(v)=>{capi_hot_store_release(move v);0u64}}}
+  if op==3{return if capi_hot_store_drop(root){1}else{0}}
+  for attempt in 0..128{let result=capi_hot_store_ref(root);match move result{.Some(v)=>{let value=v.with(|s:CapiLiveStore|->u64{if op==1{s.registry.new_token(-1).handle}else if op==2{if s.registry.is_live(arg){1}else{0}}else{0}});capi_hot_store_release(move v);return value},.None=>{capi_pause()}}};0
+ }
+}

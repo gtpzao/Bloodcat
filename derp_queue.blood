@@ -1,0 +1,74 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Generic event queue and Blood protocol decision. DERP source is the
+// authenticated node key; never trust the key carried inside a MeowPing.
+namespace bloodcat
+shareable extern service DERPQueueDependency{
+ fn new(@ptr prefix:[u8],n:u64)->u64="bc_derp_queue_new";
+ fn close(h:u64)->i32="bc_derp_queue_close";
+ fn next(h:u64,@ptr mut out:[u8],cap:u64,timeout_ms:u32)->i64="bc_derp_queue_next";
+ fn respond(h:u64,id:u64,handled:i32)->i32="bc_derp_queue_respond";
+ fn fixture(h:u64,region_id:i64,@ptr src:[u8],klen:u64,@ptr packet:[u8],n:u64)->i32="bc_derp_queue_fixture";
+ fn bind(h:u64,q:u64)->i32="bc_engine_derp_bind";
+ fn send(h:u64,region_id:i64,@ptr src:[u8],klen:u64,@ptr packet:[u8],n:u64)->i32="bc_engine_derp_send";
+ fn send_detail(h:u64,region_id:i64,@ptr src:[u8],klen:u64,@ptr packet:[u8],n:u64,@ptr mut out:[u8],cap:u64)->i64="bc_engine_derp_send_detail";
+}
+pub struct DERPEvent {pub id:u64,pub region_id:i64,pub src:NodePublic,pub packet:Vec<u8>}
+pub enum ServerMeowDecision {Pass,Consume,Admit {src:NodePublic,disco:DiscoPublic,region_id:i64}}
+pub fn server_meow_decision(ev:DERPEvent)->ServerMeowDecision{
+ if !is_meow_packet(ev.packet){return .Pass}
+ if is_meowed_packet(ev.packet){return .Consume}
+ if parse_meow_ping(ev.packet) is .Some(m){return .Admit {src:ev.src.clone(),disco:m.disco.clone(),region_id:ev.region_id}}
+ .Pass
+}
+pub fn derp_queue_new()->u64 needs {DERPQueueDependency}{let prefix:[u8;4]=[109,101,111,119];DERPQueueDependency.new(prefix,4)}
+pub fn derp_queue_next(h:u64,timeout_ms:u32)->Option<DERPEvent> needs {DERPQueueDependency}{
+ let raw:Vec<u8>=Vec.filled(300000,0u8);let cap=raw.len();let n=DERPQueueDependency.next(h,mut raw.view_of_mut(),cap,timeout_ms)
+ if n<=0{return .None}
+ let data:Vec<u8>=[];for i in 0..n.to_u64(){data.push(raw.get(i)??0)}
+ let v=std.json.decode<std.json.Value>(std.text.from_utf8(data)??"null")??.Null
+ let .Some(src)=NodePublic.parse(w_text(v,"src")) else{return .None}
+ .Some(DERPEvent {id:w_int(v,"id").to_u64(),region_id:w_int(v,"region"),src:src,packet:disco_json_bytes(v.get("packet")??.Null)})
+}
+// Actual authorization must happen after the callback response, and ack only
+// after publishing the authenticated peer map. No implicit allow.
+pub fn derp_accept_event(q:u64,ev:DERPEvent,r:PeerRegistry,engine:u64)->bool needs {DERPQueueDependency,PeerApproval,PeerMapPublish}{
+ let decision=server_meow_decision(ev)
+ let handled=if decision is .Pass{0}else{1}
+ if DERPQueueDependency.respond(q,ev.id,handled)!=0{return false}
+ if decision is .Admit {src,disco,region_id}{
+  if r.on_meow(src,disco){
+   let k=src.raw_bytes();let pkt=encode_meowed()
+   return DERPQueueDependency.send(engine,region_id,k.view_of(),32,pkt.view_of(),pkt.len())==0
+  }
+ }
+ false
+}
+test "Meow decision uses authenticated DERP key, never packet-claimed node"{
+ let .Some(src)=NodePublic.from_raw32(Vec.filled(32,1u8)) else{assert false;return}
+ let .Some(claim)=NodePublic.from_raw32(Vec.filled(32,2u8)) else{assert false;return}
+ let .Some(d)=DiscoPublic.from_raw32(Vec.filled(32,3u8)) else{assert false;return}
+ let a=server_meow_decision(DERPEvent {id:1,region_id:9,src:src.clone(),packet:encode_meow_ping(claim,d)})
+ if a is .Admit {src:actual,disco,region_id}{assert actual.equal(src)&&disco.equal(d)&&region_id==9}else{assert false}
+ assert server_meow_decision(DERPEvent {id:1,region_id:9,src:src.clone(),packet:encode_meowed()}) is .Consume
+ assert server_meow_decision(DERPEvent {id:1,region_id:9,src:src.clone(),packet:[109,101,111,119]}) is .Pass
+ assert server_meow_decision(DERPEvent {id:1,region_id:9,src:src.clone(),packet:[0,1,2]}) is .Pass
+}
+test "DERP queue sends exactly one disposition for a borrowed event"{
+ provide {DERPQueueDependency}{
+  let q=derp_queue_new();assert q>0
+  let key:[u8;32]=[17;32];let pkt:[u8;5]=[109,101,111,119,2]
+  let jobs:Vec<u64>=[0,1]
+  let results:Vec<u64>=provide {Arena,std.tasks.Tasks=std.tasks.PoolTasks}{std.tasks.par_map(jobs.view_of()){i=>
+   if i==0{DERPQueueDependency.fixture(q,4,key,32,pkt,5).to_u64()}
+   else{
+    if derp_queue_next(q,1000) is .Some(ev){
+     if ev.region_id==4&&is_meowed_packet(ev.packet)&&DERPQueueDependency.respond(q,ev.id,1)==0&&DERPQueueDependency.respond(q,ev.id,0)!=0{1u64}else{0u64}
+    }else{0u64}
+   }
+  }}
+  assert (results.get(0)??0)==1&&(results.get(1)??0)==1
+  assert DERPQueueDependency.close(q)==0
+ }
+}
+
+

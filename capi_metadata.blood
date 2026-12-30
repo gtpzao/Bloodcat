@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Diagnostic C API metadata omits pre-shared key payloads.
+namespace bloodcat
+pub fn capi_parse_address(text:str)->std.json.Value needs {CborBridge,CryptoDependency}{
+ let parsed=parse_addr(text);let result=std.json.object()
+ if parsed is .Ok{conn}{
+  let o=std.json.object();o.push("public_key",.Str{value:conn.server_public.text()});o.push("disco_public_key",.Str{value:conn.server_disco_public.text()});o.push("has_preshared_key",.Bool{value:!psk_vec_is_zero(conn.psk)});o.push("region_id",w_json_int(conn.region_id))
+  let rs:Vec<str>=[];for r in conn.regions{rs.push(std.json.encode(derp_region(r)))}
+  o.push("regions",if rs.len()==0{.Null}else{std.json.decode<std.json.Value>("[${std.text.join(rs,",")}]")??.Null})
+  result.push("code",w_json_int(CAPI_OK));result.push("meta",o.finish());result.push("error",.Str{value:""})
+ }else{result.push("code",w_json_int(CAPI_INVALID_ARGUMENT));result.push("meta",.Null);result.push("error",.Str{value:"invalid argument: invalid tailcat address"})}
+ result.finish()
+}
+pub fn capi_meta_case(v:std.json.Value)->str needs {CborBridge,CryptoDependency}{std.json.encode(capi_parse_address(w_text(v,"addr")))}
+test "C API address metadata omits key material and reports synthetic invalid inputs"{
+ provide {CborBridge,CryptoDependency}{
+  let .Some(k)=NodePublic.from_raw32(Vec.filled(32,17u8)) else{assert false;return};let .Some(d)=DiscoPublic.from_raw32(Vec.filled(32,33u8)) else{assert false;return}
+  let c=ConnInfo{server_public:k.clone(),server_disco_public:d.clone(),psk:Vec.filled(32,99u8),hybrid:false,regions:[],region_id:5}
+  let addr=conn_info_addr(c)??"";assert addr!=""
+  let res=capi_parse_address(addr);let meta=res.get("meta")??.Null;assert w_int(res,"code")==CAPI_OK&&w_bool(meta,"has_preshared_key")&&w_int(meta,"region_id")==5
+  assert w_text(meta,"public_key")==k.text()&&w_text(meta,"disco_public_key")==d.text()
+  assert (meta.get("preshared_key")??.Null).is_null()&&(meta.get("PresharedKey")??.Null).is_null()&&(meta.get("regions")??.Null).is_null()
+  let invalid=capi_parse_address("fixture-invalid");assert w_int(invalid,"code")==CAPI_INVALID_ARGUMENT&&w_text(invalid,"error")=="invalid argument: invalid tailcat address"
+ }
+}

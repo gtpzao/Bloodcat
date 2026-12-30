@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: BSD-3-Clause
+namespace bloodcat
+test "Perf framing accepts casefold control fields and rejects incomplete and oversized lines" {
+ provide {NetParseDependency}{
+  let good=perf_read_frame("{\"TYPE\":\"ping\",\"T\":1}\n",65536);assert good.error==""&&w_text(good.message,"type")=="ping"&&w_int(good.message,"t")==1
+  assert perf_read_frame("{}",65536).error=="EOF"
+  assert perf_read_frame("                   \n",16).error=="bufio: buffer full"
+  assert perf_read_frame("{\"stream\":1.5}\n",65536).error=="bad control message: json: cannot unmarshal number 1.5 into Go struct field message.stream of type int"
+  let merged=perf_read_frame("{\"params\":{\"PROTO\":\"tcp\"},\"PARAMS\":{\"DIR\":\"down\"}}\n",65536);let p=merged.message.get("params")??.Null;assert merged.error==""&&w_text(p,"proto")=="tcp"&&w_text(p,"dir")=="down"
+ }
+}

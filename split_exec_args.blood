@@ -1,0 +1,29 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Original ff leftover argument split: separator may already be removed.
+namespace bloodcat
+pub struct ExecArgSplit{pub positional:Vec<str>,pub exec_args:Option<Vec<str>>}
+pub fn split_exec_args(original:Vec<str>,leftover:Vec<str>)->ExecArgSplit{
+ let sep=original.len();for i in 0..original.len(){if (original.get(i)??"")=="--"{sep=i;break}}
+ if sep==original.len(){return ExecArgSplit{positional:leftover.clone(),exec_args:.None}}
+ let exec:Vec<str>=[];for i in (sep+1)..original.len(){exec.push((original.get(i)??"").clone())}
+ if exec.len()>leftover.len(){return ExecArgSplit{positional:[],exec_args:.Some(exec)}}
+ let end=leftover.len()-exec.len()
+ if end>0&&(leftover.get(end-1)??"")=="--"{end=end-1}
+ let positional:Vec<str>=[];for i in 0..end{positional.push((leftover.get(i)??"").clone())}
+ ExecArgSplit{positional:positional,exec_args:.Some(exec)}
+}
+priv fn split_exec_expect(orig:Vec<str>,leftover:Vec<str>,pos:str,arg:str,nil_exec:bool)->bool{
+ let got=split_exec_args(orig,leftover)
+ if std.text.join(got.positional," ")!=pos{return false}
+ if nil_exec{return got.exec_args is .None}
+ if got.exec_args is .Some(v){return std.text.join(v," ")==arg}
+ false
+}
+test "Original five TestSplitExecArgs cases preserve nil versus empty"{
+ assert split_exec_expect(["tailcat","serve","80"],["80"],"80","",true)
+ assert split_exec_expect(["tailcat","serve","80","--","cat","--","-n"],["80","--","cat","--","-n"],"80","cat -- -n",false)
+ assert split_exec_expect(["tailcat","serve","--","cat","-n"],["cat","-n"],"","cat -n",false)
+ assert split_exec_expect(["tailcat","--serve=exec","--","cat"],["cat"],"","cat",false)
+ assert split_exec_expect(["tailcat","serve","exec","--"],["exec","--"],"exec","",false)
+ provide {BoundedIO}{let c=BoundedIO.context_new();assert c!=0;let _=BoundedIO.context_close(c)}
+}

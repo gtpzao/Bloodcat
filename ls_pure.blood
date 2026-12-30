@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Pure listing formatting only; no file access or SFTP connection.
+namespace bloodcat
+pub struct LSFileInfo{pub name:str,pub size:i64,pub mode:u64,pub mtime:i64}
+pub fn ls_entry_text(long:bool,fi:LSFileInfo,now:i64)->str needs {NetParseDependency}{
+ let name=fi.name.clone();if (fi.mode&2147483648u64)!=0{name="${name}/"};if !long{return "$name\n"}
+ let mode=fi.mode;let mode_text=w_text(net_parse("filemode_text","","$mode","",""),"text");let ts=fi.mtime;let layout=if now-ts>15552000000000000i64{"Jan _2  2006"}else{"Jan _2 15:04"};let date=w_text(net_parse("time_format","","$ts",layout,""),"text");let n=fi.size;let size=perf_format_pad("$n",12);"$mode_text $size $date $name\n"
+}
+pub fn ls_pure_case(v:std.json.Value)->str needs {NetParseDependency}{
+ let info=LSFileInfo{name:w_text(v,"name"),size:w_int(v,"size"),mode:w_int(v,"mode").to_u64(),mtime:w_int(v,"mtime")};let o=std.json.object();o.push("line",.Str{value:ls_entry_text(w_bool(v,"long"),info,w_int(v,"now"))});std.json.encode(o.finish())
+}

@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Explicit handler selection: listener precedence, own-port callback,
+// forwarded-destination callback, nil handler -> intercept/drop.
+namespace bloodcat
+pub service FlowHandlers{
+ fn local(udp:bool,port:u16)->Option<u64>;
+ fn forward(udp:bool,destination:str)->Option<u64>;
+}
+pub fn flow_dispatch_token(r:ListenerRegistry,udp:bool,server_addr:str,destination:str,policy:FlowPolicy)->u64 needs {NetParseDependency,FlowHandlers}{
+ let route=select_flow(r,udp,server_addr,destination,policy)
+ if route is .Listener{binding}{return binding.generation}
+ if route is .Local{port}{return FlowHandlers.local(udp,port)??0}
+ if route is .Forward{destination:addr}{return FlowHandlers.forward(udp,addr)??0}
+ 0
+}
+pub layer FlowHandlers.LocalForwardFixture:FlowHandlers{
+ fn local(udp:bool,port:u16)->Option<u64>{if !udp&&port==8080{.Some(100000001u64)}else{.None}}
+ fn forward(udp:bool,destination:str)->Option<u64>{
+  if !udp&&destination=="127.0.0.1:8081"{return .Some(100000002u64)}
+  if udp&&destination=="127.0.0.1:8082"{return .Some(100000003u64)}
+  if !udp&&destination=="[2001:db8::1]:8083"{return .Some(100000004u64)}
+  .None
+ }
+}
+test "Flow handler selection listener overrides callback and nil drops"{
+ provide {NetParseDependency,RendezvousDependency,FlowHandlers.LocalForwardFixture}{
+  let r=ListenerRegistry.new();let host="fd7a:115c:a1e0::10";let p=FlowPolicy{local_callback:true,forward_callback:true}
+  assert flow_dispatch_token(r,false,host,"[fd7a:115c:a1e0::10]:8080",p)==100000001u64
+  assert flow_dispatch_token(r,false,host,"[64:ff9b::7f00:1]:8081",p)==100000002u64
+  assert flow_dispatch_token(r,true,host,"[64:ff9b::7f00:1]:8082",p)==100000003u64
+  assert flow_dispatch_token(r,false,host,"[2001:db8::1]:8083",p)==100000004u64
+  assert flow_dispatch_token(r,false,host,"[2001:db8::2]:8083",p)==0
+  if r.open_at("tcp",false,8080,0) is .Opened{binding}{assert flow_dispatch_token(r,false,host,"[fd7a:115c:a1e0::10]:8080",p)==binding.generation}else{assert false}
+  ListenerRegistry.dispose(move r)
+ }
+}

@@ -1,0 +1,19 @@
+namespace bloodcat
+test "Perf TCP stream writes exact final byte count and measures peer EOF"{
+ provide {std.sys.Host,PipeFixture,NativeConnIO,ConnectionDependency,TimerDependency,std.tasks.Tasks=std.tasks.PoolTasks}{
+  let ids:[u64;2]=[0;2];assert PipeFixture.pair(mut ids,2)==0
+  let params=PerfParams{proto:"tcp",direction:"up",duration:0,bytes:131099,streams:1,length:131072,bitrate:0,interval:0}
+  let id:Vec<u8>=[1u8,2,3,4,5,6,7,8];let a=PerfRuntimeTest.new(params,id,false,PerfControlConn.new(0));let b=PerfRuntimeTest.new(params,id,true,PerfControlConn.new(0))
+  assert a.attach(0,ids[0],[])&&b.attach(0,ids[1],[])
+  assert !a.attach(0,ids[1],[])&&!a.attach(1,ids[0],[])
+  let mark=scope(max_concurrency=2){
+   let job=fork{perf_stream_send(a,0,TimerDependency.now_ns());let _=ConnectionDependency.close(ids[0])}
+   let m=perf_stream_receive(b,0);std.tasks.Task.join_ok(move job);m
+  }
+  let sent=a.snapshot();let recv=b.snapshot()
+  assert sent.send_bytes==131099&&recv.recv_bytes==131099&&sent.send_datagrams==0&&mark.first>0&&mark.last>=mark.first
+  let _=ConnectionDependency.close(ids[1]);PerfRuntimeTest.dispose(move a);PerfRuntimeTest.dispose(move b)
+ }
+}
+
+

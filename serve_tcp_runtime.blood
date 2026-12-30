@@ -1,0 +1,67 @@
+// SPDX-License-Identifier: BSD-3-Clause
+namespace bloodcat
+pub struct ServeRouteEntry{pub target:str,pub label:str}
+priv struct ServeRoutesState{priv next:u64,priv targets:Map<u64,ServeRouteEntry>}
+pub struct ServeRoutes{priv state:std.sync.Mutex<ServeRoutesState>}
+pub fn ServeRoutes.new()->ServeRoutes{let m:Map<u64,ServeRouteEntry>=Map.new();ServeRoutes{state:std.sync.Mutex.new(ServeRoutesState{next:100000000,targets:move m})}}
+pub fn ServeRoutes.add(r:ServeRoutes,target:ServeRouteEntry)->u64{r.state.with(|mut s:ServeRoutesState|->u64{s.next=s.next+1;let n=s.next;s.targets.insert(n,ServeRouteEntry{target:target.target.clone(),label:target.label.clone()});n})}
+pub fn ServeRoutes.take(r:ServeRoutes,token:u64)->ServeRouteEntry{r.state.with(|mut s:ServeRoutesState|->ServeRouteEntry{let v=s.targets.get(token)??ServeRouteEntry{target:"",label:""};let t=ServeRouteEntry{target:v.target.clone(),label:v.label.clone()};s.targets.remove(token);t})}
+pub fn ServeRoutes.dispose(move r:ServeRoutes){let _=std.sync.Mutex.into_inner(move r.state)}
+pub fn serve_local_target(p:ServePortPlan,port:u16)->str{if port==PERF_PORT&&p.services.contains("perf"){return "perf:"};if port==22&&(p.services.contains("files")||p.services.contains("ssh")||p.services.contains("no-auth-ssh")){return "ssh-files:"};for m in p.mappings{if m.port==port{return m.target.clone()}};if p.ports.contains(port){return "localhost:$port"};if p.services.contains("exec"){return "exec:"};if p.catch_all!=""{return p.catch_all.clone()};if p.services.contains("exit-node"){return "localhost:$port"};""}
+shareable extern service LocalServiceDialDependency{fn dial(ctx:u64,udp:i32,@ptr addr:[u8],n:u64)->u64="bc_local_service_dial";fn check_socket(@ptr path:[u8],n:u64,@ptr mut out:[u8],cap:u64)->i64="bc_local_service_socket_check";}
+pub fn serve_route_target(runtime:ServerRuntime,plan:ServePortPlan,host:str,udp:bool,dst:str)->ServeRouteEntry needs {NetParseDependency}{
+ let proto=if udp{"udp"}else{"tcp"};let route=runtime.flow(udp,host,dst,FlowPolicy{local_callback:!udp||plan.services.contains("perf"),forward_callback:plan.services.contains("exit-node")})
+ if route is .Local{port}{if udp&&!(port==PERF_PORT&&plan.services.contains("perf")){return ServeRouteEntry{target:"",label:""}};let target=serve_local_target(plan,port);let service=if target=="ssh-files:"{if plan.services.contains("ssh"){"ssh"}else if plan.services.contains("no-auth-ssh"){"no-auth-ssh"}else{"files"}}else if target=="perf:"{"perf"}else if target=="exec:"{"exec"}else if plan.ports.contains(port)||plan.catch_all!=""{"forward"}else if plan.services.contains("exit-node"){"exit-node"}else{""};let suffix=if service!=""{" service=$service"}else{""};return ServeRouteEntry{target:target,label:"proto=$proto port=$port$suffix"}}
+ if route is .Forward{destination}{return ServeRouteEntry{target:destination.clone(),label:"proto=$proto forward=$destination"}}
+ ServeRouteEntry{target:"",label:""}
+}
+priv fn serve_route_worker(runtime:ServerRuntime,plan:ServePortPlan,host:str,flow:u64,ctx:u64,routes:ServeRoutes,log:ConnLog) needs {ContextStatusDependency,FlowQueueDependency,NetParseDependency,CLILogDependency}{
+ while ContextStatusDependency.status(ctx)==0{if flow_queue_next_kind(flow,1,20) is .Some(ev){if ev is .Route{id,udp,destination,..}{let entry=serve_route_target(runtime,plan,host,udp,destination);let token=if entry.target!=""{routes.add(entry)}else{if entry.label!=""&&!udp{cli_log(log,"[conn] refused ${entry.label}")};0u64};if FlowQueueDependency.respond(flow,id,token)!=0&&token!=0{let _=routes.take(token)}}}}
+}
+priv fn serve_dispatch(conn:u64,udp:bool,token:u64,routes:ServeRoutes,ctx:u64,active:std.sync.Mutex<Set<u64>>,handle:u64,peers:PeerRegistry,log:ConnLog,argv:Vec<str>,ssh:Option<SSHFileServePrepared>,perf:PerfServerRegistry) needs {ContextStatusDependency,FlowQueueDependency,LocalServiceDialDependency,ConnectionDependency,NativeConnIO,ProxyShutdownDependency,TimerDependency,std.tasks.Tasks,NetParseDependency,CLILogDependency,EngineEndpointStatusDependency,ProcPipeDependency,SSHServerDependency,RootSFTPDependency,CryptoDependency,SSHProcessDependency,SSHPTYDependency,SSHPlatformDependency,std.sys.Clock,std.sys.Stdio,std.sys.Threads}{
+ let entry=routes.take(token);if entry.target==""||ContextStatusDependency.status(ctx)!=0{let _=ConnectionDependency.close(conn);forward_untrack(active,conn);return}
+ let peer=connlog_open(log,handle,peers,conn,entry.label);let start=TimerDependency.now_ns();if entry.target=="perf:"{if udp{perf_server_udp(perf,conn)}else{let raw=native_conn_address(conn,true);let remote=if raw is .Some(v){v.text.clone()}else{"unknown"};if perf_server_tcp(perf,conn,0,0) is .Some(result){if result.error!=""{let e=result.error;std.sys.Stdio.write_err_bytes(wire_request("# perf test failed: $e\n").view_of())??()}else{let summary=perf_report_summary(perf_runtime_report(result.params,result,true));std.sys.Stdio.write_err_bytes(wire_request("# perf test from $remote: $summary\n").view_of())??()}}};let _=ConnectionDependency.close(conn);forward_untrack(active,conn);connlog_close(log,peer,entry.label,TimerDependency.now_ns()-start);return};if entry.target=="ssh-files:"{if ssh is .Some(s){let local=native_conn_address(conn,false);let remote=native_conn_address(conn,true);let l:Option<str>=if local is .Some(v){.Some(v.text.clone())}else{.None};let r:Option<str>=if remote is .Some(v){.Some(v.text.clone())}else{.None};let env=peer_env(l,r,server_peer_key_for_conn(peers,conn));let _=ssh_server_handler_policy(conn,s.policy,s.pem,env)};let _=ConnectionDependency.close(conn);forward_untrack(active,conn);connlog_close(log,peer,entry.label,TimerDependency.now_ns()-start);return};if entry.target=="exec:"{let _=exec_conn_handler(peers,conn,argv);forward_untrack(active,conn);connlog_close(log,peer,entry.label,TimerDependency.now_ns()-start);return};let b=wire_request(entry.target);let os=LocalServiceDialDependency.dial(ctx,if udp{1}else{0},b.view_of(),b.len());if os!=0{forward_track(active,os);if ContextStatusDependency.status(ctx)==0{if udp{serve_udp_proxy(conn,os,120000000000i64)}else{proxy_conns(conn,os)}}else{let _=ConnectionDependency.close(conn);let _=ConnectionDependency.close(os)};forward_untrack(active,os)}else{let _=ConnectionDependency.close(conn)};forward_untrack(active,conn);connlog_close(log,peer,entry.label,TimerDependency.now_ns()-start)
+}
+priv fn serve_tcp_worker(flow:u64,ctx:u64,routes:ServeRoutes,active:std.sync.Mutex<Set<u64>>,handle:u64,peers:PeerRegistry,log:ConnLog,argv:Vec<str>,ssh:Option<SSHFileServePrepared>,perf:PerfServerRegistry) needs {ContextStatusDependency,FlowQueueDependency,LocalServiceDialDependency,ConnectionDependency,NativeConnIO,ProxyShutdownDependency,TimerDependency,std.tasks.Tasks,NetParseDependency,CLILogDependency,EngineEndpointStatusDependency,ProcPipeDependency,SSHServerDependency,RootSFTPDependency,CryptoDependency,SSHProcessDependency,SSHPTYDependency,SSHPlatformDependency,std.sys.Clock,std.sys.Stdio,std.sys.Threads}{
+ scope{
+  let jobs:Vec<std.tasks.Task<(),std.tasks.NoError>>=Vec.new_linear();let handles:Vec<u64>=[]
+  while ContextStatusDependency.status(ctx)==0{
+   if flow_queue_next_kind(flow,2,20) is .Some(ev){if ev is .Delivery{token,udp,conn}{forward_track(active,conn);handles.push(conn);jobs.push_linear(fork{serve_dispatch(conn,udp,token,routes,ctx,active,handle,peers,log,argv,ssh,perf)})}}
+   if jobs.len_linear()>0{
+    let live:Vec<std.tasks.Task<(),std.tasks.NoError>>=Vec.new_linear();let live_handles:Vec<u64>=[]
+    while jobs.len_linear()>0{let job=try{jobs.pop_linear()?}catch{std.NotFound{..}=>break};let id=handles.pop()??0;let running=active.with(|mut ids:Set<u64>|->bool{ids.contains(id)});if running{live.push_linear(move job);live_handles.push(id)}else{std.tasks.Task.join_ok(move job)}}
+    let i=0u64;for job in move live{jobs.push_linear(move job);handles.push(live_handles.get(i)??0);i+=1}
+   }
+  }
+  for job in move jobs{std.tasks.Task.join_ok(move job)}
+ }
+}
+priv fn serve_derp_worker(q:u64,handle:u64,k:NodePublic,d:DiscoPublic,p:NativeServerPlan,peers:PeerRegistry,ctx:u64,allowlist:ServeAllow,log:ConnLog) needs {ContextStatusDependency,DERPQueueDependency,TimerDependency,PeerCallbacksDependency,CLILogDependency}{
+ provide {PeerApproval.ServeLogged(allowlist,log),PeerMapPublish.Native(handle,k,d,p.region_id,p.psk,p.hybrid,true)}{while ContextStatusDependency.status(ctx)==0{if derp_queue_next(q,20) is .Some(ev){let _=derp_accept_event(q,ev,peers,handle)}}}
+}
+priv fn serve_workers(runtime:ServerRuntime,plan:ServePortPlan,host:str,owner:NativeServerOwner,k:NodePublic,d:DiscoPublic,p:NativeServerPlan,peers:PeerRegistry,ctx:u64,routes:ServeRoutes,active:std.sync.Mutex<Set<u64>>,allowlist:ServeAllow,log:ConnLog,argv:Vec<str>,ssh:Option<SSHFileServePrepared>,perf:PerfServerRegistry) needs {ContextStatusDependency,DERPQueueDependency,TimerDependency,PeerCallbacksDependency,FlowQueueDependency,NetParseDependency,LocalServiceDialDependency,ConnectionDependency,NativeConnIO,ProxyShutdownDependency,std.tasks.Tasks,CLILogDependency,EngineEndpointStatusDependency,ProcPipeDependency,SSHServerDependency,RootSFTPDependency,CryptoDependency,SSHProcessDependency,SSHPTYDependency,SSHPlatformDependency,std.sys.Clock,std.sys.Stdio,std.sys.Threads}{
+ let q=owner.derp_queue;let flow=owner.flow_queue;let h=owner.handle();std.tasks.parallel_for(3,|i:u64|{if i==0{serve_derp_worker(q,h,k,d,p,peers,ctx,allowlist,log)}else if i==1{serve_route_worker(runtime,plan,host,flow,ctx,routes,log)}else{serve_tcp_worker(flow,ctx,routes,active,h,peers,log,argv,ssh,perf)}})
+}
+priv fn serve_run_workers(runtime:ServerRuntime,plan:ServePortPlan,host:str,owner:NativeServerOwner,k:NodePublic,d:DiscoPublic,p:NativeServerPlan,ctx:u64,allowlist:ServeAllow,logging:bool,argv:Vec<str>,ssh:Option<SSHFileServePrepared>) needs {ContextStatusDependency,DERPQueueDependency,TimerDependency,PeerCallbacksDependency,FlowQueueDependency,NetParseDependency,LocalServiceDialDependency,ConnectionDependency,NativeConnIO,ProxyShutdownDependency,std.tasks.Tasks,EngineDrainDependency,CLILogDependency,EngineEndpointStatusDependency,ProcPipeDependency,SSHServerDependency,RootSFTPDependency,CryptoDependency,SSHProcessDependency,SSHPTYDependency,SSHPlatformDependency,std.sys.Clock,std.sys.Stdio,std.sys.Threads}{
+ let log=ConnLog.new(logging);let peers=PeerRegistry.new(p.region_id,logging||!allowlist.unrestricted);let routes=ServeRoutes.new();let set:Set<u64>=Set.new();let active=std.sync.Mutex.new(move set);let perf=PerfServerRegistry.new()
+ scope(max_concurrency=2){let worker=fork{serve_workers(runtime,plan,host,owner,k,d,p,peers,ctx,routes,active,allowlist,log,argv,ssh,perf)};while ContextStatusDependency.status(ctx)==0{let _=EngineDrainDependency.delay(ctx,50)};forward_close_active(active);std.tasks.Task.join_ok(move worker)}
+ PerfServerRegistry.dispose(move perf);let _=std.sync.Mutex.into_inner(move active);ServeRoutes.dispose(move routes);PeerRegistry.dispose(move peers);ConnLog.dispose(move log)
+}
+priv fn serve_udp_to_os(idle:IdlePacketControl,os:u64) needs {TimerDependency,NativeConnIO,ConnectionDependency}{
+ let b:Vec<u8>=Vec.filled(65535,0u8);while true{let r=idle.read(mut b);if r.status!=0||r.count<0{break};let status:[i32;1]=[4];let n=NativeConnIO.io(os,1,mut b.view_of_mut(),r.count.to_u64(),mut status);if n!=r.count||status[0]!=0{break}};let _=idle.close();let _=ConnectionDependency.close(os)
+}
+priv fn serve_udp_to_peer(idle:IdlePacketControl,os:u64) needs {TimerDependency,NativeConnIO,ConnectionDependency}{
+ let b:Vec<u8>=Vec.filled(65535,0u8);while true{let r=native_conn_read(os,mut b);if r.status!=0||r.count<0{break};let packet:Vec<u8>=[];for i in 0..r.count.to_u64(){packet.push(b.get(i)??0)};let n=idle.write(packet);if n.count!=r.count||n.status!=0{break}};let _=idle.close();let _=ConnectionDependency.close(os)
+}
+pub fn serve_udp_proxy(peer:u64,os:u64,timeout:i64) needs {TimerDependency,NativeConnIO,ConnectionDependency,std.tasks.Tasks}{
+ let .Some(idle)=IdlePacketControl.new(peer,timeout) else{let _=ConnectionDependency.close(peer);let _=ConnectionDependency.close(os);return}
+ scope(max_concurrency=3){let timer=fork{idle.run_timer()};let a=fork{serve_udp_to_os(idle,os)};let b=fork{serve_udp_to_peer(idle,os)};std.tasks.Task.join_ok(move a);std.tasks.Task.join_ok(move b);std.tasks.Task.join_ok(move timer)};IdlePacketControl.dispose(move idle)
+}
+pub fn serve_validate_socket(target:str)->str needs {LocalServiceDialDependency}{
+ if !serve_is_socket(target){return ""};let path=serve_socket_path(target);let b=wire_request(path);let out:Vec<u8>=Vec.filled(2048,0u8);let n=LocalServiceDialDependency.check_socket(b.view_of(),b.len(),mut out.view_of_mut(),2048);if n==0{return ""};if n<0{return "isolated socket fixture required"};let raw:Vec<u8>=[];for i in 0..n.to_u64(){raw.push(out.get(i)??0)};std.text.from_utf8(raw)??"invalid socket"
+}
+
+
+
+
+

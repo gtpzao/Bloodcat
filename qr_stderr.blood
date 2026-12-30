@@ -1,0 +1,4 @@
+// SPDX-License-Identifier: BSD-3-Clause
+namespace bloodcat
+extern service QRStderrDependency{fn render(@ptr raw:[u8],n:u64,@ptr mut out:[u8],cap:u64)->i64="bc_fixture_qr_stderr";}
+pub fn render_cli_qr(addr:str)->str needs {QRStderrDependency}{let b=wire_request(addr);let out:Vec<u8>=Vec.filled(2048,0u8);let n=QRStderrDependency.render(b.view_of(),b.len(),mut out.view_of_mut(),2048);if n==0{return ""};if n<0{return "failed to render QR code: isolated fixture required"};let raw:Vec<u8>=[];for i in 0..n.to_u64(){raw.push(out.get(i)??0)};let error=std.text.from_utf8(raw)??"unknown QR error";"failed to render QR code: $error"}

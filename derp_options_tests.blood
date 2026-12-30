@@ -1,0 +1,45 @@
+namespace bloodcat
+// An external store can reject writes without failing the fetch.
+priv layer DerpStore.ReadOnlyFixture(entry:DerpCacheEntry):DerpStore {
+ fn get(url:str)->Option<DerpCacheEntry>{.Some(DerpCacheEntry {data:entry.data.clone(),etag:entry.etag.clone(),stored_at:entry.stored_at})}
+ fn put(url:str,data:Vec<u8>,etag:str,stored_at:i64)->Option<str>{.Some("read only")}
+}
+test "DERP options defaults, last URL wins, server marker and invalid type names"{
+ let .Ok {options}=derp_options([],true) else{assert false;return}
+ assert options.url=="https://tailcat.dev/derpmap.json"&&options.mode=="client"
+ let .Ok {options:o}=derp_options([.URL {url:"first"},.ForServer,.URL {url:"last"},.Map {json:.Some("{}")},.Map {json:.None}],true) else{assert false;return}
+ assert o.url=="last"&&o.mode=="server"&&o.map_json is .None
+ let .Invalid {error}=derp_options([.Map {json:.None}],false) else{assert false;return}
+ assert error=="unknown FetchDERPMap option type *tailcfg.DERPMap"
+ let .Invalid {error:e}=derp_options([.Unknown {type_name:"int"}],true) else{assert false;return}
+ assert e=="unknown Expand option type int"
+}
+test "DERP caller-provided cache write errors ignored, map remains valid"{
+ provide {std.sys.Host,BoundedIO,HTTPBytesDependency,DerpJSONDependency}{
+  let base=w_text(source_test_config(),"base");assert base.starts_with("http://127.0.0.1:")
+  let entry=DerpCacheEntry {data:wire_request("{\"Regions\":{\"1\":{\"RegionID\":1}}}"),etag:"old",stored_at:HTTPBytesDependency.now_ns()-7200000000000i64}
+  provide {DerpStore.ReadOnlyFixture(entry)}{
+   let r=fetch_derp_options(0,[.URL {url:"${base}derp-revalidate"}])
+   assert r is .Ok
+   let q=fetch_derp_options(0,[.URL {url:"${base}derp-ok"}])
+   assert q is .Ok
+  }
+ }
+}
+priv fn check_shared_cache(c:DerpCache,base:str) needs {BoundedIO,HTTPBytesDependency,DerpJSONDependency,NetcheckDependency}{
+ provide {DerpStore.Memory(c)}{
+  let r=fetch_derp_options(0,[.URL {url:"${base}derp-ok"}]);assert r is .Ok
+  let ctx=BoundedIO.context_new();let _=BoundedIO.context_cancel(ctx)
+  let q=expand_derp_options(ctx,1,[],[.URL {url:"${base}derp-ok"}],false,true)
+  assert q is .Ok;let _=BoundedIO.context_close(ctx)
+  let invalid=expand_derp_options(0,0,[],[.Unknown {type_name:"int"}],false,true)
+  assert invalid is .Invalid
+ }
+}
+test "DERP shared memory layer reuses the cache across separate calls"{
+ provide {std.sys.Host,BoundedIO,HTTPBytesDependency,DerpJSONDependency,NetcheckDependency}{
+  let c=DerpCache.new();let base=w_text(source_test_config(),"base");assert base.starts_with("http://127.0.0.1:")
+  check_shared_cache(c,base)
+  DerpCache.close(move c)
+ }
+}

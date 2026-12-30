@@ -1,0 +1,35 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// One persistent native client per SOCKS destination; the selected node key
+// is shared across clients, but each owns its own engine and event worker.
+namespace bloodcat
+priv struct SocksOwnedClient{pub runtime:std.sync.Shared<NativeClientRuntime>,pub worker:std.sys.Thread<std.sync.Shared<NativeClientRuntime>>}
+pub struct SocksClientPool{priv rows:std.SlotMap<SocksOwnedClient>,priv ids:Map<str,std.SlotMap.Key<SocksOwnedClient>>}
+pub fn SocksClientPool.new()->SocksClientPool{SocksClientPool{rows:std.SlotMap.new(),ids:Map.new()}}
+pub fn socks_runtime_release(move runtime:std.sync.Shared<NativeClientRuntime>) needs {DERPQueueDependency,EngineLifecycleDependency,SystemDependency,BroadcastLatchDependency}{
+ std.sync.Shared.release_with(move runtime,|move c:NativeClientRuntime|{NativeClientRuntime.dispose(move c)})
+}
+priv fn socks_event_entry(move r:std.sync.Shared<NativeClientRuntime>)->std.sync.Shared<NativeClientRuntime> needs {IdentityDependency,DiscoSealDependency,DERPQueueDependency,TimerDependency,NetParseDependency,EngineEndpointStatusDependency,BroadcastLatchDependency}{
+ r.with(|c:NativeClientRuntime|{c.run_event_worker()});move r
+}
+priv fn socks_owned_dispose(move row:SocksOwnedClient) needs {DERPQueueDependency,EngineLifecycleDependency,SystemDependency,BroadcastLatchDependency}{
+ let SocksOwnedClient{runtime,worker}=move row;runtime.with(|c:NativeClientRuntime|{c.stop_event_worker()});let returned=std.sys.Thread.join(move worker);socks_runtime_release(move returned);socks_runtime_release(move runtime)
+}
+pub fn SocksClientPool.dispose(move p:SocksClientPool) needs {DERPQueueDependency,EngineLifecycleDependency,SystemDependency,BroadcastLatchDependency}{
+ let SocksClientPool{rows,ids}=move p;for row in move rows.into_values(){socks_owned_dispose(move row)}
+}
+pub fn SocksClientPool.get(mut p:SocksClientPool,addr:str,key:NodePrivate,url:str,cache:DerpCache,ctx:u64)->Option<std.sync.Shared<NativeClientRuntime>> needs {IdentityDependency,CryptoDependency,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,EngineTransportDependency,DERPQueueDependency,BroadcastLatchDependency,CborBridge,HTTPBytesDependency,DerpJSONDependency,BoundedIO,NetcheckDependency,PeerCallbacksDependency,NetworkMapDependency,TimerDependency,ContextStatusDependency,EngineEndpointStatusDependency,DiscoSealDependency,NetParseDependency,std.sys.Threads}{
+ if p.ids.get_cloned(addr) is .Some(k){if p.rows.get_view(k) is .Some(row){return .Some(row.runtime.share())}}
+ let c=NativeClientRuntime.new(NativeClientConfig{server:addr.clone(),configured_key:.Some(key.clone()),derp_url:url.clone(),provided_map:.None})
+ let e=provide {DerpStore.Runtime(cache)}{c.ensure_started(ctx)};if e!=""{NativeClientRuntime.dispose(move c);return .None}
+ if !c.start_event_worker(){NativeClientRuntime.dispose(move c);return .None}
+ let shared=std.sync.Shared.new(move c);let arg=shared.share();let spawned=std.sys.Thread.spawn(move arg,std.sys.Thread.Options{name:.Some("bloodcat-socks")},socks_event_entry)
+ match move spawned{
+  .Err(fault)=>{let std.sys.Thread.SpawnError{arg,error}=move fault;socks_runtime_release(move arg);shared.with(|c:NativeClientRuntime|{c.stop_event_worker()});socks_runtime_release(move shared);.None},
+  .Ok(worker)=>{
+   let ping=shared.with(|c:NativeClientRuntime|{c.ping_started(ctx)})
+   if ping is .Invalid{..}{socks_owned_dispose(SocksOwnedClient{runtime:move shared,worker:move worker});return .None}
+   let out=shared.share();let k=p.rows.insert(SocksOwnedClient{runtime:move shared,worker:move worker});p.ids.insert(addr.clone(),k);.Some(move out)
+  }
+ }
+}
+

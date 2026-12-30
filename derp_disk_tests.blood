@@ -1,0 +1,43 @@
+namespace bloodcat
+test "DERP disk paths match Go QueryEscape and prevent path traversal"{
+ let p=derp_disk_paths("cache","https://a/b?x=~* +%&q=é")
+ assert p.data.ends_with("derpmap-https%3A%2F%2Fa%2Fb%3Fx%3D~%2A+%2B%25%26q%3D%C3%A9.json")
+ let q=derp_disk_paths("cache","../other\\test")
+ assert q.etag.ends_with("derpmap-..%2Fother%5Ctest.etag")
+}
+test "DERP disk cache persists raw bytes and mtime, trims and removes ETag"{
+ provide {std.sys.Host,BoundedIO,HTTPBytesDependency}{
+  let root=std.path.join(w_text(source_test_config(),"root"),"disk-cache-test")
+  let url="loopback fixture";let p=derp_disk_paths(root,url)
+  let raw:Vec<u8>=[123,0,255,125]
+  assert derp_disk_put(root,url,raw," old \n") is .None
+  let .Some(entry)=derp_disk_get(root,url) else{assert false;return}
+  assert entry.data==raw&&entry.etag=="old"
+  let now=std.time.wall_ns()
+  std.sys.Fs.set_times(p.data,.Omit,.At {value:std.time.Timestamp {ns:now-7200000000000i64}})?
+  let .Some(stale)=derp_disk_get(root,url) else{assert false;return}
+  assert HTTPBytesDependency.now_ns()-stale.stored_at>7100000000000i64
+  assert derp_disk_put(root,url,raw,"") is .None
+  let .Some(fresh)=derp_disk_get(root,url) else{assert false;return}
+  assert fresh.etag==""&&fresh.data==raw
+  assert HTTPBytesDependency.now_ns()-fresh.stored_at<10000000000i64
+  assert !std.sys.Fs.exists(p.etag)?
+  assert derp_disk_get(root,"nonexistent fixture") is .None
+ }
+}
+test "DERP server option reaches HTTP, disk cache reused after caller cancellation"{
+ provide {std.sys.Host,BoundedIO,HTTPBytesDependency,DerpJSONDependency}{
+  let cfg=source_test_config();let base=w_text(cfg,"base");assert base.starts_with("http://127.0.0.1:")
+  let root=std.path.join(w_text(cfg,"root"),"disk-http-test")
+  let url="${base}derp-server"
+  let r=provide {DerpStore.Disk(root)}{fetch_derp_options(0,[.ForServer,.URL {url:url.clone()}])}
+  assert r is .Ok
+  let .Some(stored)=derp_disk_get(root,url) else{assert false;return}
+  assert stored.etag=="new"
+  let ctx=BoundedIO.context_new();let _=BoundedIO.context_cancel(ctx)
+  let again=provide {DerpStore.Disk(root)}{fetch_derp_options(ctx,[.ForServer,.URL {url:url.clone()}])}
+  assert again is .Ok
+  let _=BoundedIO.context_close(ctx)
+ }
+}
+

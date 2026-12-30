@@ -1,0 +1,11 @@
+# Release process
+
+1. Use a clean checkout; confirm pinned dependencies and the version constants in cli_help.blood.
+2. Run native Blood tests with isolated profile, pinned Go bridge tests, relevant interoperability and desktop/browser smoke tests. Record verified platforms and limitations.
+3. Build release mode separately; package the executables, matching native libraries, browser assets, LICENSE and dependency notices. Verify checksums and extraction.
+4. Review the tracked contents for secrets or local paths. Prepare the changelog, release notes and artifact checksums.
+5. Only after maintainer authorization, tag the verified commit and create the GitHub release with platform-labelled assets. No automatic publishing workflow runs on pull requests.
+
+Example: gh release create v0.0.1 path/to/verified.zip --title "Bloodcat 0.0.1" --notes-file RELEASE_NOTES.md
+
+Do not describe Apple builds or external networking as validated until tested.

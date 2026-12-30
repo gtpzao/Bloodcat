@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Build tag policy port. Dependencies and feature registry from pinned Tailscale.
+namespace bloodcat
+extern service FeatureRegistryDependency {
+ fn registry(@ptr mut out:[u8],cap:u64)->i64="bc_feature_registry";
+}
+pub fn feature_registry()->Option<std.json.Value> needs {FeatureRegistryDependency}{
+ let probe:[u8;1]=[0;1]
+ let n=FeatureRegistryDependency.registry(mut probe,0)
+ if n<=0||n>1048576{return .None}
+ let out:Vec<u8>=Vec.filled(n.to_u64(),0u8)
+ if FeatureRegistryDependency.registry(mut out.view_of_mut(),n.to_u64())!=n{return .None}
+ let parsed=std.json.decode<std.json.Value>(std.text.from_utf8(out)??"")??.Null
+ if parsed is .List {items}{.Some(parsed)}else{.None}
+}
+priv fn tag_less(a:str,b:str)->bool{
+ let aa=wire_request(a);let bb=wire_request(b)
+ let n=if aa.len()<bb.len(){aa.len()}else{bb.len()}
+ for i in 0..n{let x=aa.get(i)??0;let y=bb.get(i)??0;if x!=y{return x<y}}
+ aa.len()<bb.len()
+}
+pub fn select_build_tags(registry:std.json.Value,keep:Vec<str>)->str{
+ let kept:Set<str>=Set.new()
+ for k in keep{kept.insert(k.clone())}
+ if registry is .List {items}{
+  for i in 0..items.len(){
+   let row=items.get(i);let name=w_text(row,"name")
+   // The original Requires includes the feature itself and its transitive dependencies.
+   if keep_has(keep,name){
+    if (row.get("requires")??.Null) is .List {items:deps}{
+     for j in 0..deps.len(){kept.insert((deps.get(j).as_str()??"").clone())}
+    }
+   }
+  }
+  let tags:Vec<str>=[]
+  for i in 0..items.len(){let row=items.get(i);let n=w_text(row,"name");let omit=w_text(row,"omit");if n!=""&&omit!=""&&!kept.contains(n){tags.push(omit.clone())}}
+  for i in 0..tags.len(){
+   let m=i
+   for j in (i+1)..tags.len(){if tag_less(tags.get(j)??"",tags.get(m)??""){m=j}}
+   let a=(tags.get(i)??"").clone();let b=(tags.get(m)??"").clone()
+   let _=tags.set(i,b)??();let _=tags.set(m,a)??()
+  }
+  let result=""
+  for i in 0..tags.len(){if i!=0{result="$result,"};result="$result${tags.get(i)??""}"}
+  return result
+ }
+ ""
+}
+priv fn keep_has(keep:Vec<str>,name:str)->bool{for k in keep{if k==name{return true}};false}
+pub fn release_build_tags(registry:std.json.Value)->str{
+ select_build_tags(registry,["netstack","ssh","gro","bakedroots","androidbin","nattraversal","useproxy","qrcodes"])
+}
+pub fn wasm_build_tags(registry:std.json.Value)->str{select_build_tags(registry,["netstack"])}
+pub fn buildtags_case(v:std.json.Value)->str needs {FeatureRegistryDependency}{
+ let .Some(reg)=feature_registry() else{return "null"}
+ let op=w_text(v,"op")
+ let tags=if op=="release"{release_build_tags(reg)}else if op=="wasm"{wasm_build_tags(reg)}else{
+  let keep:Vec<str>=[]
+  if (v.get("keep")??.Null) is .List{items}{for i in 0..items.len(){keep.push((items.get(i).as_str()??"").clone())}}
+  select_build_tags(reg,keep)
+ }
+ std.json.encode(std.json.Value.Str {value:tags})
+}
+

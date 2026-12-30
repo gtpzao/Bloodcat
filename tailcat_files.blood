@@ -1,0 +1,42 @@
+// Copyright (c) Tailscale Inc & contributors
+// SPDX-License-Identifier: BSD-3-Clause
+// Exact data contract from tailcat_files.go. No filesystem/SSH side effects.
+namespace bloodcat
+pub struct FileServeMode {pub value:u8}
+pub fn file_serve_ro()->FileServeMode{FileServeMode {value:0}}
+pub fn file_serve_rw()->FileServeMode{FileServeMode {value:1}}
+pub fn file_serve_wo()->FileServeMode{FileServeMode {value:2}}
+pub fn file_serve_wo_plus()->FileServeMode{FileServeMode {value:3}}
+pub struct FileService {pub dir:str,pub mode:FileServeMode}
+pub struct SSHOptions {
+ pub shell:bool,pub exec:Option<Vec<str>>,pub authorized_keys:Option<Vec<str>>,pub files:Option<FileService>
+}
+priv fn file_strlist(v:std.json.Value)->Option<Vec<str>>{
+ if v is .List {items}{let a:Vec<str>=[];for i in 0..items.len(){let x=items.get(i);if x is .Null{a.push("")}else{if x is .Str {value}{a.push(value.clone())}else{return .None}}};return .Some(a)}
+ .None
+}
+priv fn file_strlist_valid(v:std.json.Value)->bool{v is .Null||file_strlist(v) is .Some}
+pub fn ssh_options_from_json(v:std.json.Value)->Option<SSHOptions>{
+ if !(v is .Object {..})&&!(v is .Null){return .None}
+ let shell=v.get("Shell")??.Null;if !(shell is .Bool {..})&&!(shell is .Null){return .None}
+ let e=v.get("Exec")??.Null;let a=v.get("AuthorizedKeys")??.Null
+ if !file_strlist_valid(e)||!file_strlist_valid(a){return .None}
+ let f=v.get("Files")??.Null
+ let files:Option<FileService>=if f is .Null{.None}else{
+  if !(f is .Object {..}){return .None}
+  let d=f.get("Dir")??.Null;if !(d is .Str {..})&&!(d is .Null){return .None}
+  let m=f.get("Mode")??.Null;let n=if m is .Null{0}else{m.as_i64()??(-1)}
+  if n<0||n>255{return .None}
+  .Some(FileService {dir:d.as_str()??"",mode:FileServeMode {value:n.to_u8()}})
+ }
+ .Some(SSHOptions {shell:shell.as_bool()??false,exec:file_strlist(e),authorized_keys:file_strlist(a),files:move files})
+}
+priv fn file_list_json(v:Option<Vec<str>>)->std.json.Value{
+ if v is .Some(a){std.json.decode<std.json.Value>(std.json.encode(a))??.Null}else{.Null}
+}
+pub fn ssh_options_json(o:SSHOptions)->std.json.Value{
+ let v=std.json.object();v.push("Shell",.Bool {value:o.shell});v.push("Exec",file_list_json(o.exec));v.push("AuthorizedKeys",file_list_json(o.authorized_keys))
+ if o.files is .Some(f){let x=std.json.object();x.push("Dir",.Str {value:f.dir.clone()});x.push("Mode",w_json_int(f.mode.value.to_i64()));v.push("Files",x.finish())}else{v.push("Files",.Null)}
+ v.finish()
+}
+pub fn file_options_case(v:std.json.Value)->str{if ssh_options_from_json(v) is .Some(o){std.json.encode(ssh_options_json(o))}else{"null"}}

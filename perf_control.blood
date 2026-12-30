@@ -1,0 +1,48 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Pure control message data and report-state contracts (perf.go); no socket I/O.
+namespace bloodcat
+pub const PERF_CTRL_BUF_SIZE:u64=65536
+pub const PERF_HANDSHAKE_NS:i64=15000000000
+pub const PERF_REPORT_NS:i64=15000000000
+pub const PERF_TCP_GRACE_NS:i64=5000000000
+pub const PERF_UDP_GRACE_NS:i64=2000000000
+pub const PERF_OPENER_INTERVAL_NS:i64=200000000
+pub const PERF_RTT_INTERVAL_NS:i64=200000000
+pub const PERF_FIN_REPEAT:u64=3
+pub struct PerfInterval{pub bytes:i64,pub datagrams:i64}
+pub struct PerfStats{pub bytes:i64,pub datagrams:i64,pub duration:i64,pub intervals:Vec<PerfInterval>,pub reordered:i64,pub jitter:i64}
+pub struct PerfMessage{pub kind:str,pub params:Option<PerfParams>,pub id:str,pub stream:i64,pub error:str,pub t:i64,pub stats:Option<PerfStats>}
+pub fn perf_interval_from(v:std.json.Value)->PerfInterval{PerfInterval{bytes:w_int(v,"bytes"),datagrams:w_int(v,"datagrams")}}
+pub fn perf_interval_json(s:PerfInterval)->std.json.Value{let o=std.json.object();o.push("bytes",std.json.Value.from_i64(s.bytes));if s.datagrams!=0{o.push("datagrams",std.json.Value.from_i64(s.datagrams))};o.finish()}
+pub fn perf_stats_from(v:std.json.Value)->PerfStats{
+ let intervals:Vec<PerfInterval>=[];if (v.get("intervals")??.Null) is .List{items}{for i in 0..items.len(){intervals.push(perf_interval_from(items.get(i)))}}
+ PerfStats{bytes:w_int(v,"bytes"),datagrams:w_int(v,"datagrams"),duration:w_int(v,"duration"),intervals:move intervals,reordered:w_int(v,"reordered"),jitter:w_int(v,"jitter")}
+}
+pub fn perf_stats_json(s:PerfStats)->std.json.Value{
+ let o=std.json.object();o.push("bytes",std.json.Value.from_i64(s.bytes));o.push("duration",std.json.Value.from_i64(s.duration))
+ if s.datagrams!=0{o.push("datagrams",std.json.Value.from_i64(s.datagrams))};if s.reordered!=0{o.push("reordered",std.json.Value.from_i64(s.reordered))};if s.jitter!=0{o.push("jitter",std.json.Value.from_i64(s.jitter))}
+ if s.intervals.len()>0{let a:Vec<std.json.Value>=[];for q in s.intervals{a.push(perf_interval_json(q))};o.push("intervals",std.json.decode<std.json.Value>(std.json.encode(a))??.Null)};o.finish()
+}
+pub fn perf_strip_intervals(s:PerfStats)->PerfStats{PerfStats{bytes:s.bytes,datagrams:s.datagrams,duration:s.duration,intervals:[],reordered:s.reordered,jitter:s.jitter}}
+pub fn perf_params_from(v:std.json.Value)->PerfParams{
+ PerfParams{proto:w_text(v,"proto"),direction:w_text(v,"dir"),duration:w_int(v,"duration"),bytes:w_int(v,"bytes"),streams:w_int(v,"streams"),length:w_int(v,"length"),bitrate:w_int(v,"bitrate"),interval:w_int(v,"interval")}
+}
+pub fn perf_params_json(s:PerfParams)->std.json.Value{
+ let o=std.json.object();o.push("proto",.Str{value:s.proto.clone()});o.push("dir",.Str{value:s.direction.clone()});o.push("streams",std.json.Value.from_i64(s.streams));o.push("length",std.json.Value.from_i64(s.length))
+ if s.duration!=0{o.push("duration",std.json.Value.from_i64(s.duration))};if s.bytes!=0{o.push("bytes",std.json.Value.from_i64(s.bytes))};if s.bitrate!=0{o.push("bitrate",std.json.Value.from_i64(s.bitrate))};if s.interval!=0{o.push("interval",std.json.Value.from_i64(s.interval))};o.finish()
+}
+pub fn perf_message_from(v:std.json.Value)->PerfMessage {
+ let p=v.get("params")??.Null;let s=v.get("stats")??.Null
+ PerfMessage{kind:w_text(v,"type"),params:if p.is_null(){.None}else{.Some(perf_params_from(p))},id:w_text(v,"id"),stream:w_int(v,"stream"),error:w_text(v,"error"),t:w_int(v,"t"),stats:if s.is_null(){.None}else{.Some(perf_stats_from(s))}}
+}
+pub fn perf_message_json(m:PerfMessage)->std.json.Value{
+ let o=std.json.object();o.push("type",.Str{value:m.kind.clone()});if m.params is .Some(p){o.push("params",perf_params_json(p))};if m.id!=""{o.push("id",.Str{value:m.id.clone()})};if m.stream!=0{o.push("stream",std.json.Value.from_i64(m.stream))};if m.error!=""{o.push("error",.Str{value:m.error.clone()})};if m.t!=0{o.push("t",std.json.Value.from_i64(m.t))};if m.stats is .Some(s){o.push("stats",perf_stats_json(s))};o.finish()
+}
+pub fn perf_peer_reported(dir:str,server:bool,done:bool,result:bool)->bool{
+ if perf_receives(dir,server)&&!done{return false};if perf_sends(dir,server)&&!result{return false};true
+}
+pub fn perf_control_case(v:std.json.Value)->str{
+ let op=w_text(v,"op");if op=="strip"{return std.json.encode(perf_stats_json(perf_strip_intervals(perf_stats_from(v.get("stats")??.Null))))}
+ if op=="message"{return std.json.encode(perf_message_json(perf_message_from(v.get("data")??.Null)))}
+ let o=std.json.object();o.push("reported",.Bool{value:perf_peer_reported(w_text(v,"dir"),w_bool(v,"server"),w_bool(v,"done"),w_bool(v,"result"))});std.json.encode(o.finish())
+}

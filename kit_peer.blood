@@ -1,0 +1,111 @@
+// SPDX-License-Identifier: BSD-3-Clause
+namespace bloodcat
+pub enum KitLogSink{Default,Blackhole}
+pub fn kit_log(s:KitLogSink,message:str) needs {CLILogDependency}{if s is .Default{let b=wire_request(message);let _=CLILogDependency.line(b.view_of(),b.len())}}
+pub struct KitPathInfo{pub is_direct:bool,pub endpoint:Option<str>,pub relay_region_code:Option<str>,pub latency_seconds:f64,pub json:str}
+pub fn kit_path_info(json:str)->Option<KitPathInfo>{
+ let v=std.json.decode<std.json.Value>(json)??.Null;let ep=(v.get("endpoint")??.Null).as_str();let relay=(v.get("derp_region_code")??.Null).as_str()
+ let .Some(endpoint)=ep else{return .None};let .Some(region_code)=relay else{return .None}
+ let n=v.get("latency")??.Null;let seconds=n.as_f64()??0.0;if !n.is_number(){return .None}
+ let direct=endpoint!="";let e:Option<str>=if direct{.Some(endpoint.clone())}else{.None};let r:Option<str>=if direct||region_code==""{.None}else{.Some(region_code.clone())}
+ .Some(KitPathInfo{is_direct:direct,endpoint:e,relay_region_code:r,latency_seconds:seconds,json:json.clone()})
+}
+pub struct KitClient{pub handle:u64,pub address:KitAddress,pub log:KitLogSink}
+pub enum KitClientResult{Ready{client:KitClient},Invalid{error:KitError}}
+pub fn kit_client_new(s:CapiLiveStore,a:KitAddress,id:Option<KitIdentity>,url:Option<str>,log:KitLogSink)->KitClientResult needs {NetParseDependency,CborBridge,CryptoDependency,IdentityDependency,DERPQueueDependency,EngineLifecycleDependency,SystemDependency,BroadcastLatchDependency,CLILogDependency}{
+ if kit_parse_address(a) is .Invalid{error}{return .Invalid{error:error.clone()}}
+ let o=std.json.object();o.push("address",.Str{value:a.raw.clone()});if id is .Some(k){o.push("key",.Str{value:k.private_key.clone()})};if url is .Some(u){o.push("derp_map_url",.Str{value:u.clone()})}
+ let q=s.new_client(std.json.encode(o.finish()));if kit_status_error(q.code,.None) is .Some(e){return .Invalid{error:e.clone()}}
+ kit_log(log,"TailcatClient: created");.Ready{client:KitClient{handle:q.handle,address:a.clone(),log:log.clone()}}
+}
+pub enum KitPublicKeyResult{Ready{key:KitNodePublicKey},Invalid{error:KitError}}
+pub fn KitClient.public_key(c:KitClient,s:CapiLiveStore,t:u64)->KitPublicKeyResult needs {IdentityDependency,CryptoDependency,TimerDependency}{
+ let q=s.client_public(c.handle,t);if kit_status_error(q.code,.None) is .Some(e){return .Invalid{error:e.clone()}}
+ let .Some(key)=kit_node_key(w_text(std.json.decode<std.json.Value>(q.text)??.Null,"public_key")) else{return .Invalid{error:.Internal{message:"client info contained no public key"}}};.Ready{key}
+}
+pub enum KitPingResult{Ready{milliseconds:i32},Invalid{error:KitError}}
+pub fn KitClient.ping(c:KitClient,s:CapiLiveStore,t:u64)->KitPingResult needs {IdentityDependency,CryptoDependency,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,EngineTransportDependency,DERPQueueDependency,BroadcastLatchDependency,CborBridge,HTTPBytesDependency,DerpJSONDependency,BoundedIO,NetcheckDependency,DerpStore,PeerCallbacksDependency,NetworkMapDependency,TimerDependency,ContextStatusDependency,EngineDiscoDependency,std.tasks.Tasks}{
+ let q=s.client_diag(c.handle,t,false);if kit_status_error(q.code,.None) is .Some(e){return .Invalid{error:e.clone()}};.Ready{milliseconds:q.ping_ms}
+}
+pub enum KitPathResult{Ready{path:KitPathInfo},Invalid{error:KitError}}
+pub fn KitClient.path(c:KitClient,s:CapiLiveStore,t:u64)->KitPathResult needs {IdentityDependency,CryptoDependency,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,EngineTransportDependency,DERPQueueDependency,BroadcastLatchDependency,CborBridge,HTTPBytesDependency,DerpJSONDependency,BoundedIO,NetcheckDependency,DerpStore,PeerCallbacksDependency,NetworkMapDependency,TimerDependency,ContextStatusDependency,EngineDiscoDependency,std.tasks.Tasks}{
+ let q=s.client_diag(c.handle,t,true);if kit_status_error(q.code,.None) is .Some(e){return .Invalid{error:e.clone()}};let .Some(path)=kit_path_info(q.text) else{return .Invalid{error:.Internal{message:"invalid path JSON"}}};.Ready{path}
+}
+pub fn KitClient.connect(c:KitClient,s:CapiLiveStore,t:u64,port:u16)->KitConnectionResult needs {IdentityDependency,CryptoDependency,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,EngineTransportDependency,DERPQueueDependency,BroadcastLatchDependency,CborBridge,HTTPBytesDependency,DerpJSONDependency,BoundedIO,NetcheckDependency,DerpStore,PeerCallbacksDependency,NetworkMapDependency,TimerDependency,ContextStatusDependency,EngineContextDial,ConnectionDependency,NativeConnIO,std.tasks.Tasks,RendezvousDependency,ServerEngine,FlowQueueDependency}{
+ if port==0{return .Invalid{error:.InvalidPort}};let q=s.client_dial(c.handle,t,port,1);if kit_status_error(q.code,.None) is .Some(e){return .Invalid{error:e.clone()}};kit_adopt(s,q.handle,t)
+}
+pub fn KitClient.drain(c:KitClient,s:CapiLiveStore,t:u64)->Option<KitError> needs {TimerDependency,BoundedIO,std.tasks.Tasks,EngineDrainDependency,DERPQueueDependency,EngineLifecycleDependency,SystemDependency,BroadcastLatchDependency}{kit_status_error(s.client_drain(c.handle,t),.None)}
+pub fn kit_close_handle(s:CapiLiveStore,h:u64) needs {DERPQueueDependency,EngineLifecycleDependency,SystemDependency,BroadcastLatchDependency,RendezvousDependency,ServerEngine,TimerDependency,ConnectionDependency,FlowQueueDependency}{let _=s.close(h)}
+pub fn KitClient.close(c:KitClient,s:CapiLiveStore) needs {DERPQueueDependency,EngineLifecycleDependency,SystemDependency,BroadcastLatchDependency,RendezvousDependency,ServerEngine,TimerDependency,ConnectionDependency,FlowQueueDependency,CLILogDependency}{kit_close_handle(s,c.handle);kit_log(c.log,"TailcatClient: closed")}
+pub struct KitServerState{pub address:Option<KitAddress>,pub closed:bool}
+pub struct KitServer{pub handle:u64,pub public_key:KitNodePublicKey,pub log:KitLogSink,priv state:std.sync.Mutex<KitServerState>}
+pub enum KitServerResult{Ready{server:KitServer},Invalid{error:KitError}}
+pub fn kit_server_new(s:CapiLiveStore,c:KitServerConfiguration,log:KitLogSink)->KitServerResult needs {NetParseDependency,CborBridge,CryptoDependency,IdentityDependency,DerpJSONDependency,RendezvousDependency,ServerEngine,CLILogDependency}{
+ let id:KitIdentityResult=if c.identity is .Some(i){.Ready{identity:i.clone()}}else{kit_generate_identity()}
+ if id is .Invalid{error}{return .Invalid{error:error.clone()}};let .Ready{identity}=id else{return .Invalid{error:.Internal{message:"identity generation failed"}}}
+ let cfg=kit_server_config(c,identity);if cfg is .Invalid{error}{return .Invalid{error:error.clone()}};let .Ready{json}=cfg else{return .Invalid{error:.Internal{message:"configuration failed"}}}
+ let q=s.new_server(json);if kit_status_error(q.code,.None) is .Some(e){return .Invalid{error:e.clone()}}
+ kit_log(log,"TailcatServer: created");.Ready{server:KitServer{handle:q.handle,public_key:identity.public_key.clone(),log:log.clone(),state:std.sync.Mutex.new(KitServerState{address:.None,closed:false})}}
+}
+pub fn KitServer.address(c:KitServer)->Option<KitAddress>{c.state.with(|mut x:KitServerState|->Option<KitAddress>{x.address.clone()})}
+pub fn KitServer.start(c:KitServer,s:CapiLiveStore,t:u64)->KitResolveResult needs {IdentityDependency,CryptoDependency,CborBridge,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,NetworkMapDependency,EngineTransportDependency,PeerCallbacksDependency,DERPQueueDependency,FlowQueueDependency,EngineEndpointStatusDependency,DerpJSONDependency,HTTPBytesDependency,BoundedIO,NetcheckDependency,ContextStatusDependency,TimerDependency,RendezvousDependency,ConnectionDependency,NetParseDependency,std.tasks.Tasks,std.sys.Threads,ServerEngine,CLILogDependency}{
+ let q=s.hosted_start(c.handle,t);if kit_status_error(q,.None) is .Some(e){return .Invalid{error:e.clone()}}
+ let info=s.hosted_info(c.handle,t);if kit_status_error(info.code,.None) is .Some(e){return .Invalid{error:e.clone()}}
+ let .Some(address)=kit_address(w_text(std.json.decode<std.json.Value>(info.text)??.Null,"address")) else{return .Invalid{error:.Internal{message:"server info contained no address"}}}
+ let stored=c.state.with(|mut x:KitServerState|->bool{if x.closed{return false};x.address=.Some(address.clone());true});if !stored{return .Invalid{error:.Closed}}
+ kit_log(c.log,"TailcatServer: started");.Ready{address}
+}
+pub enum KitListenerResult{Ready{listener:KitListener},Invalid{error:KitError}}
+pub fn KitServer.listen(c:KitServer,s:CapiLiveStore,t:u64,port:u16)->KitListenerResult needs {IdentityDependency,CryptoDependency,CborBridge,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,NetworkMapDependency,EngineTransportDependency,PeerCallbacksDependency,DERPQueueDependency,FlowQueueDependency,EngineEndpointStatusDependency,DerpJSONDependency,HTTPBytesDependency,BoundedIO,NetcheckDependency,ContextStatusDependency,TimerDependency,RendezvousDependency,ConnectionDependency,NetParseDependency,std.tasks.Tasks,std.sys.Threads,ServerEngine,BroadcastLatchDependency}{
+ let q=s.hosted_listen(c.handle,t,port,1);if kit_status_error(q.code,.None) is .Some(e){return .Invalid{error:e.clone()}}
+ let info=s.listener_info(q.handle,t);if kit_status_error(w_int(info,"code"),.None) is .Some(e){let _=s.hosted_close(q.handle);return .Invalid{error:e.clone()}}
+ let .Some(real_port)=kit_local_port(kit_resource_info(info.get("info")??.Null)) else{let _=s.hosted_close(q.handle);return .Invalid{error:.Internal{message:"listener info contained no port"}}}
+ .Ready{listener:KitListener{handle:q.handle,port:real_port}}
+}
+pub fn KitServer.allow(c:KitServer,s:CapiLiveStore,t:u64,key:KitNodePublicKey)->Option<KitError> needs {TimerDependency,RendezvousDependency,ServerEngine}{kit_status_error(s.allow_before_start(c.handle,t,key.raw),.None)}
+pub fn KitServer.drain(c:KitServer,s:CapiLiveStore,t:u64)->Option<KitError> needs {ContextStatusDependency,TimerDependency,EngineDrainDependency,BoundedIO,std.tasks.Tasks,ServerEngine,RendezvousDependency}{kit_status_error(s.server_drain(c.handle,t),.None)}
+pub fn KitServer.close(c:KitServer,s:CapiLiveStore) needs {IdentityDependency,CryptoDependency,CborBridge,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,NetworkMapDependency,EngineTransportDependency,PeerCallbacksDependency,DERPQueueDependency,FlowQueueDependency,EngineEndpointStatusDependency,TimerDependency,RendezvousDependency,ConnectionDependency,BroadcastLatchDependency,ServerEngine,CLILogDependency}{
+ c.state.with(|mut x:KitServerState|{x.closed=true;x.address=.None;()});let _=s.hosted_close(c.handle);kit_log(c.log,"TailcatServer: closed")
+}
+pub fn KitServer.dispose(move c:KitServer){let _=std.sync.Mutex.into_inner(move c.state)}
+test "Kit path distinguishes direct from relay and preserves raw latency"{
+ let .Some(a)=kit_path_info("{\"endpoint\":\"127.0.0.1:1\",\"derp_region_code\":\"abc\",\"latency\":0.125}") else{assert false;return}
+ assert a.is_direct&&a.relay_region_code is .None;assert a.latency_seconds==0.125
+ let .Some(b)=kit_path_info("{\"endpoint\":\"\",\"derp_region_code\":\"abc\",\"latency\":0.0}") else{assert false;return}
+ assert !b.is_direct&&b.endpoint is .None;assert b.relay_region_code==.Some("abc")
+}
+
+
+test "Kit client and server construction preserve identity without starting network"{
+ provide {NetParseDependency,CborBridge,CryptoDependency,IdentityDependency,DerpJSONDependency,DERPQueueDependency,EngineLifecycleDependency,SystemDependency,BroadcastLatchDependency,RendezvousDependency,ServerEngine.HostedFallback,CLILogDependency,TimerDependency,ConnectionDependency,FlowQueueDependency}{
+  let s=CapiLiveStore.new();let .Ready{identity}=kit_generate_identity() else{assert false;return}
+  let .Some(pk)=NodePublic.from_raw32(Vec.filled(32,17u8)) else{assert false;return};let .Some(dk)=DiscoPublic.from_raw32(Vec.filled(32,33u8)) else{assert false;return};let addr=conn_info_addr(ConnInfo{server_public:pk,server_disco_public:dk,psk:Vec.filled(32,0u8),hybrid:false,regions:[],region_id:5})??"";let .Some(a)=kit_address(addr) else{assert false;return}
+  let .Ready{client}=kit_client_new(s,a,.Some(identity.clone()),.None,.Blackhole) else{assert false;return}
+  let .Ready{key}=client.public_key(s,0) else{assert false;return};assert key.raw==identity.public_key.raw
+  client.close(s);assert client.public_key(s,0) is .Invalid{..}
+  let cfg=KitServerConfiguration{identity:.Some(identity.clone()),relay:.Automatic,derp_map_url:.None,allowed_clients:[]}
+  let .Ready{server}=kit_server_new(s,cfg,.Blackhole) else{assert false;return};assert server.public_key.raw==identity.public_key.raw
+  assert server.address() is .None
+  let _=s.close(server.handle);KitServer.dispose(move server);CapiLiveStore.dispose(move s)
+ }
+}
+
+
+
+pub fn KitConnection.close(c:KitConnection,s:CapiLiveStore) needs {DERPQueueDependency,EngineLifecycleDependency,SystemDependency,BroadcastLatchDependency,RendezvousDependency,ServerEngine,TimerDependency,ConnectionDependency,FlowQueueDependency}{kit_close_handle(s,c.handle)}
+pub fn KitListener.close(l:KitListener,s:CapiLiveStore,log:KitLogSink) needs {IdentityDependency,CryptoDependency,CborBridge,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,NetworkMapDependency,EngineTransportDependency,PeerCallbacksDependency,DERPQueueDependency,FlowQueueDependency,EngineEndpointStatusDependency,TimerDependency,RendezvousDependency,ConnectionDependency,BroadcastLatchDependency,ServerEngine,CLILogDependency}{let _=s.hosted_close(l.handle);kit_log(log,"Listener: closed")}
+priv fn kit_closed_resource_test(cache:DerpCache) needs {std.sys.Threads,NetParseDependency,CborBridge,CryptoDependency,IdentityDependency,DerpJSONDependency,DERPQueueDependency,EngineLifecycleDependency,SystemDependency,BroadcastLatchDependency,RendezvousDependency,ServerEngine,CLILogDependency,TimerDependency,ConnectionDependency,FlowQueueDependency,EngineConfigDependency,EngineTransportDependency,PeerCallbacksDependency,NetworkMapDependency,HTTPBytesDependency,BoundedIO,NetcheckDependency,ContextStatusDependency,EngineDiscoDependency,EngineContextDial,NativeConnIO,EngineEndpointStatusDependency,EngineDrainDependency,std.tasks.Tasks}{
+  provide {DerpStore.Runtime(cache)}{
+   let s=CapiLiveStore.new();let .Some(a)=kit_address("tcx") else{assert false;return};let c=KitClient{handle:77,address:a,log:.Blackhole}
+   assert c.ping(s,0) is .Invalid{..};assert c.path(s,0) is .Invalid{..};assert kit_connection_invalid(move c.connect(s,0,0));assert kit_connection_invalid(move c.connect(s,0,1));assert c.drain(s,0) is .Some(_);c.close(s)
+   let .Some(k)=kit_node_key("nodekey:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA") else{assert false;return}
+   let server=KitServer{handle:88,public_key:k,log:.Blackhole,state:std.sync.Mutex.new(KitServerState{address:.None,closed:false})}
+   assert server.start(s,0) is .Invalid{..};assert server.listen(s,0,1) is .Invalid{..};assert server.allow(s,0,server.public_key) is .Some(_);assert server.drain(s,0) is .Some(_);server.close(s);KitServer.dispose(move server)
+   let l=KitListener{handle:89,port:1};assert kit_connection_invalid(move l.accept(s,0));l.close(s,.Blackhole)
+   CapiLiveStore.dispose(move s)
+  }
+}
+test "Kit closed resource paths reject operations without creating a connection"{provide {std.sys.Host,std.sys.Threads.Live,NetParseDependency,CborBridge,CryptoDependency,IdentityDependency,DerpJSONDependency,DERPQueueDependency,EngineLifecycleDependency,SystemDependency,BroadcastLatchDependency,RendezvousDependency,ServerEngine.HostedFallback,CLILogDependency,TimerDependency,ConnectionDependency,FlowQueueDependency,EngineConfigDependency,EngineTransportDependency,PeerCallbacksDependency,NetworkMapDependency,HTTPBytesDependency,BoundedIO,NetcheckDependency,ContextStatusDependency,EngineDiscoDependency,EngineContextDial,NativeConnIO,EngineEndpointStatusDependency,EngineDrainDependency,std.tasks.Tasks=std.tasks.PoolTasks}{let cache=DerpCache.new();kit_closed_resource_test(cache);DerpCache.close(move cache)}}
+
+priv fn kit_connection_invalid(move v:KitConnectionResult)->bool{match move v{.Invalid{error}=>true,.Ready{connection}=>{KitConnection.dispose(move connection);false}}}
+

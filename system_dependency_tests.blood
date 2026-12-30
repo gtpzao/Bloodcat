@@ -1,0 +1,30 @@
+namespace bloodcat
+test "Pinned subsystem set has actual bus health monitor dialer and memory store"{
+ provide {SystemDependency}{
+  for i in 0..8{
+   let a=system_prepare_static()
+   if a is .Ready {handle}{
+    assert SystemDependency.step(handle,10)==31
+    assert SystemDependency.step(handle,11)==0
+    assert SystemDependency.step(handle,11)==0
+    assert SystemDependency.step(handle,9)== -2
+    system_close(handle)
+    system_close(handle)
+    assert SystemDependency.step(handle,10)== -1
+   }else{assert false}
+  }
+ }
+}
+test "Pinned subsystem partial allocation closes and invalid ordering is rejected"{
+ provide {SystemDependency}{
+  for stop in 1..6{
+   let h=SystemDependency.new()
+   assert h>0
+   assert SystemDependency.step(h,2)== -2
+   for stage in 1..stop{assert SystemDependency.step(h,stage.to_u32())==0}
+   system_close(h)
+   assert SystemDependency.step(h,10)== -1
+  }
+ }
+}
+

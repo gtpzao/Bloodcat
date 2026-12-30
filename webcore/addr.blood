@@ -1,0 +1,84 @@
+// Tailcat v0.8.0 tailcat.go offline Addr/ConnInfo slice; BSD-3-Clause.
+// All actual CBOR remains in the original pinned dependency.
+namespace bloodcat_web
+pub struct ConnInfo {
+ pub server_public:NodePublic,pub server_disco_public:DiscoPublic,pub psk:Vec<u8>,pub hybrid:bool,pub regions:Vec<WireRegion>,pub region_id:i64
+}
+priv fn zero_disco()->DiscoPublic{DiscoPublic {key:NodePublic {hex:"0000000000000000000000000000000000000000000000000000000000000000"}}}
+priv fn has_nonzero(v:Vec<u8>)->bool{for b in v{if b!=0{return true}};false}
+priv fn psk_prefix(v:Vec<u8>,n:u64)->Vec<u8>{let b:Vec<u8>=[];for i in 0..n{b.push(v.get(i)??0)};b}
+priv fn elide_node(n:WireNode)->WireNode{
+ WireNode {name:if n.host_name==""{n.name.clone()}else{""},region_id:0,host_name:n.host_name.clone(),cert_name:n.cert_name.clone(),ipv4:n.ipv4.clone(),ipv6:n.ipv6.clone(),stun_port:n.stun_port,derp_port:n.derp_port,insecure_for_tests:n.insecure_for_tests}
+}
+priv fn elide_region(r:WireRegion)->Option<WireRegion>{
+ let nodes:Vec<Option<WireNode>>=[];for n in r.nodes{if n is .Some(v){nodes.push(.Some(elide_node(v)))}else{return .None}}
+ .Some(WireRegion {region_id:0,region_code:"",region_name:"",nodes:move nodes})
+}
+pub fn conn_info_addr(c:ConnInfo)->Option<str> needs {CborBridge,CryptoDependency}{
+ if c.psk.len()!=32{return .None}
+ let regs:Vec<Option<WireRegion>>=[]
+ for r in c.regions{let .Some(v)=elide_region(r) else{return .None};regs.push(.Some(v))}
+ let d:Option<DiscoPublic>=if c.server_disco_public.is_zero(){.None}else{DiscoPublic.from_raw32(c.server_disco_public.raw_bytes())}
+ let psk:Option<Vec<u8>>=if !psk_vec_is_zero(c.psk){.Some(psk_prefix(c.psk,if c.hybrid{16}else{32}))}else{.None}
+ let .Some(k)=NodePublic.from_raw32(c.server_public.raw_bytes()) else{return .None}
+ let w=WireConnInfo {server_public:move k,server_disco_public:move d,preshared_key:move psk,hybrid:c.hybrid,regions:move regs,region_id:c.region_id}
+ let .Some(hex)=wire_native_encode(wire_conn_descriptor(w)) else{return .None}
+ let bs=std.text.from_hex(hex)??[];let s=std.enc.base64_str(bs.view_of(),.UrlNoPad)
+ .Some("tc$s")
+}
+priv fn address_bytes(s:str)->Option<Vec<u8>>{
+ if !s.starts_with("tc"){return .None}
+ let a:Vec<u8>=[]
+ for i in 2..s.len(){let x=s.byte(i);if x==13||x==10{continue};if x==61{return .None};a.push(x)}
+ if a.len()%4==1{return .None}
+ let result=std.enc.base64_decode_vec_with(a.view_of(),.UrlNoPad,.Lenient)??[]
+ if result.len()==0&&a.len()>0{return .None};.Some(result)
+}
+pub fn parse_addr_raw(s:str)->Option<WireConnInfo> needs {CborBridge}{
+ let .Some(bytes)=address_bytes(s) else{return .None}
+ wire_native_decode(std.text.to_hex(bytes))
+}
+pub enum AddrResult {Ok {conn:ConnInfo},Invalid {error:str}}
+pub fn parse_addr(s:str)->AddrResult needs {CborBridge}{
+ if !s.starts_with("tc"){return .Invalid {error:"tailcat address doesn't start with \"tc\""}}
+ let .Some(bytes)=address_bytes(s) else{return .Invalid {error:"base64 decode"}}
+ let .Some(w)=wire_native_decode(std.text.to_hex(bytes)) else{return .Invalid {error:"CBOR unmarshal"}}
+ let psk:Vec<u8>=Vec.filled(32,0u8)
+ if w.preshared_key is .Some(v){
+  let want:u64=if w.hybrid{16}else{32};if v.len()!=want{return .Invalid {error:"invalid tailcat address: WireGuard pre-shared key length ${v.len()}, want $want"}}
+  psk=psk_prefix(v,32)
+ }
+ let regions:Vec<WireRegion>=[]
+ for i in 0..w.regions.len(){
+  let .Some(r)=w.regions.get(i)??.None else{return .Invalid {error:"invalid tailcat address: region $i is null"}}
+  let id=if r.region_id==0{(i+1).to_i64()}else{r.region_id};let code=if r.region_code==""{"$id"}else{r.region_code.clone()}
+  let nodes:Vec<Option<WireNode>>=[]
+  for j in 0..r.nodes.len(){let .Some(n)=r.nodes.get(j)??.None else{return .Invalid {error:"invalid tailcat address: region $i node $j is null"}}
+   nodes.push(.Some(WireNode {name:if n.name==""{n.host_name.clone()}else{n.name.clone()},region_id:if n.region_id==0{id}else{n.region_id},host_name:n.host_name.clone(),cert_name:n.cert_name.clone(),ipv4:n.ipv4.clone(),ipv6:n.ipv6.clone(),stun_port:n.stun_port,derp_port:n.derp_port,insecure_for_tests:n.insecure_for_tests}))
+  }
+  regions.push(WireRegion {region_id:id,region_code:code,region_name:r.region_name.clone(),nodes:move nodes})
+ }
+ let d=w.server_disco_public??zero_disco()
+ .Ok {conn:ConnInfo {server_public:NodePublic {hex:w.server_public.hex.clone()},server_disco_public:move d,psk:move psk,hybrid:w.hybrid,regions:move regions,region_id:w.region_id}}
+}
+pub fn conn_json(c:ConnInfo)->std.json.Value{
+ let o=std.json.object();o.push("ServerPublic",.Str {value:c.server_public.text()});o.push("ServerDiscoPublic",.Str {value:c.server_disco_public.text()});o.push("PresharedKey",.Str {value:wire_psk_text(c.psk)})
+ if c.hybrid{o.push("Hybrid",.Bool {value:true})}
+ if c.region_id!=0{o.push("RegionID",w_json_int(c.region_id))}
+ if c.regions.len()>0{let rs:Vec<str>=[];for r in c.regions{rs.push(std.json.encode(derp_region(r)))};let joined=std.text.join(rs,",");o.push("Region",std.json.decode<std.json.Value>("[$joined]")??.Null)}
+ o.finish()
+}
+pub fn conn_input(v:std.json.Value)->Option<ConnInfo>{
+ let .Some(k)=NodePublic.from_raw32(disco_json_bytes(v.get("server")??.Null)) else{return .None}
+ let d=DiscoPublic.from_raw32(disco_json_bytes(v.get("disco")??.Null))??zero_disco()
+ let p=psk_prefix(disco_json_bytes(v.get("psk")??.Null),32)
+ let rs:Vec<WireRegion>=[]
+ if (v.get("regions")??.Null) is .List {items}{for i in 0..items.len(){let r=items.get(i);if !(r is .Null){rs.push(wire_region_of(r))}}}
+ .Some(ConnInfo {server_public:move k,server_disco_public:move d,psk:move p,hybrid:w_bool(v,"hybrid"),regions:move rs,region_id:w_int(v,"id")})
+}
+pub fn addr_case(v:std.json.Value)->str needs {CborBridge,CryptoDependency}{
+ let op=w_text(v,"op")
+ if op=="encode"{if conn_input(v) is .Some(c){return std.json.encode(conn_info_addr(c)??"")};return "null"}
+ if op=="raw"{if parse_addr_raw(w_text(v,"addr")) is .Some(w){return std.json.encode(wire_conn_raw_json(w))};return "null"}
+ if parse_addr(w_text(v,"addr")) is .Ok {conn}{std.json.encode(conn_json(conn))}else{"null"}
+}

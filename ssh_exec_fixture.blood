@@ -1,0 +1,25 @@
+// Synthetic process semantics probes; fixed local executable and commands.
+// These are test fixtures, never a remote SSH connection.
+namespace bloodcat
+pub fn run_ssh_exec_unix_fixture() needs {std.sys.ProcSys,std.sys.Stdio,std.os.Libc}{
+ let result=ssh_exec_unix("/bin/sh",["fixture-argv0","-c","printf '%s|%s|%s' \"$$0\" \"$$BLOODCAT_EXEC_FIXTURE\" \"$$$$\"; exit 37"])
+ if result is .Some(code){std.sys.Stdio.write_err_bytes(wire_request("exec failed: $code\n").view_of())??();std.os.exit(1)}
+}
+pub fn run_ssh_exec_windows_fixture() needs {InheritedProcessDependency,std.sys.Stdio,std.sys.Env,std.os.Libc}{
+ let path=std.os.env("ComSpec")??"C:/Windows/System32/cmd.exe"
+ let result=ssh_exec_windows(path,[path.clone(),"/d","/c","echo %BLOODCAT_EXEC_FIXTURE%&exit /b 37"])
+ if result is .Some(error){std.sys.Stdio.write_err_bytes(wire_request("$error\n").view_of())??();std.os.exit(1)}
+}
+pub fn run_ssh_exec_missing_fixture() needs {std.sys.ProcSys,InheritedProcessDependency,std.sys.Stdio,std.os.Libc}{
+ if std.os.target() is .Windows{
+  if ssh_exec_windows("Z:/bloodcat-fixture-missing.exe",["missing"]) is .Some(error){std.sys.Stdio.write_out("missing\n")??();return}
+ }else{
+  if ssh_exec_unix("/nonexistent-bloodcat-fixture",["missing"]) is .Some(code){std.sys.Stdio.write_out("missing\n")??();return}
+ }
+ std.os.exit(1)
+}
+pub fn run_ssh_exec_windows_wide_fixture() needs {InheritedProcessDependency,std.sys.Stdio,std.sys.Env,std.os.Libc}{
+ let path=std.os.env("ComSpec")??"C:/Windows/System32/cmd.exe"
+ let result=ssh_exec_windows(path,[path.clone(),"/d","/c","exit /b 300"])
+ if result is .Some(error){std.sys.Stdio.write_err_bytes(wire_request("$error\n").view_of())??();std.os.exit(1)}
+}

@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Owned connection gates and cached addresses. Dependency I/O stays generic.
+namespace bloodcat
+priv struct CapiLiveConnection{priv native:u64,priv network:i64,priv read_gate:CapiGate,priv write_gate:CapiGate,priv local_address:str,priv remote_address:str}
+priv struct CapiLiveConnections{priv rows:std.SlotMap<std.sync.Shared<CapiLiveConnection>>,priv ids:Map<u64,std.SlotMap.Key<std.sync.Shared<CapiLiveConnection>>>}
+pub fn CapiLiveConnections.new()->CapiLiveConnections{CapiLiveConnections{rows:std.SlotMap.new(),ids:Map.new()}}
+priv fn capi_conn_release(move c:std.sync.Shared<CapiLiveConnection>){std.sync.Shared.release_with(move c,|move v:CapiLiveConnection|{let CapiLiveConnection{native,network,read_gate,write_gate,local_address,remote_address}=move v;CapiGate.dispose(move read_gate);CapiGate.dispose(move write_gate)})}
+pub fn CapiLiveStore.publish_conn(s:CapiLiveStore,parent:u64,h:u64,network:i64)->CapiHandleResult needs {NativeConnIO}{
+ let local=if native_conn_address(h,false) is .Some(a){a.text.clone()}else{""};let remote=if native_conn_address(h,true) is .Some(a){a.text.clone()}else{""}
+ s.conns.with(|mut m:CapiLiveConnections|->CapiHandleResult{let p=s.registry.register_native("connection",parent,CAPI_OK,h,network);if p.code!=0{return p};let c=std.sync.Shared.new(CapiLiveConnection{native:h,network:network,read_gate:CapiGate.new(),write_gate:CapiGate.new(),local_address:local,remote_address:remote});let key=m.rows.insert(move c);m.ids.insert(p.handle,key);p})
+}
+priv fn CapiLiveStore.conn_ref(s:CapiLiveStore,h:u64)->Option<std.sync.Shared<CapiLiveConnection>>{s.conns.with(|mut m:CapiLiveConnections|->Option<std.sync.Shared<CapiLiveConnection>>{let .Some(key)=m.ids.get_cloned(h) else{return .None};let .Some(c)=m.rows.get_view(key) else{return .None};.Some(c.share())})}
+pub fn CapiLiveStore.retire_conn(s:CapiLiveStore,h:u64){let v=s.conns.with(|mut m:CapiLiveConnections|->Option<std.sync.Shared<CapiLiveConnection>>{if m.ids.remove(h) is .Some(k){m.rows.remove(k)}else{.None}});match move v{.Some(c)=>{capi_conn_release(move c)},.None=>{()}}}
+pub fn CapiLiveStore.conn_io(s:CapiLiveStore,h:u64,token:u64,write:bool,data:Vec<u8>,n:u64)->CapiDeadlineIOResult needs {NativeConnIO,TimerDependency,std.tasks.Tasks}{
+ let entered=s.registry.begin_lease_at(h,token,"connection",TimerDependency.now_ns());if entered is .Invalid{code}{return capi_deadline_error(code)};let .Ready{lease}=entered else{return capi_deadline_error(CAPI_FAILURE)}
+ let .Some(ref)=s.conn_ref(h) else{return capi_deadline_error(s.registry.end_lease(lease,CAPI_CLOSED))};let out=ref.with(|c:CapiLiveConnection|->CapiDeadlineIOResult{if write{capi_deadline_io(c.write_gate,s.registry,lease,c.native,true,data,0,c.network)}else{capi_deadline_io(c.read_gate,s.registry,lease,c.native,false,[],n,c.network)}});capi_conn_release(move ref);let code=s.registry.end_lease(lease,out.code);CapiDeadlineIOResult{count:out.count,code:code,bytes:out.bytes.clone()}
+}
+pub fn CapiLiveStore.conn_info(s:CapiLiveStore,h:u64,token:u64)->std.json.Value needs {TimerDependency}{
+ let entered=s.registry.begin_lease_at(h,token,"connection",TimerDependency.now_ns());if entered is .Invalid{code}{return capi_info_result(code,.Null)};let .Ready{lease}=entered else{return capi_info_result(CAPI_FAILURE,.Null)}
+ let .Some(ref)=s.conn_ref(h) else{return capi_info_result(s.registry.end_lease(lease,CAPI_CLOSED),.Null)};let out=ref.with(|c:CapiLiveConnection|->std.json.Value{let o=std.json.object();o.push("local_address",.Str{value:c.local_address.clone()});o.push("remote_address",.Str{value:c.remote_address.clone()});o.push("network",w_json_int(c.network));o.finish()});capi_conn_release(move ref);let code=s.registry.end_lease(lease,CAPI_OK);capi_info_result(code,out)
+}
+
+pub fn CapiLiveStore.conn_readable(s:CapiLiveStore,h:u64)->CapiReadableResult needs {NativeConnIO}{
+ let .Some(e)=s.registry.borrow(h) else{return CapiReadableResult{ready:true,code:CAPI_CLOSED}}
+ if e.kind!="connection"||e.network!=CAPI_TCP{let _=s.registry.release(h);return CapiReadableResult{ready:false,code:CAPI_INVALID_ARGUMENT}}
+ let .Some(ref)=s.conn_ref(h) else{let _=s.registry.release(h);return CapiReadableResult{ready:true,code:CAPI_CLOSED}}
+ let out=ref.with(|c:CapiLiveConnection|->CapiReadableResult{if !c.read_gate.try_lock(){return CapiReadableResult{ready:false,code:0}};let rc=NativeConnIO.readiness(c.native);c.read_gate.unlock();CapiReadableResult{ready:rc==1||rc== -1,code:if rc>=0{0}else if rc== -1{CAPI_CLOSED}else{CAPI_FAILURE}}});capi_conn_release(move ref);let _=s.registry.release(h);out
+}
+priv fn capi_live_halfclose(c:CapiLiveConnection,r:CapiRegistry,lease:CapiLease)->i64 needs {NativeConnIO,TimerDependency}{
+ while !c.write_gate.try_lock(){let code=r.lease_status_at(lease,TimerDependency.now_ns());if code!=0{return code};capi_pause()}
+ let x=r.lease_status_at(lease,TimerDependency.now_ns());let out=if x!=0{x}else{let rc=NativeConnIO.halfclose(c.native);if rc== -2{CAPI_INVALID_ARGUMENT}else{capi_native_io_code(rc)}};c.write_gate.unlock();out
+}
+pub fn CapiLiveStore.conn_halfclose(s:CapiLiveStore,h:u64,token:u64)->i64 needs {NativeConnIO,TimerDependency}{
+ let entered=s.registry.begin_lease_at(h,token,"connection",TimerDependency.now_ns());if entered is .Invalid{code}{return code};let .Ready{lease}=entered else{return CAPI_FAILURE}
+ let .Some(ref)=s.conn_ref(h) else{return s.registry.end_lease(lease,CAPI_CLOSED)};let out=ref.with(|c:CapiLiveConnection|->i64{capi_live_halfclose(c,s.registry,lease)});capi_conn_release(move ref);s.registry.end_lease(lease,out)
+}

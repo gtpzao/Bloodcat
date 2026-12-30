@@ -1,0 +1,50 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Transport-independent SOCKS routing policy, equivalent to classifySOCKSAddr.
+namespace bloodcat
+pub struct SocksIPLookup{pub ips:Vec<str>,pub error:str}
+pub service SocksLookupPolicy{fn lookup(ctx:u64,host:str)->SocksIPLookup;}
+pub layer SocksLookupPolicy.Fixture(ips:Vec<str>,error:str):SocksLookupPolicy{
+ fn lookup(ctx:u64,host:str)->SocksIPLookup{SocksIPLookup{ips:ips.clone(),error:error.clone()}}
+}
+pub fn socks_unmap_ip(value:str)->str needs {NetParseDependency}{
+ let parsed=net_parse("ip","","",value,"");if !w_bool(parsed,"valid"){return ""}
+ let ip=w_text(parsed,"ip");if ip.starts_with("::ffff:"){let tail=ip[7..ip.len()];if tail.contains("."){return tail.clone()}};ip
+}
+pub fn socks_normalize_listen(address:str)->str needs {NetParseDependency}{
+ let v=net_parse("split_raw","tcp",address,"","")
+ if w_text(v,"error")==""{let host=w_text(v,"host");let raw=w_text(v,"port_text");let port=if raw==""{"0"}else{raw};return if host.contains(":"){"[$host]:$port"}else{"$host:$port"}}
+ if serve_number(address) is .Some(port){return "127.0.0.1:$port"}
+ let ip=net_parse("ip","","",address,"");if w_bool(ip,"valid"){if address.contains(":"){return "[$address]:0"}else{return "$address:0"}}
+ "$address:0"
+}
+pub fn classify_socks_address(ctx:u64,addr:str)->SocksTarget needs {NetParseDependency,CborBridge,SocksLookupPolicy}{
+ let v=net_parse("split_raw","tcp",addr,"","");let err=w_text(v,"error");if err!=""{return .Invalid{error:err}}
+ let host=w_text(v,"host");let pn=w_text(v,"port_text");let .Some(port)=serve_number(pn) else{return .Invalid{error:"invalid SOCKS port"}}
+ if host=="server.tailcat"||host==""{return .Peer{port:port}}
+ if host.starts_with("tc")&&!host.contains("."){if parse_addr(host) is .Ok{..}{return .Address{address:host.clone(),port:port}}}
+ let ip=socks_unmap_ip(host)
+ if ip==""{
+  let resolved=SocksLookupPolicy.lookup(ctx,host);if resolved.error!=""{return .Invalid{error:resolved.error.clone()}}
+  for a in resolved.ips{let candidate=socks_unmap_ip(a);if candidate==""{continue};if ip==""{ip=candidate.clone()};if !candidate.contains(":"){ip=candidate.clone();break}}
+  if ip==""{let q=serve_quote(host);return .Invalid{error:"no addresses found for $q"}}
+ }
+ .Exit{destination:forward_join_host_port(ip,port)}
+}
+pub layer SocksLookupPolicy.NoNetwork:SocksLookupPolicy{
+ fn lookup(ctx:u64,host:str)->SocksIPLookup{SocksIPLookup{ips:[],error:"DNS lookup not enabled in isolated SOCKS preview"}}
+}
+priv fn socks_fixture_policy(addr:str,ips:Vec<str>,error:str)->SocksTarget needs {NetParseDependency,CborBridge}{provide {SocksLookupPolicy.Fixture(ips,error)}{classify_socks_address(0,addr)}}
+test "SOCKS classification preserves original IPv4 preference and mapped literals"{
+ provide {NetParseDependency,CborBridge}{
+  let a=socks_fixture_policy("server.tailcat:8081",[],"unexpected lookup");assert a is .Peer{port:8081}
+  let b=socks_fixture_policy(":80",[],"unexpected lookup");assert b is .Peer{port:80}
+  let c=socks_fixture_policy("[::ffff:1.2.3.4]:80",[],"unexpected lookup");assert c is .Exit{destination:"1.2.3.4:80"}
+  let d=socks_fixture_policy("example.com:80",["2001:db8::1","192.0.2.1"],"");assert d is .Exit{destination:"192.0.2.1:80"}
+  let e=socks_fixture_policy("tcserver:80",["192.0.2.1"],"");assert e is .Exit{destination:"192.0.2.1:80"}
+  let v6=socks_fixture_policy("example.com:80",["2001:db8::1"],"");assert v6 is .Exit{destination:"[2001:db8::1]:80"}
+  assert socks_fixture_policy("example.com:80",[],"nope") is .Invalid{..}
+  assert socks_fixture_policy("example.com:80",[],"") is .Invalid{..}
+  assert socks_fixture_policy("example.com:99999",[],"unexpected lookup") is .Invalid{..}
+  assert socks_normalize_listen("1234")=="127.0.0.1:1234"&&socks_normalize_listen(":1234")==":1234"&&socks_normalize_listen("::1")=="[::1]:0"&&socks_normalize_listen("foo")=="foo:0"
+ }
+}

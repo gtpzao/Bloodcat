@@ -1,0 +1,106 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Native typed network map and per-peer configuration. No engine or sockets.
+namespace bloodcat
+pub struct PeerPrefix {pub address:Vec<u8>,pub bits:u8}
+pub struct PeerConfig {pub allowed_ips:Vec<PeerPrefix>,pub psk:PresharedKey,pub hybrid:bool}
+pub struct PeerNode {pub id:u64,pub stable_id:str,pub name:str,pub user_id:i64,pub key:NodePublic,pub disco:DiscoPublic,pub addresses:Vec<PeerPrefix>,pub allowed_ips:Vec<PeerPrefix>,pub home_derp:i64}
+pub struct PeerNetworkMap {pub node_key:NodePublic,pub self_node:PeerNode,pub peers:Vec<PeerNode>}
+pub struct PeerForIP {pub node:PeerNode,pub is_self:bool}
+pub fn peer_prefix(k:NodePublic)->PeerPrefix{PeerPrefix {address:tc_addr_for_key(k),bits:128}}
+pub fn all_ipv6_prefix()->PeerPrefix{PeerPrefix {address:Vec.filled(16,0u8),bits:0}}
+pub fn peer_config(r:PeerRegistry,server_key:Option<NodePublic>,k:NodePublic,psk:PresharedKey,hybrid:bool)->Option<PeerConfig>{
+ if server_key is .Some(server){
+  if !node_public_zero(server){
+   if !k.equal(server){return .None}
+   return .Some(PeerConfig {allowed_ips:[peer_prefix(k),all_ipv6_prefix()],psk:psk.clone(),hybrid:hybrid})
+  }
+ }
+ if r.lookup_record(k) is .Some(p){return .Some(PeerConfig {allowed_ips:[PeerPrefix {address:p.address.clone(),bits:128}],psk:psk.clone(),hybrid:hybrid})}
+ .None
+}
+pub fn server_network_map(key:NodePublic,disco:DiscoPublic,region_id:i64,records:Vec<PeerRecord>)->PeerNetworkMap{
+ let peers:Vec<PeerNode>=[]
+ let sorted=records.clone();sorted.sort_by(|a:PeerRecord,b:PeerRecord|->std.Ordering{a.id.cmp(b.id)})
+ for p in sorted{
+  let prefix=PeerPrefix {address:p.address.clone(),bits:128}
+  peers.push(PeerNode {id:p.id,stable_id:"nodeid:${p.id}",name:"client${p.id}.tailcat.",user_id:100,key:p.key.clone(),disco:p.disco.clone(),addresses:[prefix.clone()],allowed_ips:[prefix],home_derp:p.region_id})
+ }
+ let prefix=peer_prefix(key)
+ PeerNetworkMap {node_key:key.clone(),self_node:PeerNode {id:1,stable_id:"1",name:"server.tailcat.",user_id:100,key:key.clone(),disco:disco.clone(),addresses:[prefix.clone()],allowed_ips:[prefix,all_ipv6_prefix()],home_derp:region_id},peers:peers}
+}
+priv fn same_peer_address(a:Vec<u8>,b:Vec<u8>)->bool{
+ if a.len()!=b.len(){return false}
+ for i in 0..a.len(){if (a.get(i)??0)!=(b.get(i)??0){return false}}
+ true
+}
+pub fn node_has_addr(n:PeerNode,addr:Vec<u8>,zone:str)->bool{
+ if zone!=""{return false}
+ for p in n.addresses{if same_peer_address(p.address,addr){return true}}
+ false
+}
+pub fn peer_for_ip(nm:Option<PeerNetworkMap>,addr:Vec<u8>,zone:str)->Option<PeerForIP>{
+ let .Some(m)=nm else{return .None}
+ if node_has_addr(m.self_node,addr,zone){return .Some(PeerForIP {node:m.self_node.clone(),is_self:true})}
+ for p in m.peers{if node_has_addr(p,addr,zone){return .Some(PeerForIP {node:p.clone(),is_self:false})}}
+ .None
+}
+// Server accepts TCP/UDP endpoint types only. Raw IP comparison uses the
+// original netip parser rather than DNS. No network lookup.
+pub fn server_peer_key(r:PeerRegistry,network:str,remote:str)->Option<NodePublic> needs {NetParseDependency}{
+ if network!="tcp"&&network!="udp"{return .None}
+ let d=net_parse("flow","",remote,"","")
+ if !w_bool(d,"valid"){return .None}
+ r.peer_by_ip(.None,disco_json_bytes(d.get("bytes")??.Null),w_text(d,"zone"))
+}
+priv fn prefix_json(p:PeerPrefix)->std.json.Value{
+ let o=std.json.object();o.push("address",std.json.decode<std.json.Value>(std.json.encode(p.address))??.Null);o.push("bits",w_json_int(p.bits.to_i64()));o.finish()
+}
+pub fn prefixes_json(v:Vec<PeerPrefix>)->std.json.Value{
+ let rows:Vec<str>=[];for p in v{rows.push(std.json.encode(prefix_json(p)))}
+ std.json.decode<std.json.Value>("[${std.text.join(rows,",")}]")??.Null
+}
+priv fn peer_node_json(n:PeerNode)->std.json.Value{
+ let o=std.json.object();o.push("id",w_json_int(n.id.to_i64()));o.push("stable",.Str {value:n.stable_id.clone()});o.push("name",.Str {value:n.name.clone()});o.push("user",w_json_int(n.user_id));o.push("key",.Str {value:n.key.text()});o.push("disco",.Str {value:n.disco.text()});o.push("addresses",prefixes_json(n.addresses));o.push("allowed",prefixes_json(n.allowed_ips));o.push("region",w_json_int(n.home_derp));o.finish()
+}
+priv layer PeerApproval.ConfigFixture:PeerApproval {fn allow(key:NodePublic)->bool{false}}
+priv layer PeerMapPublish.ConfigFixture:PeerMapPublish {fn publish(peers:Vec<PeerRecord>)->bool{true}}
+// Synthetic inputs only. Never expose production PSK bytes.
+pub fn peer_config_case(v:std.json.Value)->str needs {CryptoDependency,NetParseDependency}{
+ let .Some(self_key)=NodePublic.parse(w_text(v,"self")) else{return "null"}
+ let .Some(self_disco)=DiscoPublic.from_raw32(disco_json_bytes(v.get("self_disco")??.Null)) else{return "null"}
+ let .Some(query)=NodePublic.parse(w_text(v,"query")) else{return "null"}
+ let r=PeerRegistry.new(w_int(v,"region"),false)
+ let psk=PresharedKey.from_binary(disco_json_bytes(v.get("psk")??.Null))??PresharedKey.zero()
+ if (v.get("peers")??.Null) is .List {items}{
+  provide {PeerApproval.ConfigFixture,PeerMapPublish.ConfigFixture}{
+   for i in 0..items.len(){let p=items.get(i);if NodePublic.parse(w_text(p,"key")) is .Some(k){if DiscoPublic.from_raw32(disco_json_bytes(p.get("disco")??.Null)) is .Some(d){let _=r.on_meow(k,d)}}}
+  }
+ }
+ let nm=server_network_map(self_key,self_disco,w_int(v,"region"),r.snapshot())
+ let o=std.json.object()
+ o.push("self_node",peer_node_json(nm.self_node))
+ let peers:Vec<str>=[];for p in nm.peers{peers.push(std.json.encode(peer_node_json(p)))}
+ o.push("peers",std.json.decode<std.json.Value>("[${std.text.join(peers,",")}]")??.Null)
+ let server=NodePublic.parse(w_text(v,"server"))
+ let conf=peer_config(r,server,query,psk,w_bool(v,"hybrid"))
+ if conf is .Some(c){o.push("config",prefixes_json(c.allowed_ips));o.push("psk_equal",.Bool {value:c.psk.equal(psk)});o.push("hybrid",.Bool {value:c.hybrid})}else{o.push("config",.Null);o.push("psk_equal",.Bool {value:false});o.push("hybrid",.Bool {value:false})}
+ let dest=disco_json_bytes(v.get("destination")??.Null);let zone=w_text(v,"zone")
+ let found=peer_for_ip(if w_bool(v,"no_map"){.None}else{.Some(nm)},dest,zone)
+ let key="";let is_self=false
+ if found is .Some(x){key=x.node.key.text();is_self=x.is_self}
+ o.push("peer_for_ip",.Str {value:key.clone()});o.push("is_self",.Bool {value:is_self})
+ let remote=server_peer_key(r,w_text(v,"network"),w_text(v,"remote"))
+ o.push("peer_key",.Str {value:if remote is .Some(k){k.text()}else{""}})
+ PeerRegistry.dispose(move r)
+ std.json.encode(o.finish())
+}
+
+
+
+
+pub fn network_map_json(m:PeerNetworkMap)->str{
+ let o=std.json.object();o.push("node_key",.Str {value:m.node_key.text()});o.push("self_node",peer_node_json(m.self_node))
+ let peers:Vec<str>=[];for p in m.peers{peers.push(std.json.encode(peer_node_json(p)))}
+ o.push("peers",std.json.decode<std.json.Value>("[${std.text.join(peers,",")}]")??.Null)
+ std.json.encode(o.finish())
+}

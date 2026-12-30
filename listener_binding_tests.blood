@@ -1,0 +1,61 @@
+namespace bloodcat
+test "Listener binding transfers live pipe and survives listener close"{
+ provide {RendezvousDependency,BoundedIO,ConnectionDependency,PipeFixture}{
+  let r=ListenerRegistry.new();let o=r.open_at("tcp",false,8080,0)
+  if o is .Opened {binding:b}{
+   let ids:[u64;2]=[0;2];assert PipeFixture.pair(mut ids,2)==0
+   let a=ids[0];let peer=ids[1];let channel=b.generation;let ctx=BoundedIO.context_timeout(0,2000)
+   let jobs:Vec<u64>=[0,1]
+   let results:Vec<u64>=provide {Arena,std.tasks.Tasks=std.tasks.PoolTasks}{std.tasks.par_map(jobs.view_of()){i=>
+    let bind=ListenerBinding {udp:false,port:8080,generation:channel}
+    if i==0{let result=bind.accept_context(ctx);if result is .Accepted {token}{token}else{let _=listener_channel_close(channel);0u64}}
+    else{if bind.handle(a){a}else{0u64}}
+   }}
+   assert (results.get(0)??0)==a&&(results.get(1)??0)==a
+   assert r.close_binding(b)==""
+   let io:Vec<u64>=provide {Arena,std.tasks.Tasks=std.tasks.PoolTasks}{std.tasks.par_map(jobs.view_of()){i=>
+    if i==0{let out:[u8;2]=[0;2];let n=PipeFixture.read(a,mut out,2);if n==2&&out[0]==111&&out[1]==107{2u64}else{0u64}}
+    else{let bytes:[u8;2]=[111,107];PipeFixture.write(peer,bytes,2).to_u64()}
+   }}
+   assert (io.get(0)??0)==2&&(io.get(1)??0)==2
+   assert ConnectionDependency.close(a)==0&&ConnectionDependency.close(peer)==0
+   let _=BoundedIO.context_close(ctx)
+  }else{assert false}
+  ListenerRegistry.dispose(move r)
+ }
+}
+test "Listener binding stale delivery closes connection without affecting replacement"{
+ provide {RendezvousDependency,ConnectionDependency,PipeFixture}{
+  let r=ListenerRegistry.new();let a=r.open_at("tcp",false,8080,0)
+  if a is .Opened {binding:b}{
+   assert r.close_binding(b)==""
+   let replacement=r.open_at("tcp6",false,8080,0);assert replacement is .Opened{..}
+   let ids:[u64;2]=[0;2];assert PipeFixture.pair(mut ids,2)==0
+   assert !b.handle(ids[0])
+   let buf:[u8;1]=[0];assert PipeFixture.read(ids[1],mut buf,1)==0
+   assert ConnectionDependency.close(ids[0])==-1&&ConnectionDependency.close(ids[1])==0
+   assert r.close_binding(b)=="use of closed network connection"
+   assert r.lookup("tcp",8080) is .Some(_)
+  }else{assert false}
+  ListenerRegistry.dispose(move r)
+ }
+}
+test "Listener binding close all wakes blocked senders and future accepts"{
+ provide {RendezvousDependency,ConnectionDependency,PipeFixture}{
+  let r=ListenerRegistry.new();let a=r.open_at("udp",true,9000,0)
+  if a is .Opened {binding:b}{
+   let channel=b.generation;let ids:[u64;2]=[0;2];assert PipeFixture.pair(mut ids,2)==0
+   let conn=ids[0];let jobs:Vec<u64>=[0,1]
+   let results:Vec<u64>=provide {Arena,std.tasks.Tasks=std.tasks.PoolTasks}{std.tasks.par_map(jobs.view_of()){i=>
+    if i==0{let bind=ListenerBinding {udp:true,port:9000,generation:channel};if bind.handle(conn){0u64}else{1u64}}
+    else{r.close_all()}
+   }}
+   assert (results.get(0)??0)==1&&(results.get(1)??0)==1
+   let closed=b.accept();assert closed is .Invalid {error:"use of closed network connection"}
+   let buf:[u8;1]=[0];assert PipeFixture.read(ids[1],mut buf,1)==0
+   assert ConnectionDependency.close(ids[1])==0
+  }else{assert false}
+  ListenerRegistry.dispose(move r)
+ }
+}
+

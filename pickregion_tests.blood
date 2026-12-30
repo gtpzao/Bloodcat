@@ -1,0 +1,35 @@
+// Copyright (c) Tailscale Inc & contributors
+// SPDX-License-Identifier: BSD-3-Clause
+// Original PickBestRegionClosesSockets contract, native caller and
+// separate Go synctest verify the dependency goroutines terminate.
+namespace bloodcat
+test "original PickBestRegionClosesSockets with persistent caller context"{
+ provide {std.sys.Host,BoundedIO,NetcheckDependency}{
+  let dm=source_test_config().get("stun_map")??.Null
+  let r=(dm.get("Regions")??.Null).get("1")??.Null
+  let n=(r.get("Nodes")??.Null).at(0)??.Null
+  assert w_text(n,"HostName")=="127.0.0.1"&&w_int(n,"STUNPort")>0
+  let ctx=BoundedIO.context_new();assert ctx!=0
+  for i in 0..3{
+   let got=pick_best_region(ctx,dm,false,true)
+   if got is .Ok {id}{assert id==1}else{assert false}
+  }
+  assert BoundedIO.context_close(ctx)==0
+ }
+}
+test "DERP auto Resolve embeds selected local region and resets ID"{
+ provide {std.sys.Host,BoundedIO,NetcheckDependency,HTTPBytesDependency,DerpJSONDependency,CborBridge,CryptoDependency}{
+  let dm=source_test_config().get("stun_map")??.Null
+  let r=(dm.get("Regions")??.Null).get("1")??.Null
+  assert w_text((r.get("Nodes")??.Null).at(0)??.Null,"HostName")=="127.0.0.1"
+  let c=DerpCache.new()
+  let .Some(k)=NodePublic.from_raw32(Vec.filled(32,5u8)) else{assert false;return}
+  let .Some(short)=conn_info_addr(ConnInfo {server_public:move k,server_disco_public:zero_disco(),psk:Vec.filled(32,0u8),hybrid:false,regions:[],region_id:-1}) else{assert false;return}
+  let .Ok {address}=resolve_expanded_addr(0,short,.Some(std.json.encode(dm)),"","client",c) else{assert false;return}
+  let .Ok {conn}=parse_addr(address) else{assert false;return}
+  assert conn.region_id==0&&conn.regions.len()==1
+  let .Ok {address:again}=resolve_expanded_addr(0,address,.None,"","client",c) else{assert false;return}
+  assert again==address
+  DerpCache.close(move c)
+ }
+}

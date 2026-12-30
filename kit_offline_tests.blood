@@ -1,0 +1,19 @@
+namespace bloodcat
+test "Kit original offline server state invalid regions and ABI errors"{
+ provide {std.sys.Host,std.sys.Threads.Live,std.tasks.Tasks=std.tasks.PoolTasks,NetParseDependency,CborBridge,CryptoDependency,IdentityDependency,DerpJSONDependency,DERPQueueDependency,EngineLifecycleDependency,SystemDependency,BroadcastLatchDependency,RendezvousDependency,ServerEngine.HostedFallback,CLILogDependency,TimerDependency,ConnectionDependency,FlowQueueDependency,EngineConfigDependency,EngineTransportDependency,PeerCallbacksDependency,NetworkMapDependency,HTTPBytesDependency,BoundedIO,NetcheckDependency,ContextStatusDependency,EngineEndpointStatusDependency,EngineDrainDependency}{
+  assert kit_error_description(kit_status_error(CAPI_TIMEOUT,.Some("anything"))??.Closed)=="timed out"
+  let store=std.sync.Shared.new(CapiLiveStore.new())
+  let .Ready{identity}=kit_generate_identity() else{assert false;return};let .Ready{identity:other}=kit_generate_identity() else{assert false;return}
+  let cfg=KitServerConfiguration{identity:.Some(identity.clone()),relay:.Region{id:302},derp_map_url:.None,allowed_clients:[]}
+  let server_result=store.with(|s:CapiLiveStore|->KitServerResult{kit_server_new(s,cfg,.Blackhole)})
+  let .Ready{server}=server_result else{assert false;return};assert server.public_key.raw==identity.public_key.raw&&server.address() is .None
+  assert store.with(|s:CapiLiveStore|->bool{server.allow(s,0,other.public_key) is .None&&server.drain(s,0) is .None})
+  let h=KitOwnedHandle.new(server.handle);assert kit_close_owned(h,store)==0&&kit_close_owned(h,store)==0;KitOwnedHandle.dispose(move h)
+  assert store.with(|s:CapiLiveStore|->bool{let r=server.start(s,0);if r is .Invalid{error}{error is .Closed}else{false}})
+  KitServer.dispose(move server)
+  for id in [0i64,-1i64,2147483648i64]{let c=KitServerConfiguration{identity:.Some(identity.clone()),relay:.Region{id},derp_map_url:.None,allowed_clients:[]};assert kit_server_config(c,identity) is .Invalid{..}}
+  let c=KitServerConfiguration{identity:.Some(identity.clone()),relay:.Custom{json:"[]"},derp_map_url:.None,allowed_clients:[]};assert kit_server_config(c,identity) is .Invalid{..}
+  std.sync.Shared.release_with(move store,|move s:CapiLiveStore|{CapiLiveStore.dispose(move s)})
+ }
+}
+

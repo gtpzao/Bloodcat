@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: BSD-3-Clause
+namespace bloodcat
+shareable extern service LocalBrowserDependency{
+ fn open(@ptr input:[u8],n:u64,@ptr mut out:[u8],cap:u64)->i64="bc_local_browser_open";
+}
+pub fn browser_listener_url(addr:str)->str needs {NetParseDependency}{
+ let v=net_parse("flow","",addr,"","");let actual=addr.clone();if w_bool(v,"valid"){let host=w_text(net_parse("split","tcp",addr,"",""),"host");if w_bool(net_parse("ip","","",host,""),"unspecified"){let port=w_int(v,"port");actual="127.0.0.1:$port"}}
+ "http://$actual/"
+}
+pub fn browser_open_listener(addr:str) needs {NetParseDependency,LocalBrowserDependency,std.sys.Stdio}{
+ let url=browser_listener_url(addr);std.sys.Stdio.write_err_bytes(wire_request("# Opening $url\n").view_of())??()
+ let inb=wire_request(url);let out:Vec<u8>=Vec.filled(2048,0u8);let n=LocalBrowserDependency.open(inb.view_of(),inb.len(),mut out.view_of_mut(),2048)
+ if n!=0{let b:Vec<u8>=[];if n>0{for i in 0..n.to_u64(){b.push(out.get(i)??0)}};let error=if n<0{"isolated browser required"}else{std.text.from_utf8(b)??"browser error"};std.sys.Stdio.write_err_bytes(wire_request("# opening browser failed: $error\n").view_of())??()}
+}
+test "Browse listener URL preserves addresses and rewrites unspecified IPv4 IPv6"{
+ provide {NetParseDependency}{assert browser_listener_url("0.0.0.0:80")=="http://127.0.0.1:80/";assert browser_listener_url("[::]:8080")=="http://127.0.0.1:8080/";assert browser_listener_url("[::1]:42")=="http://[::1]:42/";assert browser_listener_url("127.0.0.1:12")=="http://127.0.0.1:12/"}
+}

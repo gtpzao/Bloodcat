@@ -1,0 +1,71 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Blood owns subsystem order and cleanup. Live engine still pending.
+namespace bloodcat
+shareable extern service SystemDependency {
+ fn new()->u64="bc_system_new";
+ fn step(h:u64,stage:u32)->i32="bc_system_step";
+}
+// A successful monitor provider must attach its monitor before returning.
+// Only static/injected failure providers are enabled for isolated validation.
+pub service MonitorAttempt {
+ fn attach(h:u64)->Option<str>;
+ fn warn(message:str);
+}
+pub layer MonitorAttempt.Static:MonitorAttempt needs {SystemDependency}{
+ fn attach(h:u64)->Option<str>{if SystemDependency.step(h,3)==0{.None}else{.Some("static monitor unavailable")}}
+ fn warn(message:str){}
+}
+pub enum SystemAllocation {Ready {handle:u64},Invalid {error:str}}
+pub fn system_close(h:u64) needs {SystemDependency}{
+ let _=SystemDependency.step(h,6)
+ let _=SystemDependency.step(h,7)
+ let _=SystemDependency.step(h,8)
+ let _=SystemDependency.step(h,9)
+}
+pub fn monitor_fallback_warning(error:str)->str{"can't monitor network changes, continuing without: $error"}
+pub fn system_prepare()->SystemAllocation needs {SystemDependency,MonitorAttempt}{
+ let h=SystemDependency.new()
+ if h==0{return .Invalid {error:"subsystem handle unavailable"}}
+ for stage in 1..6{
+  let result=if stage==3{
+   if MonitorAttempt.attach(h) is .Some(error){
+    MonitorAttempt.warn(monitor_fallback_warning(error))
+    SystemDependency.step(h,3)
+   }else{0}
+  }else{SystemDependency.step(h,stage.to_u32())}
+  if result!=0{
+   system_close(h)
+   return .Invalid {error:"subsystem initialization failed at stage $stage"}
+  }
+ }
+ .Ready {handle:h}
+}
+pub fn system_prepare_static()->SystemAllocation needs {SystemDependency}{
+ provide {MonitorAttempt.Static}{system_prepare()}
+}
+priv struct MonitorFixtureLog {priv messages:std.sync.Mutex<Vec<str>>}
+priv layer MonitorAttempt.Failure(error:str,log:MonitorFixtureLog):MonitorAttempt {
+ fn attach(h:u64)->Option<str>{.Some(error.clone())}
+ fn warn(message:str){log.messages.with(|mut v:Vec<str>|{v.push(message.clone());()})}
+}
+priv fn system_fallback_result(log:MonitorFixtureLog,error:str)->str needs {SystemDependency}{
+ provide {MonitorAttempt.Failure(error,log)}{
+  let a=system_prepare();let o=std.json.object()
+  if a is .Ready {handle}{
+   o.push("static",.Bool {value:SystemDependency.step(handle,10)==31})
+   system_close(handle)
+   o.push("closed",.Bool {value:SystemDependency.step(handle,10)== -1})
+  }else{o.push("static",.Bool {value:false});o.push("closed",.Bool {value:false})}
+  let warnings=log.messages.with(|mut v:Vec<str>|->Vec<str>{v.clone()})
+  o.push("warnings",std.json.decode<std.json.Value>(std.json.encode(warnings))??.Null)
+  std.json.encode(o.finish())
+ }
+}
+// Harness only accepts a synthetic monitor-factory error. No live networking.
+pub fn system_fallback_case(v:std.json.Value)->str needs {SystemDependency}{
+ let log=MonitorFixtureLog {messages:std.sync.Mutex.new([])}
+ let result=system_fallback_result(log,w_text(v,"error"))
+ let _=std.sync.Mutex.into_inner(move log.messages)
+ result
+}
+

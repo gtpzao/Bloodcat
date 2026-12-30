@@ -1,0 +1,37 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// C ABI slice, native Blood. Caller owns returned NUL-terminated buffers.
+namespace bloodcat
+extern service CapiHeap {
+ fn alloc(n:std.ffi.CSize)->Option<std.ffi.MutPtr<u8>>="malloc";
+ fn free(p:Option<std.ffi.MutPtr<u8>>)="free";
+}
+priv fn capi_slot_clear(slot:Option<std.ffi.MutPtr<std.ffi.MutPtr<u8>>>) needs {std.Unsafe}{
+ if slot is .Some(p){p.write(std.ffi.MutPtr.null<u8>())}
+}
+priv fn capi_slot_store(slot:Option<std.ffi.MutPtr<std.ffi.MutPtr<u8>>>,text:str)->bool needs {CapiHeap,std.Unsafe}{
+ let .Some(out)=slot else{return false}
+ let bytes=wire_request(text);let n=bytes.len();let .Some(buf)=CapiHeap.alloc(std.ffi.CSize.from_u64(n+1)) else{return false}
+ for i in 0..n{buf.write_at(i,bytes.get(i)??0u8)};buf.write_at(n,0u8);out.write(buf);true
+}
+priv fn capi_abi_fail(err:Option<std.ffi.MutPtr<std.ffi.MutPtr<u8>>>,code:i64,msg:str)->i32 needs {CapiHeap,std.Unsafe}{
+ if err is .Some{..}{let _=capi_slot_store(err,msg)};code.to_i32()
+}
+@export("tc_abi_version") pub fn tc_abi_version()->u32{1u32}
+@export("tc_free") pub fn tc_free(p:Option<std.ffi.MutPtr<u8>>) needs {CapiHeap}{CapiHeap.free(p)}
+@export("tc_address_parse") pub fn tc_address_parse(addr:Option<std.ffi.CStr>,out:Option<std.ffi.MutPtr<std.ffi.MutPtr<u8>>>,err:Option<std.ffi.MutPtr<std.ffi.MutPtr<u8>>>)->i32{
+ provide {CapiHeap,CborBridge,CryptoDependency,std.Unsafe}{
+  capi_slot_clear(err);if out is .None{return capi_abi_fail(err,CAPI_INVALID_ARGUMENT,"invalid argument")}
+  capi_slot_clear(out);let input=if addr is .Some(c){c.to_str()??""}else{""}
+  let result=capi_parse_address(input);let code=w_int(result,"code")
+  if code!=0{return capi_abi_fail(err,code,w_text(result,"error"))}
+  if !capi_slot_store(out,std.json.encode(result.get("meta")??.Null)){return capi_abi_fail(err,CAPI_FAILURE,"allocation failure")}
+  CAPI_OK.to_i32()
+ }
+}
+@export("tc_key_generate") pub fn tc_key_generate(out:Option<std.ffi.MutPtr<std.ffi.MutPtr<u8>>>,err:Option<std.ffi.MutPtr<std.ffi.MutPtr<u8>>>)->i32{
+ provide {CapiHeap,IdentityDependency,CryptoDependency,std.Unsafe}{
+  capi_slot_clear(err);if out is .None{return capi_abi_fail(err,CAPI_INVALID_ARGUMENT,"invalid argument")}
+  capi_slot_clear(out);let .Some(v)=capi_generate_key() else{return capi_abi_fail(err,CAPI_FAILURE,"key generation failed")}
+  if !capi_slot_store(out,std.json.encode(v)){return capi_abi_fail(err,CAPI_FAILURE,"allocation failure")};CAPI_OK.to_i32()
+ }
+}

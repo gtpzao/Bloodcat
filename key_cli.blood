@@ -1,0 +1,100 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Identity-management CLI: parsing, local DERP selection and explicit fixture file operations.
+namespace bloodcat
+pub struct KeyCLIConfig{pub command:str,pub key:str,pub client:bool,pub force:bool,pub psk:bool,pub region_spec:str,pub url:str,pub list:bool,pub delete:bool,pub embed:bool}
+pub enum KeyCLIParse{Ready{config:KeyCLIConfig},Invalid{error:str}}
+pub fn is_key_cli(args:Vec<str>)->bool{for a in args{if a=="genkey"||a=="printpub"{return true}};false}
+pub fn parse_key_cli(args:Vec<str>)->KeyCLIParse{
+ let command="";let key="";let client=false;let force=false;let psk=true;let region_spec="auto";let url="";let psk_set=false;let region_set=false;let fixed=false;let fixed_set=false;let embed=false;let embed_set=false;let list=false;let delete=false;let key_before=false;let value_for=""
+ for a in args{
+  if value_for=="key"{key=a.clone();value_for="";continue};if value_for=="region"{region_spec=a.clone();value_for="";continue};if value_for=="url"{url=a.clone();value_for="";continue}
+  if a=="genkey"||a=="printpub"{command=a.clone();continue}
+  if a.starts_with("--derpmap-url="){url=a[14..a.len()].clone();continue};if a=="--derpmap-url"{value_for="url";continue}
+  if a.starts_with("--key="){key=a[6..a.len()].clone();if command==""{key_before=true};continue};if a=="--key"{if command==""{key_before=true};value_for="key";continue}
+  if a=="--client"||a=="--client=true"{client=true;continue};if a=="--client=false"{client=false;continue};if a=="--force"||a=="--force=true"{force=true;continue};if a=="--force=false"{force=false;continue}
+  if a=="--psk=false"||a=="--psk=0"{psk=false;psk_set=true;continue};if a=="--psk"||a=="--psk=true"||a=="--psk=1"{psk=true;psk_set=true;continue}
+  if a.starts_with("--region="){region_spec=a[9..a.len()].clone();region_set=true;continue};if a=="--region"{value_for="region";region_set=true;continue}
+  if a=="--list"||a=="--list=true"{list=true;continue};if a=="--list=false"{list=false;continue}
+  if a=="--delete"||a=="--delete=true"{delete=true;continue};if a=="--delete=false"{delete=false;continue}
+  if a=="--fixed-region"||a=="--fixed-region=true"{fixed=true;fixed_set=true;continue};if a=="--fixed-region=false"{fixed=false;fixed_set=true;continue}
+  if a=="--embed-derp-map"||a=="--embed-derp-map=true"{embed=true;embed_set=true;continue};if a=="--embed-derp-map=false"{embed=false;embed_set=true;continue}
+  if a=="--verbose"{continue}
+  if command=="genkey"{return .Invalid{error:"genkey takes no positional arguments"}};return .Invalid{error:"unsupported key argument $a"}
+ }
+ if value_for!=""{return .Invalid{error:"missing key flag value"}}
+ if command=="genkey"{
+  if key_before{return .Invalid{error:"genkey's --key argument must be after \"genkey\""}}
+  if !list&&delete{if key==""{return .Invalid{error:"genkey --delete requires saying which key to delete with --key=<name> (see genkey --list)"}};if key_is_path(key){return .Invalid{error:"can't delete key path; specify a key name"}}}
+  else if !list{
+   if key==""&&region_spec!="list"{return .Invalid{error:if client{"genkey requires a --key=<name>; client modes automatically load the key named \"client-default\" when it exists, making it the usual choice"}else{"genkey requires a --key=<name>; server mode automatically loads the key named \"default\" when it exists, making it the usual choice"}}}
+   if client{if region_set{return .Invalid{error:"genkey --client does not take --region; client keys have no DERP region"}};if fixed_set{return .Invalid{error:"genkey --client does not take --fixed-region; client keys have no DERP region"}};if embed_set{return .Invalid{error:"genkey --client does not take --embed-derp-map; client keys have no DERP region"}};if psk_set{return .Invalid{error:"genkey --client does not take --psk; pre-shared keys belong to server addresses"}};if key=="default"{return .Invalid{error:"genkey --client with --key=default is probably a mistake: \"default\" is the name server mode loads automatically, and client modes load \"client-default\", so you likely want --key=client-default"}}}
+   if fixed{if region_set{return .Invalid{error:"genkey --fixed-region and --region are mutually exclusive"}};region_spec=""}
+   if embed{if region_set&&region_spec=="auto"{return .Invalid{error:"genkey --embed-derp-map and --region=auto are mutually exclusive; embedding needs a region chosen now, so use --fixed-region or name a region with --region"}};if region_spec.contains("."){return .Invalid{error:"genkey --embed-derp-map does not take DERP hostnames in --region; naming hosts already embeds them in the address"}};if !region_set{region_spec=""}}
+  }
+ }
+ .Ready{config:KeyCLIConfig{command:command,key:key,client:client,force:force,psk:psk,region_spec:region_spec,url:url,list:list,delete:delete,embed:embed}}
+}
+pub fn key_region_match(dm:std.json.Value,spec:str)->i64{
+ if spec=="list"{return 0};let rows=dm.get("Regions")??.Null;let q=std.text.lower(spec)
+ if rows is .Object{values,..}{
+  for i in 0..values.len(){let r=values.get(i);if std.text.lower(w_text(r,"RegionCode"))==q{return w_int(r,"RegionID")}}
+  for i in 0..values.len(){let r=values.get(i);if std.text.lower(w_text(r,"RegionName")).contains(q){return w_int(r,"RegionID")}}
+ };0
+}
+pub fn key_region_rows(dm:std.json.Value)->Vec<WireRegion>{
+ let out:Vec<WireRegion>=[];if (dm.get("Regions")??.Null) is .Object{values,..}{for i in 0..values.len(){let r=wire_region_of(values.get(i));out.push(r)}}
+ for i in 0..out.len(){for j in (i+1)..out.len(){let a=out.get(i)??WireRegion{region_id:0,region_code:"",region_name:"",nodes:[]};let b=out.get(j)??a.clone();if b.region_id<a.region_id{out[i]=b;out[j]=a}}};out
+}
+pub fn key_embed_region(dm:std.json.Value,id:i64)->Option<WireRegion>{
+ let raw=(dm.get("Regions")??.Null).get("$id")??.Null;if raw.is_null(){return .None};let nodes:Vec<std.json.Value>=[]
+ if (raw.get("Nodes")??.Null) is .List{items}{for i in 0..items.len(){if i>=2{break};let n=items.get(i);let o=std.json.object();if n is .Object{keys,values}{for j in 0..keys.len(){let key=keys.get(j);if key!="IPv6"{o.push(key,values.get(j))}}};nodes.push(o.finish())}}
+ let obj=std.json.object();if raw is .Object{keys,values}{for i in 0..keys.len(){let key=keys.get(i);if key!="Nodes"{obj.push(key,values.get(i))}}};obj.push("Nodes",std.json.decode<std.json.Value>(std.json.encode(nodes))??.Null);.Some(wire_region_of(obj.finish()))
+}
+pub fn key_region_config(mut k:PrivateKey,c:KeyCLIConfig)->str needs {HTTPBytesDependency,DerpJSONDependency,BoundedIO,NetcheckDependency,std.sys.Stdio}{
+ let spec=c.region_spec;let numeric=std.num.parse_i64(spec)?? -9223372036854775807i64;let region_query="";let dm:std.json.Value=.Null
+ if spec=="auto"{k.connection.region_id= -1}else if numeric!= -9223372036854775807i64{k.connection.region_id=numeric}
+ else if spec.contains("."){let r=WireRegion{region_id:0,region_code:"",region_name:"",nodes:[]};for host in std.text.split(spec,","){r.nodes.push(.Some(WireNode{name:"",region_id:0,host_name:host.clone(),cert_name:"",ipv4:"",ipv6:"",stun_port:0,derp_port:0,insecure_for_tests:false}))};k.connection.regions.push(r)}
+ else{region_query=spec.clone()}
+ if region_query!=""||spec==""||c.embed{
+  if !runtime_map_allowed(c.url){return "isolated DERP map required"}
+  let cache=DerpCache.new();let ctx=BoundedIO.context_timeout(0,10000);let fetched=fetch_derp_map(ctx,c.url,"server",cache);DerpCache.close(move cache)
+  if fetched is .Invalid{error}{let _=BoundedIO.context_close(ctx);return "derpmap fetch: $error"}
+  let .Ok{map_json}=fetched else{let _=BoundedIO.context_close(ctx);return "derpmap fetch failed"};dm=std.json.decode<std.json.Value>(map_json)??.Null
+  if spec==""{let result=pick_best_region(ctx,dm,false,true);if result is .Invalid{error}{let _=BoundedIO.context_close(ctx);return error.clone()};if result is .Ok{id}{k.connection.region_id=id};if k.connection.region_id==0{let _=BoundedIO.context_close(ctx);return "couldn't determine the closest DERP region; specify --region"}}
+  let _=BoundedIO.context_close(ctx)
+ }
+ if region_query!=""{k.connection.region_id=key_region_match(dm,region_query);if k.connection.region_id==0{for r in key_region_rows(dm){let id=r.region_id;let code=r.region_code;let name=r.region_name;std.sys.Stdio.write_err_bytes(wire_request("  $id $code $name\n").view_of())??()};if region_query=="list"{return ""};return "no region found matching $region_query"}}
+ if c.embed{let id=k.connection.region_id;let .Some(r)=key_embed_region(dm,id) else{return "no DERP region $id in the DERP map; can't embed its nodes"};k.connection.regions.push(r);k.connection.region_id=0};""
+}
+pub fn execute_key_cli(args:Vec<str>)->str needs {IdentityDependency,CryptoDependency,CborBridge,KeyFixtureIO,std.sys.Stdio,std.sys.Env,HTTPBytesDependency,DerpJSONDependency,BoundedIO,NetcheckDependency}{
+ let v=parse_key_cli(args);if v is .Invalid{error}{return error.clone()};let .Ready{config}=v else{return "invalid key CLI"};if config.url==""{config.url=std.os.env("TAILCAT_DERPMAP_URL")??""}
+ if config.command=="printpub"{
+  let k:Option<NodePrivate>=if config.key=="new"{new_node_private()}else if config.key!=""{let r=read_fixture_key(key_fixture_path(config.key));if r is .Invalid{error}{return error.clone()};if r is .Ready{key}{.Some(key.private_key.clone())}else{.None}}else{let r=read_fixture_key(key_fixture_path("client-default"));if r is .Ready{key}{.Some(key.private_key.clone())}else{new_node_private()}}
+  let .Some(k)=k else{return "key generation failed"};let .Some(pubkey)=k.public() else{return "public key failed"};let text=pubkey.text();std.sys.Stdio.write_out("$text\n")??();return ""
+ }
+ if config.list{
+  let result=fixture_key_io("list","fixture-list.private.json","",false);if result.is_null(){return "isolated key fixture required"};let err=w_text(result,"error");if err!=""{return err}
+  if (result.get("names")??.Null) is .List{items}{for i in 0..items.len(){let filename=items.get(i).as_str()??"";if filename.ends_with(".private.json"){let n=filename[0..filename.len()-13];std.sys.Stdio.write_out("$n\n")??()}}};return ""
+ }
+ if config.delete{let result=fixture_key_io("delete",key_fixture_path(config.key),"",false);if result.is_null(){return "isolated key fixture required"};return w_text(result,"error")}
+ let .Some(k)=new_private_key() else{return "key generation failed"};if !config.psk{k.connection.psk=PresharedKey.zero().marshal_binary()};if !config.client{let e=key_region_config(mut k,config);if e!=""{return e};if config.region_spec=="list"{return ""}}
+ let path=key_fixture_path(config.key);let e=write_fixture_key(path,k,config.force);if e!=""{if !config.force&&e.contains("exists"){return "$path already exists; use --force to overwrite"};return e}
+ std.sys.Stdio.write_err_bytes(wire_request("# wrote file to $path\n").view_of())??();if config.client{let p=k.connection.server_public.text();std.sys.Stdio.write_out("$p\n")??()}else{let .Some(addr)=conn_info_addr(k.connection) else{return "failed to encode address"};std.sys.Stdio.write_out("$addr\n")??()};""
+}
+
+test "Genkey region selection and embed reject regionless modes and preserve nodes"{
+ let a=parse_key_cli(["genkey","--key=k","--embed-derp-map","--region=auto"]);assert a is .Invalid{..}
+ let b=parse_key_cli(["genkey","--key=k","--embed-derp-map","--region=derp1.example.com"]);assert b is .Invalid{..}
+ let .Ready{config}=parse_key_cli(["genkey","--key=k","--embed-derp-map"]) else{assert false;return};assert config.embed&&config.region_spec==""
+ let .Ready{config:fixed}=parse_key_cli(["genkey","--key=k","--fixed-region"]) else{assert false;return};assert fixed.region_spec==""
+ assert parse_key_cli(["genkey","--client","--key=k","--fixed-region"]) is .Invalid{..}
+ assert parse_key_cli(["genkey","--delete","--key=../k"]) is .Invalid{..}
+ let .Ready{config:list}=parse_key_cli(["genkey","--list"]) else{assert false;return};assert list.list
+ let dm=std.json.decode<std.json.Value>("{\"Regions\":{\"5\":{\"RegionID\":5,\"RegionCode\":\"x\",\"RegionName\":\"Example Region\",\"Nodes\":[{\"Name\":\"one\",\"HostName\":\"127.0.0.1\",\"IPv6\":\"::1\"},{\"Name\":\"two\",\"HostName\":\"127.0.0.2\"},{\"Name\":\"three\",\"HostName\":\"127.0.0.3\"}]},\"1\":{\"RegionID\":1,\"RegionCode\":\"a\",\"RegionName\":\"Another\"}}}")??.Null
+ assert key_region_match(dm,"X")==5&&key_region_match(dm,"example")==5&&key_region_match(dm,"list")==0
+ let rows=key_region_rows(dm);assert rows.len()==2&&rows[0].region_id==1
+ let .Some(r)=key_embed_region(dm,5) else{assert false;return};assert r.region_id==5&&r.nodes.len()==2;let .Some(node)=r.nodes.get(0)??.None else{assert false;return};assert node.ipv6==""&&node.host_name=="127.0.0.1";assert key_embed_region(dm,99) is .None
+}
+
+
+

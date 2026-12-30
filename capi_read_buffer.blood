@@ -1,0 +1,32 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Bounded TCP read buffering and non-consuming readiness policy, no transport.
+namespace bloodcat
+pub struct CapiReadChunk{pub bytes:Vec<u8>,pub error:i64}
+pub struct CapiReadState{pub pending:Vec<u8>,pub offset:u64,pub read_error:i64,pub queued:Option<CapiReadChunk>,pub source_closed:bool}
+pub struct CapiReadResult{pub bytes:Vec<u8>,pub code:i64}
+pub fn CapiReadState.new()->CapiReadState{CapiReadState{pending:[],offset:0,read_error:CAPI_OK,queued:.None,source_closed:false}}
+pub fn CapiReadState.enqueue(mut s:CapiReadState,b:Vec<u8>,code:i64)->bool{
+ if s.source_closed||s.queued is .Some{..}||b.len()>32768{return false};if b.len()==0&&code==0{return true};s.queued=.Some(CapiReadChunk{bytes:b.clone(),error:code});true
+}
+pub fn CapiReadState.close_source(mut s:CapiReadState){s.source_closed=true}
+priv fn capi_take(mut s:CapiReadState)->bool{
+ if s.queued is .Some(q){s.pending=q.bytes.clone();s.offset=0;s.read_error=q.error;s.queued=.None;true}
+ else if s.source_closed{s.pending=[];s.offset=0;s.read_error=CAPI_EOF;true}else{false}
+}
+pub fn CapiReadState.readable(mut s:CapiReadState)->bool{
+ if s.offset<s.pending.len()||s.read_error!=0{return true};capi_take(mut s)
+}
+pub fn CapiReadState.read(mut s:CapiReadState,n:u64,cancel:i64)->CapiReadResult{
+ if n==0{return CapiReadResult{bytes:[],code:CAPI_OK}}
+ if s.offset>=s.pending.len()&&s.read_error==0{if !capi_take(mut s){return CapiReadResult{bytes:[],code:cancel}}}
+ if s.offset<s.pending.len(){let remain=s.pending.len()-s.offset;let count=if n<remain{n}else{remain};let out:Vec<u8>=[];for i in 0..count{out.push(s.pending.get(s.offset+i)??0)};s.offset+=count;if s.offset==s.pending.len(){s.pending=[];s.offset=0};return CapiReadResult{bytes:out,code:CAPI_OK}}
+ CapiReadResult{bytes:[],code:s.read_error}
+}
+pub fn capi_read_buffer_case(v:std.json.Value)->str{
+ let s=CapiReadState.new();let data=std.text.from_hex(w_text(v,"hex"))??[];let err=w_text(v,"error");let code=if err=="eof"{CAPI_EOF}else if err=="failure"{CAPI_FAILURE}else{CAPI_OK}
+ let _=s.enqueue(data,code);s.close_source();let rows:Vec<std.json.Value>=[]
+ if (v.get("ops")??.Null) is .List{items}{for i in 0..items.len(){let q=items.get(i);let o=std.json.object();if w_text(q,"op")=="read"{let a=s.read(w_int(q,"limit").to_u64(),CAPI_CANCELLED);o.push("hex",.Str{value:std.text.to_hex(a.bytes)});o.push("code",std.json.Value.from_i64(a.code))}else{o.push("readable",.Bool{value:s.readable()})};rows.push(o.finish())}};std.json.encode(rows)
+}
+test "C API readiness preserves bytes, bounded backpressure and EOF after drain"{
+ let s=CapiReadState.new();assert !s.readable();assert s.read(4,CAPI_CANCELLED).code==CAPI_CANCELLED;assert s.enqueue([1u8,2,3,4],CAPI_EOF);assert !s.enqueue([5u8],CAPI_OK);assert s.readable();assert s.readable();assert std.text.to_hex(s.read(0,CAPI_CANCELLED).bytes)=="";assert std.text.to_hex(s.read(2,CAPI_CANCELLED).bytes)=="0102";assert std.text.to_hex(s.read(10,CAPI_CANCELLED).bytes)=="0304";assert s.read(1,CAPI_CANCELLED).code==CAPI_EOF
+}

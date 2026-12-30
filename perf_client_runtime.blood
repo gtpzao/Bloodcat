@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Client handshake and stream establishment; network implementation is injected.
+namespace bloodcat
+pub service PerfDialDependency{fn dial(ctx:u64,udp:bool)->ClientConnectionResult;}
+pub layer PerfDialDependency.Native(c:NativeClientRuntime):PerfDialDependency needs {EngineContextDial}{
+ fn dial(ctx:u64,udp:bool)->ClientConnectionResult{c.dial_ready_port(ctx,udp,5201u16)}
+}
+pub struct PerfClientResult{pub run:Option<PerfRuntimeResult>,pub error:str}
+pub enum PerfClientPrepared{Ready{owner:std.sync.Shared<PerfRuntimeTest>},Invalid{error:str}}
+pub fn perf_client_prepare(ctx:u64,p:PerfParams,progress:bool)->PerfClientPrepared needs {PerfDialDependency,NetParseDependency,NativeConnIO,ConnectionDependency,TimerDependency}{
+ let invalid=perf_validate(p,0,0);if invalid!=""{return PerfClientPrepared.Invalid{error:invalid}}
+ let dial=PerfDialDependency.dial(ctx,false)
+ let .Opened{handle}=dial else{let msg=if dial is .Invalid{error}{error.clone()}else{"native dial failed"};return PerfClientPrepared.Invalid{error:"dialing control connection: $msg"}}
+ let ctrl=PerfControlConn.new(handle);let hello=perf_simple_message("hello");hello.params=.Some(p.clone());let e=ctrl.send(hello)
+ let fault=e;if fault!=""{fault="sending hello: $fault"}
+ let tid:Vec<u8>=[]
+ if fault==""{
+  let _=NativeConnIO.deadline(handle,1,PERF_HANDSHAKE_NS);let reply=ctrl.recv();let _=NativeConnIO.deadline(handle,1,0)
+  if reply.error!=""{let detail=reply.error;fault="reading hello reply: $detail"}
+  else{let m=perf_message_from(reply.message);if m.kind=="error"{let detail=m.error;fault="server rejected the test: $detail"}
+   else if m.kind!="ok"{let kind=m.kind;fault="unexpected reply $kind to hello"}
+   else{tid=std.text.from_hex(m.id)??[];if tid.len()!=8{fault="server sent a malformed test ID"}}
+  }
+ }
+ if fault!=""{let _=ConnectionDependency.close(handle);PerfControlConn.dispose(move ctrl);return PerfClientPrepared.Invalid{error:fault}}
+ let t=PerfRuntimeTest.new(p,tid,false,move ctrl);t.set_progress(progress);let id=std.text.to_hex(tid)
+ for i in 0..p.streams.to_u64(){
+  let d=PerfDialDependency.dial(ctx,p.proto=="udp")
+  if d is .Opened{handle:h}{
+   if p.proto=="tcp"{
+    let hdr=perf_simple_message("stream");hdr.id=id.clone();hdr.stream=i.to_i64()
+    let c=PerfControlConn.new(h);let e=c.send(hdr);PerfControlConn.dispose(move c)
+    if e!=""{let _=ConnectionDependency.close(h);fault="stream $i: sending header: $e";break}
+   }
+   if !t.attach(i.to_i64(),h,[]){let _=ConnectionDependency.close(h);fault="stream $i: attachment failed";break}
+  }else{fault="dialing stream $i failed";break}
+ }
+ if fault!=""{t.finish(fault);PerfRuntimeTest.dispose(move t);return PerfClientPrepared.Invalid{error:fault}}
+ .Ready{owner:std.sync.Shared.new(move t)}
+}
+pub fn perf_client_execute(move prepared:PerfClientPrepared,ctx:u64)->PerfClientResult needs {NetParseDependency,NativeConnIO,ConnectionDependency,TimerDependency,std.sys.Clock,std.tasks.Tasks,std.sys.Stdio,ContextStatusDependency,std.sys.Threads}{
+ match move prepared{
+  .Invalid{error}=>{PerfClientResult{run:.None,error:error}},
+  .Ready{owner}=>{
+   let run=if ctx==0{perf_runtime_run_owned(owner)}else{owner.with(|t:PerfRuntimeTest|->PerfRuntimeResult{scope(max_concurrency=2){let watcher=fork{perf_client_watch(t,ctx)};let result=perf_runtime_run_owned(owner);std.tasks.Task.join_ok(move watcher);result}})}
+   perf_test_release(move owner);PerfClientResult{run:.Some(run),error:""}
+  }
+ }
+}
+pub fn perf_client_run(ctx:u64,p:PerfParams)->PerfClientResult needs {PerfDialDependency,NetParseDependency,NativeConnIO,ConnectionDependency,TimerDependency,std.sys.Clock,std.tasks.Tasks,std.sys.Stdio,ContextStatusDependency}{
+ let prepared=perf_client_prepare(ctx,p,false)
+ match move prepared{
+  .Invalid{error}=>{PerfClientResult{run:.None,error:error}},
+  .Ready{owner}=>{let run=owner.with(|t:PerfRuntimeTest|->PerfRuntimeResult{perf_runtime_run(t)});perf_test_release(move owner);PerfClientResult{run:.Some(run),error:""}}
+ }
+}
+
+pub fn perf_client_watch(t:PerfRuntimeTest,ctx:u64) needs {ContextStatusDependency,ConnectionDependency,TimerDependency,std.tasks.Tasks}{
+ while !t.snapshot().ended{let status=ContextStatusDependency.status(ctx);if status!=0{t.finish(if status==2{"context deadline exceeded"}else{"context canceled"});return};perf_wait_ns(10000000)}
+}

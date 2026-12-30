@@ -1,0 +1,142 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Server peer registry. Decisions remain in Blood, hardware/network map
+// installation is an explicit dependency. No live network in this slice.
+namespace bloodcat
+pub struct PeerRecord {pub id:u64,pub key:NodePublic,pub disco:DiscoPublic,pub address:Vec<u8>,pub region_id:i64}
+priv struct PeerState {priv clients:Map<str,PeerRecord>,priv pending:Set<str>,priv next_id:u64}
+pub struct PeerRegistry {priv state:std.sync.Mutex<PeerState>,priv region_id:i64,priv has_hook:bool}
+pub service PeerApproval {fn allow(key:NodePublic)->bool;}
+pub service PeerMapPublish {
+ // True only after the dependency has installed the entire snapshot.
+ fn publish(peers:Vec<PeerRecord>)->bool;
+}
+pub fn PeerRegistry.new(region_id:i64,has_hook:bool)->PeerRegistry{
+ PeerRegistry {state:std.sync.Mutex.new(PeerState {clients:Map.new(),pending:Set.new(),next_id:2}),region_id:region_id,has_hook:has_hook}
+}
+priv fn peer_records(s:PeerState)->Vec<PeerRecord>{
+ let rows=s.clients.values()
+ rows.sort_by(|a:PeerRecord,b:PeerRecord|->std.Ordering{a.id.cmp(b.id)})
+ rows
+}
+pub fn PeerRegistry.snapshot(r:PeerRegistry)->Vec<PeerRecord>{r.state.with(|mut s:PeerState|->Vec<PeerRecord>{peer_records(s)})}
+pub fn PeerRegistry.known(r:PeerRegistry,k:NodePublic)->bool{let id=k.text();r.state.with(|mut s:PeerState|->bool{s.clients.contains(id)})}
+priv enum Admission {Known,Pending,Ask,Direct}
+priv fn peer_begin(mut s:PeerState,key:str,hook:bool)->Admission{
+ if s.clients.contains(key){return .Known}
+ if !hook{return .Direct}
+ if s.pending.contains(key){return .Pending}
+ s.pending.insert(key.clone());.Ask
+}
+priv fn peer_commit(mut s:PeerState,k:NodePublic,d:DiscoPublic,region_id:i64)->bool needs {PeerMapPublish}{
+ let text=k.text()
+ if s.clients.contains(text){return true}
+ if s.next_id==std.u64.MAX{return false}
+ let id=s.next_id;s.next_id=id+1
+ s.clients.insert(text.clone(),PeerRecord {id:id,key:k.clone(),disco:d.clone(),address:tc_addr_for_key(k),region_id:region_id})
+ if !PeerMapPublish.publish(peer_records(s)){let _=s.clients.remove(text);return false}
+ true
+}
+pub fn PeerRegistry.on_meow(r:PeerRegistry,k:NodePublic,d:DiscoPublic)->bool needs {PeerApproval,PeerMapPublish}{
+ let text=k.text()
+ if !r.has_hook{return r.state.with(|mut s:PeerState|->bool{peer_commit(mut s,k,d,r.region_id)})}
+ // No-hook insertion is atomic; hook path releases lock before calling user.
+ let action=r.state.with(|mut s:PeerState|->Admission{peer_begin(mut s,text,r.has_hook)})
+ if action is .Known{return true}
+ if action is .Pending{return false}
+ if action is .Direct{return r.state.with(|mut s:PeerState|->bool{peer_commit(mut s,k,d,r.region_id)})}
+ let allowed=PeerApproval.allow(k)
+ r.state.with(|mut s:PeerState|->bool{
+  s.pending.remove(text.clone())
+  if !allowed{return false}
+  peer_commit(mut s,k,d,r.region_id)
+ })
+}
+pub fn PeerRegistry.disconnect(r:PeerRegistry,k:NodePublic)->bool needs {PeerMapPublish}{
+ let text=k.text()
+ r.state.with(|mut s:PeerState|->bool{
+  let .Some(old)=s.clients.remove(text) else{return false}
+  if !PeerMapPublish.publish(peer_records(s)){s.clients.insert(text.clone(),old);return false}
+  true
+ })
+}
+// Client mode maps every destination to its configured server key;
+// server mode maps only existing authenticated peers at their exact ULA.
+pub fn PeerRegistry.peer_by_ip(r:PeerRegistry,server_key:Option<NodePublic>,addr:Vec<u8>,zone:str)->Option<NodePublic>{
+ if server_key is .Some(k){if !node_public_zero(k){return .Some(k.clone())}}
+ if addr.len()!=16||zone!=""{return .None}
+ r.state.with(|mut s:PeerState|->Option<NodePublic>{
+  for peer in s.clients.values(){
+   let ok=true;for i in 0..16{if (peer.address.get(i)??0)!=(addr.get(i)??0){ok=false;break}}
+   if ok{return .Some(peer.key.clone())}
+  }
+  .None
+ })
+}
+pub fn node_public_zero(k:NodePublic)->bool{for b in k.raw_bytes(){if b!=0{return false}};true}
+pub fn PeerRegistry.dispose(move r:PeerRegistry){let _=std.sync.Mutex.into_inner(move r.state)}
+priv layer PeerApproval.Fixed(allowed:bool):PeerApproval {fn allow(key:NodePublic)->bool{allowed}}
+priv layer PeerMapPublish.Fixture(ok:bool):PeerMapPublish {fn publish(peers:Vec<PeerRecord>)->bool{ok}}
+priv fn peer_fixture_action(r:PeerRegistry,k:NodePublic,d:DiscoPublic,op:str,allowed:bool)->bool{
+ provide {PeerApproval.Fixed(allowed),PeerMapPublish.Fixture(true)}{
+  if op=="disconnect"{r.disconnect(k)}else{r.on_meow(k,d)}
+ }
+}
+priv fn peer_json(p:PeerRecord)->std.json.Value{
+ let o=std.json.object();o.push("id",w_json_int(p.id.to_i64()));o.push("stable",.Str {value:"nodeid:${p.id}"});o.push("name",.Str {value:"client${p.id}.tailcat."});o.push("user",w_json_int(100));o.push("key",.Str {value:p.key.text()});o.push("disco",.Str {value:p.disco.text()});o.push("address",std.json.decode<std.json.Value>(std.json.encode(p.address))??.Null);o.push("region",w_json_int(p.region_id));o.finish()
+}
+pub fn peer_registry_case(v:std.json.Value)->str{
+ let r=PeerRegistry.new(w_int(v,"region"),w_bool(v,"hook"));let rows:Vec<str>=[]
+ if (v.get("ops")??.Null) is .List {items}{
+  for i in 0..items.len(){
+   let op=items.get(i);let .Some(k)=NodePublic.parse(w_text(op,"key")) else{continue}
+   let .Some(d)=DiscoPublic.from_raw32(disco_json_bytes(op.get("disco")??.Null)) else{continue}
+   let result=peer_fixture_action(r,k,d,w_text(op,"op"),w_bool(op,"allowed"))
+   let o=std.json.object();o.push("result",.Bool {value:result});o.push("known",.Bool {value:r.known(k)})
+   let peers:Vec<str>=[];for p in r.snapshot(){peers.push(std.json.encode(peer_json(p)))}
+   o.push("peers",std.json.decode<std.json.Value>("[${std.text.join(peers,",")}]")??.Null)
+   let dest=tc_addr_for_key(k);let found=if r.peer_by_ip(.None,dest,"") is .Some(key){key.text()}else{""}
+   o.push("found",.Str {value:found});rows.push(std.json.encode(o.finish()))
+  }
+ }
+ PeerRegistry.dispose(move r)
+ "[${std.text.join(rows,",")}]"
+}
+
+
+
+test "Peer registry honors authorization, monotonic IDs, snapshots and failed publication"{
+ let r=PeerRegistry.new(3,true)
+ let .Some(k)=NodePublic.from_raw32(Vec.filled(32,1u8)) else{assert false;return}
+ let .Some(d)=DiscoPublic.from_raw32(Vec.filled(32,2u8)) else{assert false;return}
+ provide {PeerApproval.Fixed(false),PeerMapPublish.Fixture(true)}{assert !r.on_meow(k,d)}
+ assert !r.known(k)
+ provide {PeerApproval.Fixed(true),PeerMapPublish.Fixture(false)}{assert !r.on_meow(k,d)}
+ assert !r.known(k)
+ provide {PeerApproval.Fixed(true),PeerMapPublish.Fixture(true)}{assert r.on_meow(k,d)}
+ assert r.known(k)
+ // Already configured peer does not re-run the hook.
+ provide {PeerApproval.Fixed(false),PeerMapPublish.Fixture(true)}{assert r.on_meow(k,d);assert r.disconnect(k)}
+ assert !r.known(k)
+ provide {PeerApproval.Fixed(true),PeerMapPublish.Fixture(true)}{assert r.on_meow(k,d)}
+ let peers=r.snapshot();assert peers.len()==1
+ if r.peer_by_ip(.None,tc_addr_for_key(k),"") is .Some(got){assert got.equal(k)}else{assert false}
+ assert r.peer_by_ip(.None,tc_addr_for_key(k),"zone") is .None
+ PeerRegistry.dispose(move r)
+}
+test "Pending authorization blocks duplicate attempts but not other keys"{
+ let r=PeerRegistry.new(1,true)
+ let a=r.state.with(|mut s:PeerState|->Admission{peer_begin(mut s,"first",true)})
+ assert a is .Ask
+ let b=r.state.with(|mut s:PeerState|->Admission{peer_begin(mut s,"first",true)})
+ assert b is .Pending
+ let c=r.state.with(|mut s:PeerState|->Admission{peer_begin(mut s,"second",true)})
+ assert c is .Ask
+ PeerRegistry.dispose(move r)
+}
+
+
+
+
+pub fn PeerRegistry.lookup_record(r:PeerRegistry,k:NodePublic)->Option<PeerRecord>{
+ let text=k.text();r.state.with(|mut s:PeerState|->Option<PeerRecord>{s.clients.lookup(text)})
+}

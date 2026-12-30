@@ -1,0 +1,77 @@
+// Actual connection PeerKey and DisconnectClient proof, strictly synthetic
+// local isolated engine. Authorization revocation is Blood-owned.
+namespace bloodcat
+priv struct RevocableApproval {priv allowed:NodePublic,priv active:std.sync.Mutex<bool>}
+priv fn RevocableApproval.new(k:NodePublic)->RevocableApproval{RevocableApproval {allowed:k.clone(),active:std.sync.Mutex.new(true)}}
+priv fn RevocableApproval.permits(a:RevocableApproval,k:NodePublic)->bool{a.allowed.equal(k)&&a.active.with(|mut ok:bool|->bool{ok})}
+priv fn RevocableApproval.revoke(a:RevocableApproval){a.active.with(|mut ok:bool|{ok=false;()})}
+priv fn RevocableApproval.dispose(move a:RevocableApproval){let _=std.sync.Mutex.into_inner(move a.active)}
+priv layer PeerApproval.RevocableFixture(a:RevocableApproval):PeerApproval{fn allow(k:NodePublic)->bool{a.permits(k)}}
+priv fn fixture_echo_keep(h:u64,payload:Vec<u8>)->bool needs {NativeConnIO}{
+ let _=NativeConnIO.deadline(h,0,2000000000)
+ let got:Vec<u8>=[];let ok=true
+ while got.len()<payload.len(){
+  let buf:Vec<u8>=Vec.filled(payload.len()-got.len(),0u8);let r=native_conn_read(h,mut buf)
+  if r.status!=0||r.count<=0{ok=false;break}
+  for i in 0..r.count.to_u64(){got.push(buf.get(i)??0)}
+ }
+ if !ok||got.len()!=payload.len(){return false}
+ for i in 0..got.len(){if (got.get(i)??0)!=(payload.get(i)??0){return false}}
+ let r=native_conn_write(h,got);r.status==0&&r.count==payload.len().to_i64()
+}
+pub fn run_revocation_fixture(data:str) needs {std.sys.Stdio,IdentityDependency,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,NetworkMapDependency,EngineTransportDependency,PeerCallbacksDependency,DERPQueueDependency,TimerDependency,FlowQueueDependency,NetParseDependency,RendezvousDependency,BoundedIO,ConnectionDependency,PipeFixture,std.tasks.Tasks,NativeConnIO}{
+ let v=std.json.decode<std.json.Value>(data)??.Null
+ let .Some(allowed)=NodePublic.parse(w_text(v,"allowed")) else{std.sys.Stdio.write_out("error allowlist\n")??();return}
+ let approval=RevocableApproval.new(allowed)
+ run_revocation_inner(v,allowed,approval)
+ RevocableApproval.dispose(move approval)
+}
+priv fn run_revocation_inner(v:std.json.Value,allowed:NodePublic,approval:RevocableApproval) needs {std.sys.Stdio,IdentityDependency,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,NetworkMapDependency,EngineTransportDependency,PeerCallbacksDependency,DERPQueueDependency,TimerDependency,FlowQueueDependency,NetParseDependency,RendezvousDependency,BoundedIO,ConnectionDependency,PipeFixture,std.tasks.Tasks,NativeConnIO}{
+ let .Some(node)=NodePrivate.from_raw32(disco_json_bytes(v.get("key")??.Null)) else{std.sys.Stdio.write_out("error key\n")??();return}
+ let .Some(k)=node.public() else{std.sys.Stdio.write_out("error public key\n")??();return}
+ let .Some(d)=disco_public_for_node(node) else{std.sys.Stdio.write_out("error disco\n")??();return}
+ let .Some(psk)=PresharedKey.from_binary(disco_json_bytes(v.get("psk")??.Null)) else{std.sys.Stdio.write_out("error psk\n")??();return}
+ let tcp:u16=8080;let udp:u16=53;let payload:Vec<u8>=[1,2,3,4,5];let udp_payload:Vec<u8>=[6,7,8,9,10]
+ let rid=w_int(v,"region");let q=derp_queue_new();let flow=FlowQueueDependency.new()
+ if q==0||flow==0{if q!=0{let _=DERPQueueDependency.close(q)};if flow!=0{let _=FlowQueueDependency.close(flow)};std.sys.Stdio.write_out("error queues\n")??();return}
+ let .Ready {handle}=system_prepare_static() else{let _=DERPQueueDependency.close(q);let _=FlowQueueDependency.close(flow);std.sys.Stdio.write_out("error system\n")??();return}
+ let listeners=ListenerRegistry.new()
+ let a=listeners.open_at("tcp",false,tcp,0);let b=listeners.open_at("udp",true,udp,0)
+ if !(a is .Opened{..})||!(b is .Opened{..}){ListenerRegistry.dispose(move listeners);let _=DERPQueueDependency.close(q);let _=FlowQueueDependency.close(flow);isolated_engine_close(handle);std.sys.Stdio.write_out("error listeners\n")??();return}
+ let err=isolated_backend_start_with_flow(handle,node,std.json.encode(v.get("derp")??.Null),rid,psk,false,q,flow,[tcp],[udp])
+ if err!=""{ListenerRegistry.dispose(move listeners);let _=DERPQueueDependency.close(q);let _=FlowQueueDependency.close(flow);isolated_engine_close(handle);std.sys.Stdio.write_out("error $err\n")??();return}
+ let peers=PeerRegistry.new(rid,true);let prefix=ula_text(k);let host=prefix[0..prefix.len()-4]
+ let tcp_key=false;let udp_key=false;let echo=false;let udp_echo=false;let removed=false;let repeat_false=false;let after_key_none=false;let stalled=false;let stalled_status=0i64;let stalled_count=0i64;let stalled_elapsed=0i64;let acks=0i64;let routes=0i64;let delivered=0i64
+ std.sys.Stdio.write_out("ready\n")??();let deadline=TimerDependency.now_ns()+10000000000i64
+ provide {PeerApproval.RevocableFixture(approval),PeerMapPublish.Native(handle,k,d,rid,psk,false,true)}{
+  while TimerDependency.now_ns()<deadline{
+   if derp_queue_next(q,20) is .Some(ev){if derp_accept_event(q,ev,peers,handle){acks=acks+1}}
+   if flow_queue_next(flow,20) is .Some(ev){
+    if ev is .Route {id,udp:packet,destination,..}{routes=routes+1;let t=flow_route_token(listeners,packet,host,destination);let _=FlowQueueDependency.respond(flow,id,t)}
+    else if ev is .Delivery {token,udp:packet,conn}{
+     delivered=delivered+1;let handled=false
+     if packet{if listeners.lookup("udp",udp) is .Some(binding){if token==binding.generation{
+      handled=true;if server_peer_key_for_conn(peers,conn) is .Some(peer){udp_key=peer.equal(allowed)}
+      udp_echo=fixture_accept_udp_echo(binding,conn,udp_payload)
+     }}}
+     else{if listeners.lookup("tcp",tcp) is .Some(binding){if token==binding.generation&&!removed{
+      handled=true;let accepted=fixture_accept_handle(binding,conn)
+      if accepted!=0{
+       if server_peer_key_for_conn(peers,accepted) is .Some(peer){tcp_key=peer.equal(allowed)}
+       echo=fixture_echo_keep(accepted,payload);let marker:Vec<u8>=Vec.filled(1,0u8);let ack= native_conn_read(accepted,mut marker);echo=echo&&ack.status==0&&ack.count==1&&(marker.get(0)??0)==42u8
+       approval.revoke();removed=peers.disconnect(allowed);repeat_false=!peers.disconnect(allowed)
+       after_key_none=server_peer_key_for_conn(peers,accepted) is .None;std.sys.Stdio.write_out("revoked\n")??()
+       let _=NativeConnIO.deadline(accepted,1,500000000);let buf:Vec<u8>=Vec.filled(16,0u8);let started=TimerDependency.now_ns();let r=native_conn_read(accepted,mut buf);stalled_elapsed=TimerDependency.now_ns()-started;stalled_status=r.status.to_i64();stalled_count=r.count
+       stalled=r.count==0&&r.status==3
+       let _=ConnectionDependency.close(accepted)
+      }
+     }}}
+     if !handled{let _=ConnectionDependency.close(conn)}
+    }
+   }
+  }
+ }
+ let known=peers.known(allowed);let count=peers.snapshot().len()
+ let _=DERPQueueDependency.close(q);let _=FlowQueueDependency.close(flow);ListenerRegistry.dispose(move listeners);isolated_engine_close(handle);PeerRegistry.dispose(move peers)
+ let o=std.json.object();o.push("tcp_key",.Bool {value:tcp_key});o.push("udp_key",.Bool {value:udp_key});o.push("tcp_echo",.Bool {value:echo});o.push("udp_echo",.Bool {value:udp_echo});o.push("removed",.Bool {value:removed});o.push("repeat_false",.Bool {value:repeat_false});o.push("after_key_none",.Bool {value:after_key_none});o.push("stalled",.Bool {value:stalled});o.push("stalled_status",w_json_int(stalled_status));o.push("stalled_count",w_json_int(stalled_count));o.push("stalled_elapsed",w_json_int(stalled_elapsed));o.push("known",.Bool {value:known});o.push("peers",w_json_int(count.to_i64()));o.push("acks",w_json_int(acks));o.push("routes",w_json_int(routes));o.push("delivered",w_json_int(delivered));o.push("closed",.Bool {value:SystemDependency.step(handle,10)== -1});let out=std.json.encode(o.finish());std.sys.Stdio.write_out("$out\n")??()
+}

@@ -1,0 +1,8 @@
+Package {
+ name: "bloodcat_gui"
+ version: "0.1.0"
+ entry: "bloodcat_gui.main"
+ ffi: Ffi { symbols: ["CreateWindowExA","CreateWindowExW","GetModuleHandleA","ShowWindow","DestroyWindow","IsWindow","RegisterClassExA","DefWindowProcA","PostMessageA","bloodcat_gui_proc","LoadCursorA","CreateIcon","DestroyIcon","PeekMessageA","TranslateMessage","DispatchMessageA","Sleep","GetTickCount64","SetWindowTextW","GetWindowTextLengthW","GetWindowTextW","MoveWindow","GetClientRect","EnableWindow","GetStockObject","SendMessageW","SetProcessDPIAware","SetFocus","bc_gui_process","memset"]
+ windows: Link { libs: ["user32","gdi32","kernel32","bloodcat-gui-host"], ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"] }
+ }
+}

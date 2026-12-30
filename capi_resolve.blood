@@ -1,0 +1,49 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Already-resolved addresses and token preflight; expansion stays isolated.
+namespace bloodcat
+pub fn capi_resolve_preflight(r:CapiRegistry,token:u64,text:str,now:i64)->std.json.Value needs {CborBridge}{
+ let o=std.json.object();let result=parse_addr(text);let code=CAPI_OK;let resolved="";let state=""
+ if result is .Invalid{..}{code=CAPI_INVALID_ARGUMENT;state="invalid"}else{
+  let q=r.token_context_at(token,now)
+  if q.code!=0{code=q.code;state="token"}else{
+   if result is .Ok{conn}{if conn.regions.len()>0{resolved=text.clone();state="resolved"}else{state="expand"}}
+  }
+ }
+ o.push("code",w_json_int(code));o.push("address",.Str{value:resolved});o.push("state",.Str{value:state});o.finish()
+}
+pub fn capi_resolve_case(v:std.json.Value)->str needs {CborBridge}{
+ let r=CapiRegistry.new();let mode=w_text(v,"token");let now=1000i64;let h=0u64
+ if mode=="cancelled"{let t=r.new_token_at(-1,now);let _=r.cancel_at(t.handle,now);h=t.handle}
+ else if mode=="expired"{h=r.new_token_at(0,now).handle}
+ else if mode=="wrong"{h=r.register("dummy",0,CAPI_OK).handle}
+ else if mode=="closed"{let t=r.new_token_at(-1,now);let _=r.close_idle_tree(t.handle);h=t.handle}
+ let result=capi_resolve_preflight(r,h,w_text(v,"addr"),now);CapiRegistry.dispose(move r);std.json.encode(result)
+}
+test "C API ResolveAddress preserves resolved input despite cancelled token and checks invalid address first"{
+ provide {CborBridge,CryptoDependency}{
+  let .Some(k)=NodePublic.from_raw32(Vec.filled(32,19u8)) else{assert false;return};let .Some(d)=DiscoPublic.from_raw32(Vec.filled(32,37u8)) else{assert false;return}
+  let c=ConnInfo{server_public:k,server_disco_public:d,psk:Vec.filled(32,0u8),hybrid:false,regions:[WireRegion{region_id:1,region_code:"test",region_name:"fixture",nodes:[]}],region_id:1}
+  let a=conn_info_addr(c)??"";assert a!=""
+  let r=CapiRegistry.new();let tok=r.new_token_at(-1,1000);let _=r.cancel_at(tok.handle,1001)
+  let q=capi_resolve_preflight(r,tok.handle,a,1002);assert w_int(q,"code")==CAPI_OK&&w_text(q,"address")==a
+  let _=r.close_idle_tree(tok.handle);let invalid=capi_resolve_preflight(r,tok.handle,"invalid",1003);assert w_int(invalid,"code")==CAPI_INVALID_ARGUMENT
+  let stale=capi_resolve_preflight(r,tok.handle,a,1003);assert w_int(stale,"code")==CAPI_CLOSED;CapiRegistry.dispose(move r)
+ }
+}
+
+// Resolve has no resource handle. Keep the original token precedence and
+// never allocate an artificial public handle for the context lifetime.
+pub struct CapiResolveLiveResult{pub code:i64,pub text:str,pub error:str}
+pub fn capi_resolve_live(r:CapiRegistry,token:u64,text:str,url:str,provided:Option<str>,cache:DerpCache)->CapiResolveLiveResult needs {CborBridge,CryptoDependency,HTTPBytesDependency,DerpJSONDependency,BoundedIO,NetcheckDependency,TimerDependency,std.tasks.Tasks}{
+ let pre=capi_resolve_preflight(r,token,text,TimerDependency.now_ns());let code=w_int(pre,"code");if code!=0{return CapiResolveLiveResult{code:code,text:"",error:if w_text(pre,"state")=="invalid"{"invalid argument: invalid tailcat address"}else if code==CAPI_CLOSED{"invalid or closed tailcat handle"}else{"incorrect tailcat handle type"}}};if w_text(pre,"state")=="resolved"{return CapiResolveLiveResult{code:0,text:text.clone(),error:""}}
+ let ctx=BoundedIO.context_new();if ctx==0{return CapiResolveLiveResult{code:CAPI_FAILURE,text:"",error:"registry operation failed"}};let q=r.token_context_at(token,TimerDependency.now_ns());if q.code!=0||q.context!=0{let _=BoundedIO.context_cancel(ctx)}
+ let result=if token==0{resolve_expanded_addr(ctx,text,provided,url,"client",cache)}else{
+  let done=std.sync.Atomic.new(false);let result=scope(max_concurrency=2){let watcher=fork{while !done.load(.Acquire){let q=r.token_context_at(token,TimerDependency.now_ns());if q.code!=0||q.context!=0{let _=BoundedIO.context_cancel(ctx);break};capi_pause()}};let outcome=resolve_expanded_addr(ctx,text,provided,url,"client",cache);done.store(true,.Release);std.tasks.Task.join_ok(move watcher);outcome};let _=std.sync.Atomic.into_inner(move done);result
+ };let _=BoundedIO.context_close(ctx);if result is .Ok{address}{return CapiResolveLiveResult{code:0,text:address.clone(),error:""}}
+ let q=r.token_context_at(token,TimerDependency.now_ns());if result is .Invalid{error}{let code=if q.context!=0{q.context}else if q.code!=0{CAPI_CANCELLED}else{capi_diagnostic_code(error)};return CapiResolveLiveResult{code:code,text:"",error:error.clone()}};CapiResolveLiveResult{code:CAPI_FAILURE,text:"",error:"registry operation failed"}
+}
+test "C API ResolveAddress expands supplied isolated map without allocating a handle"{
+ provide {CborBridge,CryptoDependency,HTTPBytesDependency,DerpJSONDependency,BoundedIO,NetcheckDependency,TimerDependency,std.tasks.Tasks=std.tasks.PoolTasks}{
+  let .Some(k)=NodePublic.from_raw32(Vec.filled(32,19u8)) else{assert false;return};let .Some(d)=DiscoPublic.from_raw32(Vec.filled(32,37u8)) else{assert false;return};let .Some(a)=conn_info_addr(ConnInfo{server_public:k,server_disco_public:d,psk:Vec.filled(32,0u8),hybrid:false,regions:[],region_id:7}) else{assert false;return};let map="{\"Regions\":{\"7\":{\"RegionID\":7,\"RegionCode\":\"fixture\",\"Nodes\":[{\"Name\":\"x\",\"RegionID\":7,\"HostName\":\"127.0.0.1\",\"DERPPort\":443}]}}}";let cache=DerpCache.new();let r=CapiRegistry.new();let t=r.new_token_at(-1,TimerDependency.now_ns());let res=capi_resolve_live(r,t.handle,a,"",.Some(map),cache);assert res.code==0;let .Ok{conn}=parse_addr(res.text) else{assert false;return};assert conn.regions.len()==1;let next=r.new_token(-1);assert next.handle==t.handle+1;let _=r.cancel_at(t.handle,TimerDependency.now_ns());let same=capi_resolve_live(r,t.handle,res.text,"",.None,cache);assert same.code==0&&same.text==res.text;CapiRegistry.dispose(move r);DerpCache.close(move cache)
+ }
+}

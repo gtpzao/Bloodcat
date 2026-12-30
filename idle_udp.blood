@@ -1,0 +1,96 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Original UDP idle timer policy: successful IO extends deadline, a stale
+// timer event re-arms instead of closing, explicit/expired close exactly once.
+namespace bloodcat
+pub struct IdleState {pub timeout_ns:i64,pub deadline_ns:i64,pub closed:bool}
+pub enum IdleAction {None,Reset {delay_ns:i64},Close}
+pub fn idle_state_new(now:i64,timeout:i64)->IdleState{IdleState {timeout_ns:timeout,deadline_ns:now.saturating_add(timeout),closed:false}}
+pub fn idle_touch(mut s:IdleState,now:i64,success:bool)->IdleAction{
+ if s.closed||!success{return .None}
+ s.deadline_ns=now.saturating_add(s.timeout_ns)
+ .Reset {delay_ns:s.timeout_ns}
+}
+pub fn idle_check(mut s:IdleState,now:i64)->IdleAction{
+ if s.closed{return .None}
+ let remaining=s.deadline_ns.saturating_sub(now)
+ if remaining>0{return .Reset {delay_ns:remaining}}
+ s.closed=true;.Close
+}
+pub fn idle_close(mut s:IdleState)->IdleAction{
+ if s.closed{return .None}
+ s.closed=true;.Close
+}
+shareable extern service TimerDependency{
+ fn new(ns:i64)->u64="bc_timer_new";
+ fn reset(h:u64,ns:i64)->i32="bc_timer_reset";
+ fn wait(h:u64)->i32="bc_timer_wait";
+ fn stop(h:u64)->i32="bc_timer_stop";
+ fn now_ns()->i64="bc_clock_monotonic_ns";
+}
+// Runtime owner: timer state synchronized with touch and explicit close.
+// No actual datagram socket creation here. The connection dependency accepts
+// owned transport handles; integration of real UDP transport remains pending.
+pub struct IdlePacketControl {priv state:std.sync.Mutex<IdleState>,priv timer:u64,priv conn:u64}
+pub fn IdlePacketControl.new(conn:u64,timeout:i64)->Option<IdlePacketControl> needs {TimerDependency}{
+ let state=idle_state_new(TimerDependency.now_ns(),timeout)
+ let h=TimerDependency.new(timeout);if h==0{return .None}
+ .Some(IdlePacketControl {state:std.sync.Mutex.new(move state),timer:h,conn:conn})
+}
+pub fn IdlePacketControl.after_io(c:IdlePacketControl,success:bool) needs {TimerDependency}{
+ c.state.with(|mut s:IdleState|{let a=idle_touch(mut s,TimerDependency.now_ns(),success);if a is .Reset {delay_ns}{let _=TimerDependency.reset(c.timer,delay_ns)};()})
+}
+pub fn IdlePacketControl.check(c:IdlePacketControl) needs {TimerDependency,ConnectionDependency}{
+ let action=c.state.with(|mut s:IdleState|->IdleAction{
+  let a=idle_check(mut s,TimerDependency.now_ns())
+  if a is .Reset {delay_ns}{let _=TimerDependency.reset(c.timer,delay_ns)}
+  if a is .Close{let _=TimerDependency.stop(c.timer)}
+  a
+ })
+ if action is .Close{let _=ConnectionDependency.close(c.conn)}
+}
+pub fn IdlePacketControl.run_timer(c:IdlePacketControl) needs {TimerDependency,ConnectionDependency}{
+ while TimerDependency.wait(c.timer)==0{c.check()}
+}
+pub fn IdlePacketControl.close(c:IdlePacketControl)->str needs {TimerDependency,ConnectionDependency}{
+ let a=c.state.with(|mut s:IdleState|->IdleAction{let a=idle_close(mut s);if a is .Close{let _=TimerDependency.stop(c.timer)};a})
+ if a is .Close{if ConnectionDependency.close(c.conn)==0{""}else{"use of closed network connection"}}else{"use of closed network connection"}
+}
+pub fn IdlePacketControl.is_closed(c:IdlePacketControl)->bool{c.state.with(|mut s:IdleState|->bool{s.closed})}
+// Call after timer worker joins.
+pub fn IdlePacketControl.dispose(move c:IdlePacketControl) needs {TimerDependency,ConnectionDependency}{let _=c.close();let _=std.sync.Mutex.into_inner(move c.state)}
+// Deterministic time oracle. Each advance delivers a due event; an explicit
+// fire exercises the stale callback race. IO status is the returned error.
+pub fn idle_case(v:std.json.Value)->str{
+ let now=0i64
+ let state=idle_state_new(0,w_int(v,"timeout"))
+ let closes=0i64
+ let rows:Vec<str>=[]
+ if (v.get("ops")??.Null) is .List {items}{
+  for i in 0..items.len(){
+   let op=items.get(i);let kind=w_text(op,"op")
+   let close_error=""
+   let a=if kind=="advance"{now=now+w_int(op,"ns");idle_check(mut state,now)}
+    else if kind=="fire"{idle_check(mut state,now)}
+    else if kind=="close"{let a=idle_close(mut state);if a is .None{close_error="use of closed network connection"};a}
+    else{idle_touch(mut state,now,w_bool(op,"success"))}
+   if a is .Close{closes=closes+1}
+   let o=std.json.object();o.push("closed",.Bool {value:state.closed});o.push("closes",w_json_int(closes));o.push("deadline",w_json_int(state.deadline_ns));o.push("close_error",.Str {value:close_error.clone()});rows.push(std.json.encode(o.finish()))
+  }
+ }
+ "[${std.text.join(rows,",")}]"
+}
+
+// Append to idle_udp.blood so the wrapper cannot touch a different handle.
+pub fn IdlePacketControl.read_from(c:IdlePacketControl,mut buf:Vec<u8>)->NativePacketResult needs {NativeConnIO,TimerDependency}{
+ let r=native_packet_read_from(c.conn,mut buf);c.after_io(r.io.status==0);r
+}
+pub fn IdlePacketControl.write_to(c:IdlePacketControl,buf:Vec<u8>,address:str)->NativeIOResult needs {NativeConnIO,TimerDependency}{
+ let r=native_packet_write_to_peer(c.conn,buf,address);c.after_io(r.status==0);r
+}
+pub fn IdlePacketControl.read(c:IdlePacketControl,mut buf:Vec<u8>)->NativeIOResult needs {NativeConnIO,TimerDependency}{
+ let r=native_conn_read(c.conn,mut buf);c.after_io(r.status==0);r
+}
+pub fn IdlePacketControl.write(c:IdlePacketControl,buf:Vec<u8>)->NativeIOResult needs {NativeConnIO,TimerDependency}{
+ let r=native_conn_write(c.conn,buf);c.after_io(r.status==0);r
+}
+

@@ -1,0 +1,40 @@
+// Port Tailcat v0.8.0 disco.go (BSD-3-Clause): pure packet codec, no network side effects.
+namespace bloodcat
+pub struct DiscoPublic {priv key:NodePublic}
+pub fn DiscoPublic.from_raw32(v:Vec<u8>)->Option<DiscoPublic>{
+ if NodePublic.from_raw32(v) is .Some(k){.Some(DiscoPublic {key:move k})}else{.None}
+}
+pub fn DiscoPublic.raw_bytes(k:DiscoPublic)->Vec<u8>{k.key.raw_bytes()}
+pub fn DiscoPublic.is_zero(k:DiscoPublic)->bool{for b in k.raw_bytes(){if b!=0{return false}};true}
+pub fn DiscoPublic.text(k:DiscoPublic)->str{let v=k.key.text();let raw=v[8..v.len()];"discokey:$raw"}
+pub fn is_meow_packet(pkt:Vec<u8>)->bool{
+ pkt.len()>=4&&(pkt.get(0)??0)==109&&(pkt.get(1)??0)==101&&(pkt.get(2)??0)==111&&(pkt.get(3)??0)==119
+}
+pub fn encode_meow_ping(node:NodePublic,disco:DiscoPublic)->Vec<u8>{
+ let b:Vec<u8>=[109,101,111,119,1];for x in node.raw_bytes(){b.push(x)};for x in disco.raw_bytes(){b.push(x)};b
+}
+pub fn encode_meowed()->Vec<u8>{[109,101,111,119,2]}
+pub struct ParsedMeow {pub node:NodePublic,pub disco:DiscoPublic}
+pub fn parse_meow_ping(pkt:Vec<u8>)->Option<ParsedMeow>{
+ // Caller has already verified magic with is_meow_packet, matching the original contract.
+ if pkt.len()<69||(pkt.get(4)??0)!=1{return .None}
+ let a:Vec<u8>=[];let b:Vec<u8>=[];for i in 5..37{a.push(pkt.get(i)??0)};for i in 37..69{b.push(pkt.get(i)??0)}
+ let .Some(d)=DiscoPublic.from_raw32(b) else{return .None};if d.is_zero(){return .None}
+ let .Some(n)=NodePublic.from_raw32(a) else{return .None};.Some(ParsedMeow {node:move n,disco:move d})
+}
+pub fn is_meowed_packet(pkt:Vec<u8>)->bool{pkt.len()>=5&&is_meow_packet(pkt)&&(pkt.get(4)??0)==2}
+priv fn disco_json_bytes(v:std.json.Value)->Vec<u8>{
+ let b:Vec<u8>=[];if v is .List {items}{for i in 0..items.len(){let x=items.get(i);if x is .Number {value}{b.push((std.num.parse_u64(value.text)??0).to_u8())}}};b
+}
+pub fn disco_case(v:std.json.Value)->str{
+ let pkt=disco_json_bytes(v.get("packet")??.Null);let op=(v.get("op")??.Null).as_str()??""
+ if op=="encode_ping"{
+   if NodePublic.from_raw32(disco_json_bytes(v.get("node")??.Null)) is .Some(n){if DiscoPublic.from_raw32(disco_json_bytes(v.get("disco")??.Null)) is .Some(d){return std.json.encode(encode_meow_ping(n,d))}}
+   return "null"
+ }
+ if op=="encode_pong"{return std.json.encode(encode_meowed())}
+ let o=std.json.object();o.push("is_meow",.Bool {value:is_meow_packet(pkt)});o.push("is_meowed",.Bool {value:is_meowed_packet(pkt)})
+ if parse_meow_ping(pkt) is .Some(p){
+  o.push("ok",.Bool {value:true});o.push("node",std.json.decode<std.json.Value>(std.json.encode(p.node.raw_bytes()))??.Null);o.push("disco",std.json.decode<std.json.Value>(std.json.encode(p.disco.raw_bytes()))??.Null)
+ }else{o.push("ok",.Bool {value:false})};std.json.encode(o.finish())
+}

@@ -1,0 +1,38 @@
+// SPDX-License-Identifier: BSD-3-Clause
+namespace bloodcat
+// Positive fractions round up, negative/zero durations expire immediately.
+pub fn kit_duration_ns(seconds:i64,attoseconds:i64)->i64{
+ if seconds<0||(seconds==0&&attoseconds<=0){return 0}
+ if seconds>9223372036{return 9223372036854775807}
+ let whole=seconds*1000000000i64;let fraction=attoseconds/1000000000i64+if attoseconds%1000000000i64>0{1}else{0}
+ if fraction>9223372036854775807-whole{return 9223372036854775807}
+ let result=whole+fraction;if result<0{0}else{result}
+}
+pub enum KitTokenResult{Ready{token:u64},Invalid{error:KitError}}
+pub fn kit_token_new(r:CapiRegistry,ns:Option<i64>,pre_cancelled:bool)->KitTokenResult needs {TimerDependency}{
+ if pre_cancelled{return .Invalid{error:.Cancelled}};let timeout=if ns is .Some(v){if v<0{0}else{v}}else{-1}
+ let q=r.new_token_at(timeout,TimerDependency.now_ns());if kit_status_error(q.code,.None) is .Some(e){return .Invalid{error:e.clone()}};.Ready{token:q.handle}
+}
+pub fn kit_token_cancel(r:CapiRegistry,t:u64) needs {TimerDependency}{let _=r.cancel_at(t,TimerDependency.now_ns())}
+pub fn kit_token_retire(r:CapiRegistry,t:u64)->i64{r.close_idle_tree(t)}
+pub struct KitHandleState{priv raw:u64,priv closing:bool,priv closed:bool}
+pub struct KitOwnedHandle{priv state:std.sync.Mutex<KitHandleState>}
+pub fn KitOwnedHandle.new(raw:u64)->KitOwnedHandle{KitOwnedHandle{state:std.sync.Mutex.new(KitHandleState{raw,closing:false,closed:raw==0})}}
+pub fn KitOwnedHandle.value(h:KitOwnedHandle)->Option<u64>{h.state.with(|mut s:KitHandleState|->Option<u64>{if s.raw==0{.None}else{.Some(s.raw)}})}
+pub enum KitCloseClaim{Owner{raw:u64},Wait,Done}
+pub fn KitOwnedHandle.claim(h:KitOwnedHandle)->KitCloseClaim{
+ h.state.with(|mut s:KitHandleState|->KitCloseClaim{if s.closed{return .Done};if s.closing{return .Wait};let raw=s.raw;s.raw=0;s.closing=true;.Owner{raw}})
+}
+pub fn KitOwnedHandle.finish_close(h:KitOwnedHandle){h.state.with(|mut s:KitHandleState|{s.closed=true;s.closing=false;()})}
+pub fn KitOwnedHandle.dispose(move h:KitOwnedHandle){let _=std.sync.Mutex.into_inner(move h.state)}
+test "Kit original nanosecond timeout boundaries and pre-cancelled token"{
+ assert kit_duration_ns(0,0)==0;assert kit_duration_ns(-1,0)==0;assert kit_duration_ns(0,1)==1;assert kit_duration_ns(0,1000000000)==1
+ assert kit_duration_ns(1,500000000000000000)==1500000000;assert kit_duration_ns(9223372036854775807,0)==9223372036854775807
+ assert kit_duration_ns(9223372036,854775808000000000)==9223372036854775807
+ provide {TimerDependency}{let r=CapiRegistry.new();assert kit_token_new(r,.None,true) is .Invalid{..};let .Ready{token}=kit_token_new(r,.None,false) else{assert false;return};kit_token_cancel(r,token);let status=r.token_context_at(token,TimerDependency.now_ns());assert status.context==CAPI_CANCELLED;assert kit_token_retire(r,token)==0;CapiRegistry.dispose(move r)}
+}
+test "Kit owned handle claims close once and rejects access during teardown"{
+ let h=KitOwnedHandle.new(123);assert h.value()==.Some(123u64);assert h.claim() is .Owner{..};assert h.value() is .None;assert h.claim() is .Wait;h.finish_close();assert h.claim() is .Done;KitOwnedHandle.dispose(move h)
+}
+
+

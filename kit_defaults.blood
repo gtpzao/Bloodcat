@@ -1,0 +1,38 @@
+// SPDX-License-Identifier: BSD-3-Clause
+namespace bloodcat
+pub enum KitTimeout{Default,Unlimited,Nanoseconds{value:i64}}
+pub fn kit_timeout_value(t:KitTimeout,fallback:i64)->i64{if t is .Default{return fallback};if t is .Unlimited{return -1};if t is .Nanoseconds{value}{return if value<0{0}else{value}};fallback}
+pub fn kit_default_operation(s:CapiLiveStore,t:KitTimeout,fallback:i64)->CapiHandleResult needs {TimerDependency}{s.registry.new_token_at(kit_timeout_value(t,fallback),TimerDependency.now_ns())}
+pub fn kit_finish_operation(s:CapiLiveStore,t:u64){let _=s.registry.close_idle_tree(t)}
+pub enum KitIncoming{Chunk{bytes:Vec<u8>},End,Invalid{error:KitError}}
+pub fn KitConnection.incoming_next(c:KitConnection,s:CapiLiveStore,t:u64)->KitIncoming needs {NativeConnIO,TimerDependency,std.tasks.Tasks}{
+ let res=c.receive(s,t,65536);if res is .Invalid{error}{return .Invalid{error:error.clone()}};let .Ready{bytes}=res else{return .End};if bytes.len()==0{.End}else{.Chunk{bytes}}
+}
+pub enum KitAccepted{Connection{connection:KitConnection},End,Invalid{error:KitError}}
+pub fn KitListener.connections_next(l:KitListener,s:CapiLiveStore,t:u64)->KitAccepted needs {BoundedIO,TimerDependency,std.tasks.Tasks,RendezvousDependency,NativeConnIO,ConnectionDependency,DERPQueueDependency,EngineLifecycleDependency,SystemDependency,BroadcastLatchDependency,ServerEngine,FlowQueueDependency}{
+ match move l.accept(s,t){.Ready{connection}=>.Connection{connection:move connection},.Invalid{error}=>if error is .Closed{.End}else{.Invalid{error:error.clone()}}}
+}
+test "Kit optional timeout preserves default unlimited and negative immediate semantics"{
+ assert kit_timeout_value(.Default,10000000000)==10000000000;assert kit_timeout_value(.Unlimited,10000000000)==-1;assert kit_timeout_value(.Nanoseconds{value:-1},100)==0
+}
+
+pub fn KitClient.ping_with_timeout(c:KitClient,s:CapiLiveStore,timeout:KitTimeout)->KitPingResult needs {IdentityDependency,CryptoDependency,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,EngineTransportDependency,DERPQueueDependency,BroadcastLatchDependency,CborBridge,HTTPBytesDependency,DerpJSONDependency,BoundedIO,NetcheckDependency,DerpStore,PeerCallbacksDependency,NetworkMapDependency,TimerDependency,ContextStatusDependency,EngineDiscoDependency,std.tasks.Tasks}{
+ let t=kit_default_operation(s,timeout,10000000000i64);if kit_status_error(t.code,.None) is .Some(e){return .Invalid{error:e.clone()}};let result=c.ping(s,t.handle);kit_finish_operation(s,t.handle);result
+}
+
+pub fn KitClient.path_with_timeout(c:KitClient,s:CapiLiveStore,timeout:KitTimeout)->KitPathResult needs {IdentityDependency,CryptoDependency,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,EngineTransportDependency,DERPQueueDependency,BroadcastLatchDependency,CborBridge,HTTPBytesDependency,DerpJSONDependency,BoundedIO,NetcheckDependency,DerpStore,PeerCallbacksDependency,NetworkMapDependency,TimerDependency,ContextStatusDependency,EngineDiscoDependency,std.tasks.Tasks}{
+ let t=kit_default_operation(s,timeout,10000000000i64);if kit_status_error(t.code,.None) is .Some(e){return .Invalid{error:e.clone()}};let result=c.path(s,t.handle);kit_finish_operation(s,t.handle);result
+}
+
+pub fn KitClient.connect_with_timeout(c:KitClient,s:CapiLiveStore,timeout:KitTimeout,port:u16)->KitConnectionResult needs {IdentityDependency,CryptoDependency,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,EngineTransportDependency,DERPQueueDependency,BroadcastLatchDependency,CborBridge,HTTPBytesDependency,DerpJSONDependency,BoundedIO,NetcheckDependency,DerpStore,PeerCallbacksDependency,NetworkMapDependency,TimerDependency,ContextStatusDependency,EngineContextDial,ConnectionDependency,NativeConnIO,std.tasks.Tasks,RendezvousDependency,ServerEngine,FlowQueueDependency}{
+ let t=kit_default_operation(s,timeout,15000000000i64);if kit_status_error(t.code,.None) is .Some(e){return .Invalid{error:e.clone()}};let result=c.connect(s,t.handle,port);kit_finish_operation(s,t.handle);result
+}
+
+pub fn KitServer.start_with_timeout(c:KitServer,s:CapiLiveStore,timeout:KitTimeout)->KitResolveResult needs {IdentityDependency,CryptoDependency,CborBridge,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,NetworkMapDependency,EngineTransportDependency,PeerCallbacksDependency,DERPQueueDependency,FlowQueueDependency,EngineEndpointStatusDependency,DerpJSONDependency,HTTPBytesDependency,BoundedIO,NetcheckDependency,ContextStatusDependency,TimerDependency,RendezvousDependency,ConnectionDependency,NetParseDependency,std.tasks.Tasks,std.sys.Threads,ServerEngine,CLILogDependency}{
+ let t=kit_default_operation(s,timeout,30000000000i64);if kit_status_error(t.code,.None) is .Some(e){return .Invalid{error:e.clone()}};let result=c.start(s,t.handle);kit_finish_operation(s,t.handle);result
+}
+
+pub fn KitServer.listen_with_timeout(c:KitServer,s:CapiLiveStore,timeout:KitTimeout,port:u16)->KitListenerResult needs {IdentityDependency,CryptoDependency,CborBridge,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,NetworkMapDependency,EngineTransportDependency,PeerCallbacksDependency,DERPQueueDependency,FlowQueueDependency,EngineEndpointStatusDependency,DerpJSONDependency,HTTPBytesDependency,BoundedIO,NetcheckDependency,ContextStatusDependency,TimerDependency,RendezvousDependency,ConnectionDependency,NetParseDependency,std.tasks.Tasks,std.sys.Threads,ServerEngine,BroadcastLatchDependency}{
+ let t=kit_default_operation(s,timeout,30000000000i64);if kit_status_error(t.code,.None) is .Some(e){return .Invalid{error:e.clone()}};let result=c.listen(s,t.handle,port);kit_finish_operation(s,t.handle);result
+}
+

@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: BSD-3-Clause
+namespace bloodcat
+extern service DebugRelayDependency{
+ fn start(@ptr mut out:[u8],cap:u64)->i64="bc_debug_relay_start";
+ fn close(h:u64)->i32="bc_debug_relay_close";
+}
+pub struct DebugRelay{pub handle:u64,pub region_json:str}
+pub fn debug_relay_start()->Option<DebugRelay> needs {DebugRelayDependency}{
+ let out:Vec<u8>=Vec.filled(8192,0u8);let n=DebugRelayDependency.start(mut out.view_of_mut(),8192)
+ if n<=0{return .None}
+ let raw:Vec<u8>=[];for i in 0..n.to_u64(){raw.push(out.get(i)??0)}
+ let v=std.json.decode<std.json.Value>(std.text.from_utf8(raw)??"null")??.Null
+ let h=w_int(v,"handle").to_u64();let dp=w_int(v,"derp_port");let sp=w_int(v,"stun_port")
+ if h==0||dp<=0||sp<=0{if h!=0{let _=DebugRelayDependency.close(h)};return .None}
+ let node=std.json.object();node.push("Name",.Str{value:"t1"});node.push("RegionID",w_json_int(1));node.push("HostName",.Str{value:"127.0.0.1"});node.push("IPv4",.Str{value:"127.0.0.1"});node.push("IPv6",.Str{value:"none"});node.push("STUNPort",w_json_int(sp));node.push("DERPPort",w_json_int(dp));node.push("InsecureForTests",.Bool{value:true})
+ let reg=std.json.object();reg.push("RegionID",w_json_int(1));reg.push("RegionCode",.Str{value:"D"});reg.push("Nodes",std.json.decode<std.json.Value>("[${std.json.encode(node.finish())}]")??.Null)
+ .Some(DebugRelay{handle:h,region_json:std.json.encode(reg.finish())})
+}

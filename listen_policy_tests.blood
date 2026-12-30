@@ -1,0 +1,28 @@
+namespace bloodcat
+test "Listener dynamic reservation wraps and distinguishes duplicates"{
+ let used:Set<u16>=Set.new();used.insert(60999u16);used.insert(32768u16)
+ let p=pick_unused_port(used,28231)
+ assert p==.Some(32769u16)
+ let r=reserve_listener_port("tcp6",32768,used,0)
+ assert r is .Invalid {error:"tailcat: Listen: tcp6 port 32768 already in use"}
+ let free=reserve_listener_port("udp",80,used,0)
+ assert free is .Reserved {port:80}
+}
+test "Listener validation rejects unsupported network before malformed address"{
+ provide {NetParseDependency}{
+  let r=listen_preflight("unix","bad")
+  assert r is .Invalid {error:"tailcat: Listen: unsupported network \"unix\""}
+  let p=listen_preflight("tcp6","[::]:http")
+  assert p is .Ready {udp:false,host:"::",port:80}
+  assert listen_validate_host("::","[::]:80","fd00::1")==""
+  assert listen_validate_host("fd00::2","[fd00::2]:80","fd00::1")=="tailcat: Listen: host fd00::2 is not the server's address fd00::1"
+ }
+}
+test "Listener address formats true server address and protocol"{
+ provide {NetParseDependency}{
+  let a=listener_address(ListenerBinding {udp:false,port:8080,generation:0},"fd00:0::1")
+  assert a.network=="tcp"&&a.text=="[fd00::1]:8080"
+  let b=listener_address(ListenerBinding {udp:true,port:53,generation:0},"::ffff:192.0.2.1")
+  assert b.network=="udp"&&b.text=="192.0.2.1:53"
+ }
+}

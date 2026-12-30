@@ -1,0 +1,30 @@
+namespace bloodcat
+pub fn native_client_drain_case(v:std.json.Value)->str needs {IdentityDependency,CryptoDependency,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,EngineTransportDependency,DERPQueueDependency,BroadcastLatchDependency,CborBridge,HTTPBytesDependency,DerpJSONDependency,BoundedIO,NetcheckDependency,PeerCallbacksDependency,NetworkMapDependency,TimerDependency,ContextStatusDependency,EngineContextDial,NativeConnIO,ConnectionDependency,EngineEndpointStatusDependency,EngineDiscoDependency,DiscoSealDependency,NetParseDependency,std.tasks.Tasks,EngineDrainDependency}{
+ let cache=DerpCache.new();let result=client_drain_cache(v,cache);DerpCache.close(move cache);result
+}
+priv fn client_drain_cache(v:std.json.Value,cache:DerpCache)->str needs {IdentityDependency,CryptoDependency,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,EngineTransportDependency,DERPQueueDependency,BroadcastLatchDependency,CborBridge,HTTPBytesDependency,DerpJSONDependency,BoundedIO,NetcheckDependency,PeerCallbacksDependency,NetworkMapDependency,TimerDependency,ContextStatusDependency,EngineContextDial,NativeConnIO,ConnectionDependency,EngineEndpointStatusDependency,EngineDiscoDependency,DiscoSealDependency,NetParseDependency,std.tasks.Tasks,EngineDrainDependency}{
+ provide {DerpStore.Memory(cache)}{
+  let cfg=NativeClientConfig{server:w_text(v,"address"),configured_key:NodePrivate.from_raw32(disco_json_bytes(v.get("key")??.Null)),derp_url:"",provided_map:.None}
+  let c=NativeClientRuntime.new(cfg);let ctx=BoundedIO.context_timeout(0,5000)
+  let busy_error="";let drain_result="no connection";let elapsed=0i64;let echo=false;let eof=false
+  if c.dial_port(ctx,false,8080) is .Opened{handle}{
+   let short=BoundedIO.context_timeout(0,40)
+   busy_error=c.drain_tcp(short);let _=BoundedIO.context_close(short)
+   let _=NativeConnIO.deadline(handle,0,1500000000i64)
+   let payload:Vec<u8>=[4,6,8,10,12];let w=native_conn_write(handle,payload)
+   let got:Vec<u8>=[]
+   while true{
+    let buf:Vec<u8>=Vec.filled(32,0u8);let r=native_conn_read(handle,mut buf)
+    if r.count>0{for i in 0..r.count.to_u64(){got.push(buf.get(i)??0)}}
+    if r.status==1{eof=true;break}
+    if r.status!=0||r.count<=0{break}
+   }
+   echo=w.status==0&&w.count==5&&got.len()==5
+   if echo{for i in 0..5{if (got.get(i)??0)!=(payload.get(i)??0){echo=false;break}}}
+   let _=ConnectionDependency.close(handle);let start=TimerDependency.now_ns()
+   drain_result=c.drain_tcp(ctx);elapsed=TimerDependency.now_ns()-start
+  }
+  let h=c.handle();c.close();NativeClientRuntime.dispose(move c);let _=BoundedIO.context_close(ctx)
+  let o=std.json.object();o.push("busy_error",.Str {value:busy_error});o.push("drain_result",.Str {value:drain_result});o.push("elapsed_ns",w_json_int(elapsed));o.push("echo",.Bool {value:echo});o.push("eof",.Bool {value:eof});o.push("closed",.Bool {value:h!=0&&SystemDependency.step(h,10)== -1});std.json.encode(o.finish())
+ }
+}

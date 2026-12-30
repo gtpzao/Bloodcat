@@ -1,0 +1,56 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Directional gate + monotonic deadline + joined cancellation watcher.
+// Uses pinned native conn dependency; no connections are created here.
+namespace bloodcat
+pub const CAPI_MAX_UDP_PAYLOAD:u64=1232
+pub struct CapiDeadlineIOResult{pub count:i64,pub code:i64,pub bytes:Vec<u8>}
+priv fn capi_deadline_error(code:i64)->CapiDeadlineIOResult{CapiDeadlineIOResult{count:0,code:code,bytes:[]}}
+priv fn capi_native_io_code(status:i32)->i64{if status==0{CAPI_OK}else if status==1{CAPI_EOF}else if status==2{CAPI_CLOSED}else if status==3{CAPI_TIMEOUT}else{CAPI_FAILURE}}
+priv fn capi_deadline_native(h:u64,write:bool,data:Vec<u8>,n:u64,network:i64)->CapiDeadlineIOResult needs {NativeConnIO}{
+ if write{
+  let total=0i64;let offset=0u64;let code=CAPI_OK
+  // Generic bridge accepts at most 65536 bytes per invocation.
+  loop{
+   let remaining=data.len()-offset;let chunk=if remaining>65536{65536u64}else{remaining}
+   let part:Vec<u8>=[];for i in 0..chunk{part.push(data.get(offset+i)??0u8)}
+   let out=native_conn_write(h,part);code=capi_native_io_code(out.status);if out.count>0{total+=out.count;offset+=out.count.to_u64()}
+   if code!=0||out.count!=chunk.to_i64()||offset>=data.len(){break}
+  };return CapiDeadlineIOResult{count:total,code:code,bytes:[]}
+ }
+ let consume_empty=network==CAPI_UDP&&n==0;let cap=if consume_empty{1u64}else if n>65536{65536u64}else{n}
+ let buf:Vec<u8>=Vec.filled(cap,0u8);let out=native_conn_read(h,mut buf);let result:Vec<u8>=[]
+ if !consume_empty&&out.count>0{for i in 0..out.count.to_u64(){result.push(buf.get(i)??0u8)}}
+ CapiDeadlineIOResult{count:if consume_empty{0}else if out.count<0{0}else{out.count},code:capi_native_io_code(out.status),bytes:result}
+}
+pub fn capi_deadline_io(g:CapiGate,r:CapiRegistry,lease:CapiLease,h:u64,write:bool,data:Vec<u8>,n:u64,network:i64)->CapiDeadlineIOResult needs {NativeConnIO,TimerDependency,std.tasks.Tasks}{
+ if write&&network==CAPI_UDP&&data.len()>CAPI_MAX_UDP_PAYLOAD{return capi_deadline_error(CAPI_INVALID_ARGUMENT)}
+ while !g.try_lock(){let x=r.lease_status_at(lease,TimerDependency.now_ns());if x!=CAPI_OK{return capi_deadline_error(x)};capi_pause()}
+ let now=TimerDependency.now_ns();let status=r.lease_status_at(lease,now)
+ if status!=CAPI_OK{g.unlock();return capi_deadline_error(status)}
+ if !write&&network==CAPI_TCP&&n==0{g.unlock();return capi_deadline_error(CAPI_OK)}
+ let mode=if write{2i32}else{1i32};let remaining=if lease.has_deadline{lease.deadline.saturating_sub(now)}else{0}
+ let set=NativeConnIO.deadline(h,mode,if lease.has_deadline&&remaining<=0{-1}else{remaining});if set==5&&!write{let out=capi_deadline_native(h,false,[],n,network);g.unlock();let after=r.lease_status_at(lease,TimerDependency.now_ns());if after!=0{return capi_deadline_error(after)};return out};if set!=0{g.unlock();return capi_deadline_error(capi_native_io_code(set))}
+ let result=if lease.token==0{capi_deadline_native(h,write,data,n,network)}else{
+  let done=std.sync.Atomic.new(false)
+  let out=scope(max_concurrency=2){
+   let watch=fork{while !done.load(.Acquire){let code=r.lease_status_at(lease,TimerDependency.now_ns());if code!=CAPI_OK{let _=NativeConnIO.deadline(h,mode,-1);break};capi_pause()}}
+   let io=capi_deadline_native(h,write,data,n,network);done.store(true,.Release);std.tasks.Task.join_ok(move watch);io
+  };let _=std.sync.Atomic.into_inner(move done);out
+ }
+ let _=NativeConnIO.deadline(h,mode,0);g.unlock()
+ let after=r.lease_status_at(lease,TimerDependency.now_ns())
+ if result.code!=0&&after!=0{CapiDeadlineIOResult{count:result.count,code:after,bytes:result.bytes.clone()}}else{result}
+}
+priv fn capi_deadline_write_fixture(r:CapiRegistry,g:CapiGate,h:u64,peer:u64,resource:u64,token:u64)->bool needs {NativeConnIO,TimerDependency,std.tasks.Tasks}{
+ let .Ready{lease}=r.begin_lease_at(resource,token,"connection",TimerDependency.now_ns()) else{return false}
+ let result=scope(max_concurrency=2){
+  let job=fork{let out=capi_deadline_io(g,r,lease,h,true,wire_request("blocked"),0,CAPI_TCP);let code=r.end_lease(lease,out.code);(out.count,code)}
+  let deadline=TimerDependency.now_ns()+1000000000i64;while !g.is_held()&&TimerDependency.now_ns()<deadline{capi_pause()};let _=r.cancel_at(token,TimerDependency.now_ns());std.tasks.Task.join_ok(move job)
+ }
+ if result.1!=CAPI_CANCELLED{return false}
+ let .Ready{lease:next}=r.begin_lease_at(resource,0,"connection",TimerDependency.now_ns()) else{return false}
+ let ok=scope(max_concurrency=2){
+  let reader=fork{let buf:Vec<u8>=Vec.filled(2,0u8);let rr=native_conn_read(peer,mut buf);rr.count==2&&rr.status==0&&(std.text.from_utf8(buf)??"")=="ok"}
+  let wr=capi_deadline_io(g,r,next,h,true,wire_request("ok"),0,CAPI_TCP);let read=std.tasks.Task.join_ok(move reader);wr.count==2&&wr.code==CAPI_OK&&read
+ };let _=r.end_lease(next,CAPI_OK);ok
+}

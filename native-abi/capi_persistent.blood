@@ -1,0 +1,57 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Experimental process-local token exports; no network or resource startup.
+namespace bloodcat
+extern service CapiStateSlot{
+ fn slot(op:u32,expected:u64,@ptr input:[u8],n:u64,@ptr mut output:[u8],cap:u64,@ptr mut version:[u64])->i64="bc_abi_snapshot";
+}
+priv struct CapiAbiEnvelope{pub registry_raw:str,pub resources:Map<u64,str>}
+priv fn capi_abi_unpack(raw:str)->Option<CapiAbiEnvelope>{
+ if raw==""{return .Some(CapiAbiEnvelope{registry_raw:"",resources:Map.new()})}
+ let v=std.json.decode<std.json.Value>(raw)??.Null;let .Object{keys,values}=v.get("resources")??.Null else{return .None};let rows:Map<u64,str>=Map.new()
+ for i in 0..keys.len(){let h=std.num.parse_u64(keys.get(i))??0;if h==0||!(values.get(i).is_str()){return .None};rows.insert(h,values.get(i).as_str()??"")}
+ .Some(CapiAbiEnvelope{registry_raw:w_text(v,"registry"),resources:rows})
+}
+priv fn capi_abi_pack(r:CapiRegistry,rows:Map<u64,str>)->str{
+ let resources=std.json.object();for h in rows.keys(){if r.is_live(h){resources.push("$h",.Str{value:rows.get(h)??""})}}
+ let o=std.json.object();o.push("registry",.Str{value:r.snapshot()});o.push("resources",resources.finish());std.json.encode(o.finish())
+}
+priv struct CapiAbiSlotRead{pub version:u64,pub raw:str,pub code:i64}
+priv fn capi_abi_slot_read()->CapiAbiSlotRead needs {CapiStateSlot}{
+ let probe:[u8;1]=[0];let input:[u8;1]=[0];let vers:[u64;1]=[0];let size=CapiStateSlot.slot(0,0,input,0,mut probe,0,mut vers)
+ if size<0||size>2097152{return CapiAbiSlotRead{version:0,raw:"",code:-1}}
+ let out:Vec<u8>=Vec.filled(if size==0{1u64}else{size.to_u64()},0u8);let cap=out.len()
+ let n=CapiStateSlot.slot(0,0,input,0,mut out.view_of_mut(),cap,mut vers)
+ if n<0||n>cap.to_i64(){return CapiAbiSlotRead{version:0,raw:"",code:n}}
+ let bytes:Vec<u8>=[];for i in 0..n.to_u64(){bytes.push(out.get(i)??0u8)}
+ CapiAbiSlotRead{version:vers[0],raw:std.text.from_utf8(bytes)??"!",code:0}
+}
+priv fn capi_abi_slot_commit(version:u64,raw:str)->i64 needs {CapiStateSlot}{
+ let data=wire_request(raw);let dummy:[u8;1]=[0];let vers:[u64;1]=[0];CapiStateSlot.slot(1,version,data.view_of(),data.len(),mut dummy,0,mut vers)
+}
+priv fn capi_abi_state_step(op:str,h:u64,timeout:i64)->CapiHandleResult needs {CapiStateSlot,TimerDependency}{
+ for attempt in 0..128{
+  let slot=capi_abi_slot_read();if slot.code==-2{continue};if slot.code!=0{return CapiHandleResult{handle:0,code:CAPI_FAILURE}}
+  let .Some(envelope)=capi_abi_unpack(slot.raw) else{return CapiHandleResult{handle:0,code:CAPI_FAILURE}}
+  let .Some(r)=CapiRegistry.restore(envelope.registry_raw) else{return CapiHandleResult{handle:0,code:CAPI_FAILURE}}
+  let now=TimerDependency.now_ns();let result=if op=="new"{r.new_token_at(timeout,now)}else if op=="cancel"{CapiHandleResult{handle:0,code:r.cancel_at(h,now)}}else{CapiHandleResult{handle:0,code:r.close_idle_tree(h)}}
+  let raw=capi_abi_pack(r,envelope.resources);CapiRegistry.dispose(move r);if result.code!=0{return result}
+  let res=capi_abi_slot_commit(slot.version,raw);if res==0{return result};if res!=1{return CapiHandleResult{handle:0,code:CAPI_FAILURE}}
+ };CapiHandleResult{handle:0,code:CAPI_FAILURE}
+}
+priv fn capi_abi_state_error(code:i64)->str{if code==CAPI_CLOSED{"invalid or closed tailcat handle"}else if code==CAPI_INVALID_ARGUMENT{"invalid argument"}else{"registry operation failed"}}
+@export("bloodcat_snapshot_token_new") pub fn tc_token_new(ns:i64,out:Option<std.ffi.MutPtr<u64>>,err:Option<std.ffi.MutPtr<std.ffi.MutPtr<u8>>>)->i32{
+ provide {CapiHeap,CapiStateSlot,TimerDependency,std.Unsafe}{
+  capi_slot_clear(err);let .Some(slot)=out else{return capi_abi_fail(err,CAPI_INVALID_ARGUMENT,"invalid argument")};slot.write(0)
+  let r=capi_abi_state_step("new",0,ns);if r.code!=CAPI_OK{return capi_abi_fail(err,r.code,capi_abi_state_error(r.code))};slot.write(r.handle);0
+ }
+}
+@export("bloodcat_snapshot_token_cancel") pub fn tc_token_cancel(token:u64,err:Option<std.ffi.MutPtr<std.ffi.MutPtr<u8>>>)->i32{
+ provide {CapiHeap,CapiStateSlot,TimerDependency,std.Unsafe}{
+  capi_slot_clear(err);let r=capi_abi_state_step("cancel",token,0);if r.code!=0{return capi_abi_fail(err,r.code,if r.code==CAPI_INVALID_ARGUMENT{"incorrect tailcat handle type"}else{capi_abi_state_error(r.code)})};0
+ }
+}
+@export("bloodcat_snapshot_close") pub fn tc_close(id:u64,err:Option<std.ffi.MutPtr<std.ffi.MutPtr<u8>>>)->i32{
+ provide {CapiHeap,CapiStateSlot,TimerDependency,std.Unsafe}{
+  capi_slot_clear(err);let r=capi_abi_state_step("close",id,0);if r.code!=0{return capi_abi_fail(err,r.code,if r.code==CAPI_INVALID_ARGUMENT{"incorrect tailcat handle type"}else{capi_abi_state_error(r.code)})};0
+ }
+}

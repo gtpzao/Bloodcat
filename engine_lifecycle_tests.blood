@@ -1,0 +1,7 @@
+namespace bloodcat
+test "Engine lifecycle rejects invalid handles without creating anything"{
+ provide {EngineLifecycleDependency}{
+  assert EngineLifecycleDependency.step(0,1,1)!=0
+  assert EngineLifecycleDependency.step(0,6,0)!=0
+ }
+}

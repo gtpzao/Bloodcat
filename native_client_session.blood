@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: BSD-3-Clause
+namespace bloodcat
+// A command/application holds the worker for its entire client session.
+// All setup and callback lifetimes stay scoped; no detached tasks.
+pub service ClientSessionRunner{
+ fn run(c:NativeClientRuntime,ctx:u64)->str;
+}
+pub fn NativeClientRuntime.run_session(c:NativeClientRuntime,ctx:u64)->str needs {IdentityDependency,CryptoDependency,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,EngineTransportDependency,DERPQueueDependency,BroadcastLatchDependency,CborBridge,HTTPBytesDependency,DerpJSONDependency,BoundedIO,NetcheckDependency,DerpStore,PeerCallbacksDependency,NetworkMapDependency,TimerDependency,ContextStatusDependency,EngineEndpointStatusDependency,DiscoSealDependency,NetParseDependency,std.tasks.Tasks,ClientSessionRunner}{
+ let e=c.ensure_started(ctx);if e!=""{return e}
+ if !c.start_event_worker(){return "client endpoint worker unavailable"}
+ provide {Arena,std.tasks.Tasks=std.tasks.PoolTasks}{
+  scope(max_concurrency=2){
+   let worker=fork{c.run_event_worker()}
+   let ping=c.ping_started(ctx)
+   let result=if ping is .Invalid{error}{error.clone()}else{ClientSessionRunner.run(c,ctx)}
+   c.stop_event_worker()
+   std.tasks.Task.join_ok(move worker)
+   result
+  }
+ }
+}

@@ -1,0 +1,14 @@
+namespace bloodcat
+test "Idle registry keeps independent accepted datagram handles and expires each once"{
+ provide {TimerDependency,ConnectionDependency,PipeFixture}{
+  let ids:[u64;2]=[0;2];let other:[u64;2]=[0;2]
+  assert PipeFixture.pair(mut ids,2)==0&&PipeFixture.pair(mut other,2)==0
+  let r=IdleRegistry.new();assert r.register(ids[0],1000000)&&r.register(other[0],1000000000)
+  r.run(ids[0]);assert r.closed(ids[0])&&!r.closed(other[0])
+  assert r.close(other[0]);r.run(other[0]);assert r.closed(other[0])
+  assert ConnectionDependency.close(ids[0])!=0&&ConnectionDependency.close(other[0])!=0
+  r.retire(ids[0]);r.retire(other[0]);assert r.count()==0
+  let _=ConnectionDependency.close(ids[1]);let _=ConnectionDependency.close(other[1])
+  IdleRegistry.dispose(move r)
+ }
+}

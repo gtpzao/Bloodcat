@@ -1,0 +1,17 @@
+namespace bloodcat
+test "Generic broadcast latch wakes all waiters and is one-shot"{
+ provide {BroadcastLatchDependency,BoundedIO}{
+  let h=BroadcastLatchDependency.new();let ctx=BoundedIO.context_timeout(0,2000);assert h!=0&&ctx!=0
+  let jobs:Vec<u64>=[0,1,2]
+  let rows:Vec<u64>=provide {Arena,std.tasks.Tasks=std.tasks.PoolTasks}{std.tasks.par_map(jobs.view_of()){i=>
+   if i==0{if BroadcastLatchDependency.signal(h)==1{1u64}else{0u64}}
+   else{if BroadcastLatchDependency.wait(h,ctx,1000)==1{1u64}else{0u64}}
+  }}
+  assert (rows.get(0)??0)==1&&(rows.get(1)??0)==1&&(rows.get(2)??0)==1
+  assert BroadcastLatchDependency.signal(h)==0&&BroadcastLatchDependency.wait(h,ctx,0)==1
+  assert BroadcastLatchDependency.close(h)==0&&BroadcastLatchDependency.wait(h,ctx,0)<0
+  let other=BroadcastLatchDependency.new();let cancelled=BoundedIO.context_new();let _=BoundedIO.context_cancel(cancelled)
+  assert BroadcastLatchDependency.wait(other,cancelled,1000)==-1
+  let _=BroadcastLatchDependency.close(other);let _=BoundedIO.context_close(cancelled);let _=BoundedIO.context_close(ctx)
+ }
+}

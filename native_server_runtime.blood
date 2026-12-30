@@ -1,0 +1,70 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Native implementation for the existing ServerEngine seam.
+// The dependency bridge rejects engines outside an isolated namespace.
+namespace bloodcat
+pub struct NativeServerPlan {pub node:NodePrivate,pub psk:PresharedKey,pub hybrid:bool,pub derp_json:str,pub region_id:i64,pub udp_idle_ns:i64}
+priv struct NativeServerState {priv handle:u64,priv plan:Option<NativeServerPlan>,priv error:str}
+pub struct NativeServerOwner {priv state:std.sync.Mutex<NativeServerState>,pub derp_queue:u64,pub flow_queue:u64}
+pub fn NativeServerOwner.new(derp:u64,flow:u64)->NativeServerOwner{
+ NativeServerOwner {state:std.sync.Mutex.new(NativeServerState {handle:0,plan:.None,error:""}),derp_queue:derp,flow_queue:flow}
+}
+pub fn NativeServerOwner.error(o:NativeServerOwner)->str{o.state.with(|mut s:NativeServerState|->str{s.error.clone()})}
+pub fn NativeServerOwner.handle(o:NativeServerOwner)->u64{o.state.with(|mut s:NativeServerState|->u64{s.handle})}
+pub fn NativeServerOwner.plan(o:NativeServerOwner)->Option<NativeServerPlan>{
+ o.state.with(|mut s:NativeServerState|->Option<NativeServerPlan>{
+  if s.plan is .Some(p){.Some(NativeServerPlan {node:p.node.clone(),psk:p.psk.clone(),hybrid:p.hybrid,derp_json:p.derp_json.clone(),region_id:p.region_id,udp_idle_ns:p.udp_idle_ns})}else{.None}
+ })
+}
+pub fn NativeServerOwner.dispose(move o:NativeServerOwner){let _=std.sync.Mutex.into_inner(move o.state)}
+priv fn NativeServerOwner.fail(o:NativeServerOwner,err:str){o.state.with(|mut s:NativeServerState|{if s.error==""{s.error=err.clone()};()})}
+pub layer ServerEngine.NativeIsolated(owner:NativeServerOwner):ServerEngine needs {SystemDependency,IdentityDependency,EngineConfigDependency,EngineLifecycleDependency,NetworkMapDependency,EngineTransportDependency,PeerCallbacksDependency,DERPQueueDependency,FlowQueueDependency,CborBridge,CryptoDependency,EngineEndpointStatusDependency}{
+ fn initialize(plan:ServerStartPlan)->EngineAllocation{
+  let .Some(k)=plan.key.public() else{return .Invalid {error:"public key"}}
+  let reg=std.json.decode<std.json.Value>(plan.region_json)??.Null
+  let rid=w_int(reg,"RegionID");if rid<=0{return .Invalid {error:"invalid region"}}
+  let regions=std.json.object();regions.push("$rid",reg);let dm=std.json.object();dm.push("Regions",regions.finish())
+  let native=NativeServerPlan {node:plan.key.clone(),psk:plan.psk.clone(),hybrid:plan.hybrid,derp_json:std.json.encode(dm.finish()),region_id:rid,udp_idle_ns:plan.udp_idle_ns}
+  let .Ready {handle}=system_prepare_static() else{return .Invalid {error:"system initialization failed"}}
+  if !prepare_engine_config(handle,plan.key,true)||DERPQueueDependency.bind(handle,owner.derp_queue)!=0{isolated_engine_close(handle);return .Invalid {error:"engine configuration failed"}}
+  owner.state.with(|mut s:NativeServerState|{s.handle=handle;s.plan=.Some(move native);s.error="";()})
+  let prefix=ula_text(k);.Ready {handle:handle,addr:prefix[0..prefix.len()-4].clone()}
+ }
+ fn create_engine(handle:u64)->str{if EngineLifecycleDependency.step(handle,1,1)==0{""}else{"isolated engine create failed"}}
+ fn new_netstack(handle:u64)->str{if EngineLifecycleDependency.step(handle,2,5000000000)==0{""}else{"netstack create failed"}}
+ fn configure_netstack(handle:u64){
+  if EngineLifecycleDependency.step(handle,3,3)!=0{owner.fail("netstack configuration failed");return}
+  if owner.flow_queue!=0&&FlowQueueDependency.bind(handle,owner.flow_queue)!=0{owner.fail("flow queue bind failed")}
+ }
+ fn start_tun(handle:u64){if owner.error()==""&&EngineLifecycleDependency.step(handle,4,0)!=0{owner.fail("TUN startup failed")}}
+ fn install_filter(handle:u64,plan:FilterPlan){
+  if owner.error()!=""{return}
+  let raw=wire_request(filter_plan_json(plan,""))
+  if EngineTransportDependency.filter_set(handle,raw.view_of(),raw.len())!=0{owner.fail("native filter install failed")}
+ }
+ fn start_backend(handle:u64)->str{
+  let error=owner.error();if error!=""{return error}
+  let .Some(p)=owner.plan() else{return "missing prepared plan"}
+  let .Some(k)=p.node.public() else{return "public key"}
+  let .Some(d)=disco_public_for_node(p.node) else{return "disco key"}
+  if EngineLifecycleDependency.step(handle,5,0)!=0{return "start netstack"}
+  if !isolated_transport_private(handle,p.node,wire_request(p.derp_json)){return "transport"}
+  let plan=backend_start_plan(k,d,.None,d,p.region_id)
+  if !peer_callbacks_publish(handle,plan.map,p.psk,p.hybrid,.None,true){return "map callbacks"}
+  let o=std.json.object();o.push("WG",prefixes_json(plan.wg_addresses));o.push("Router",prefixes_json(plan.router_local))
+  let conf=wire_request(std.json.encode(o.finish()))
+  if EngineTransportDependency.reconfig(handle,conf.view_of(),conf.len())!=0{return "reconfig"}
+  ""
+ }
+ fn tailcat_addr(handle:u64)->Option<str>{if handle!=owner.handle(){.None}else{owner.tailcat_addr()}}
+ fn status(handle:u64)->std.json.Value{engine_status_json(handle)}
+ fn close(handle:u64){
+  if owner.flow_queue!=0{let _=FlowQueueDependency.close(owner.flow_queue)}
+  let _=DERPQueueDependency.close(owner.derp_queue)
+  isolated_engine_close(handle)
+ }
+}
+
+
+
+
+

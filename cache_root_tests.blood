@@ -1,0 +1,13 @@
+namespace bloodcat
+test "Cache root selection follows upstream Windows, Unix, Darwin and Plan9 paths"{
+ let .Ok {path:w}=user_cache_root_for("windows","C:\\Cache","/ignored","/ignored","") else{assert false;return};assert w=="C:\\Cache"
+ let .Invalid {error:e}=user_cache_root_for("windows","","/ignored","","") else{assert false;return};assert e=="%LocalAppData% is not defined"
+ let .Ok {path:u}=user_cache_root_for("unix","","/home/me","/some/cache","") else{assert false;return};assert u=="/some/cache"
+ let .Ok {path:h}=user_cache_root_for("unix","","/home/me","","") else{assert false;return};assert h=="/home/me/.cache"
+ assert user_cache_root_for("unix","","/home/me","relative","") is .Invalid
+ assert user_cache_root_for("unix","","","","") is .Invalid
+ let .Ok {path:m}=user_cache_root_for("darwin","","/home/me","/ignored","") else{assert false;return};assert m=="/home/me/Library/Caches"
+ assert user_cache_root_for("ios","","","","") is .Invalid
+ let .Ok {path:p}=user_cache_root_for("plan9","","","","/usr/me") else{assert false;return};assert p=="/usr/me/lib/cache"
+ assert user_cache_root_for("plan9","","","","") is .Invalid
+}

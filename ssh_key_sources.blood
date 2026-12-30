@@ -1,0 +1,88 @@
+// Copyright (c) Tailscale Inc & contributors
+// SPDX-License-Identifier: BSD-3-Clause
+// Port of cmd/tailcat/ssh_authorized_keys.go. IO dependency is bounded;
+// all source precedence, validation and errors remain in Blood.
+namespace bloodcat
+shareable extern service BoundedIO {
+ fn context_new()->u64="bc_io_context_new";
+ fn context_timeout(parent:u64,ms:u64)->u64="bc_io_context_timeout";
+ fn rand_intn(n:u64)->u64="bc_rand_intn";
+ fn context_cancel(h:u64)->i32="bc_io_context_cancel";
+ fn context_close(h:u64)->i32="bc_io_context_close";
+ fn read(@ptr input:[u8],n:u64,@ptr mut out:[u8],cap:u64)->i64="bc_read_limited";
+ fn get_http(@ptr input:[u8],n:u64,@ptr mut out:[u8],cap:u64)->i64="bc_http_get_limited";
+}
+pub enum KeySourceResult {Ok {texts:Vec<str>},Invalid {error:str}}
+priv fn github_alnum(c:u8)->bool{(c>=48&&c<=57)||(c>=65&&c<=90)||(c>=97&&c<=122)}
+pub fn github_username_valid(s:str)->bool{
+ if s.len()==0||s.len()>39{return false}
+ if !github_alnum(s.byte(0))||!github_alnum(s.byte(s.len()-1)){return false}
+ for i in 0..s.len(){let c=s.byte(i);if !(github_alnum(c)||c==45){return false}}
+ true
+}
+pub fn looks_like_ssh_public_key(s:str)->bool{
+ let v=ssh_trim_space(s);v.starts_with("ssh-")||v.starts_with("ecdsa-")||v.starts_with("sk-")
+}
+priv fn key_io(ctx:u64,path:str,url:str,fetch:bool)->std.json.Value needs {BoundedIO}{
+ let obj=std.json.object();obj.push("Path",.Str {value:path.clone()});obj.push("URL",.Str {value:url.clone()});obj.push("UserAgent",.Str {value:"tailcat"});obj.push("Limit",w_json_int(1048576));obj.push("TimeoutMS",w_json_int(10000));obj.push("Context",w_json_int(ctx.to_i64()))
+ let raw=std.json.encode(obj.finish());let req=wire_request(raw)
+ let out:Vec<u8>=Vec.filled(8388608,0u8)
+ let n=if fetch{BoundedIO.get_http(req.view_of(),req.len(),mut out.view_of_mut(),8388608)}else{BoundedIO.read(req.view_of(),req.len(),mut out.view_of_mut(),8388608)}
+ if n<0{return .Null}
+ let text=std.text.from_utf8(out.slice(0,n.to_u64()))??"null"
+ std.json.decode<std.json.Value>(text)??.Null
+}
+priv fn key_file_error(v:std.json.Value)->str{
+ if v is .Null{return "file dependency error"}
+ if w_bool(v,"TooLarge"){return "file is larger than 1048576 bytes"}
+ w_text(v,"Error")
+}
+priv fn key_http_error(v:std.json.Value)->str{
+ if v is .Null{return "fetching GitHub keys: dependency error"}
+ let err=w_text(v,"Error");let stage=w_text(v,"Stage")
+ if err!=""{if stage=="request"{return err};if stage=="read"{return "reading GitHub keys: $err"};return "fetching GitHub keys: $err"}
+ if w_int(v,"Status")!=200{return "fetching GitHub keys: ${w_text(v,"HTTPStatus")}"}
+ if w_bool(v,"TooLarge"){return "GitHub key list is larger than 1048576 bytes"}
+ ""
+}
+pub fn load_ssh_authorized_keys_context(ctx:u64,base:str,sources:str)->KeySourceResult needs {BoundedIO,SSHKeyDependency}{
+ let texts:Vec<str>=[];let items=std.text.split(sources,",")
+ for i in 0..items.len(){
+  let s=ssh_trim_space(items.get(i)??"");let ix=i+1
+  if s==""{return .Invalid {error:"source $ix is empty"}}
+  let text:str=""
+  if s.ends_with("@github"){
+   let user=s[0..s.len()-7].clone()
+   if !github_username_valid(user){return .Invalid {error:"source $ix: invalid GitHub username ${std.json.encode(user)}"}}
+   let response=key_io(ctx,"","$base${user}.keys",true);let err=key_http_error(response)
+   if err!=""{return .Invalid {error:"source $ix ($s): $err"}}
+   text=w_text(response,"Text")
+  }else{
+   let response=key_io(ctx,s,"",false);let err=key_file_error(response)
+   if err==""{text=w_text(response,"Text")}else{
+    if validate_ssh_authorized_keys([s.clone()]) is .Some(validation){
+     if looks_like_ssh_public_key(s){return .Invalid {error:"source $ix: invalid SSH public key: $validation"}}
+     return .Invalid {error:"source $ix: reading ${std.json.encode(s)}: $err"}
+    }else{text=s.clone()}
+   }
+  }
+  if validate_ssh_authorized_keys([text.clone()]) is .Some(err){return .Invalid {error:"source $ix ($s): $err"}}
+  texts.push(text)
+ }
+ if validate_ssh_authorized_keys(texts) is .Some(err){return .Invalid {error:err}}
+ .Ok {texts:move texts}
+}
+pub fn load_ssh_authorized_keys_from(base:str,sources:str)->KeySourceResult needs {BoundedIO,SSHKeyDependency}{load_ssh_authorized_keys_context(0,base,sources)}
+pub fn load_ssh_authorized_keys(sources:str)->KeySourceResult needs {BoundedIO,SSHKeyDependency}{
+ load_ssh_authorized_keys_from("https://github.com/",sources)
+}
+// Tests always supply a loopback mock base; never fetch public GitHub.
+pub fn ssh_sources_case(v:std.json.Value)->str needs {BoundedIO,SSHKeyDependency}{
+ let base=w_text(v,"base");if !base.starts_with("http://127.0.0.1:"){return "null"}
+ let o=std.json.object()
+ let ctx=if w_bool(v,"cancel"){let h=BoundedIO.context_new();let _=BoundedIO.context_cancel(h);h}else{0};let result=load_ssh_authorized_keys_context(ctx,base,w_text(v,"sources"));if ctx!=0{let _=BoundedIO.context_close(ctx)}
+ match result{.Ok {texts}=>o.push("texts",std.json.decode<std.json.Value>(std.json.encode(texts))??.Null),.Invalid {error}=>o.push("error",.Str {value:error})}
+ std.json.encode(o.finish())
+}
+
+

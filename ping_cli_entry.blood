@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// CLI ping entry point for the existing guarded local engine.
+namespace bloodcat
+pub struct PingCLIConfig{pub address:str,pub derp_url:str,pub key_name:str,pub timeout_ms:u64,pub until_direct:bool}
+pub enum PingCLIParse{Ready{config:PingCLIConfig},Invalid{error:str}}
+pub fn is_ping_cli(args:Vec<str>)->bool{for a in args{if a=="ping"{return true}};false}
+pub fn parse_ping_cli(args:Vec<str>)->PingCLIParse needs {NetParseDependency}{
+ let seen=false;let until=false;let url="";let key="";let timeout=10000u64;let addresses:Vec<str>=[];let next="";let positional=false
+ for arg in args{
+  if next!=""{if next=="key"{key=arg.clone()}else if next=="url"{url=arg.clone()}else{let v=net_parse("duration","",arg,"","");let ns=w_int(v,"ns");if w_text(v,"error")!=""||ns<=0{return .Invalid{error:"invalid ping timeout"}};timeout=(ns.to_u64()+999999)/1000000};next="";continue}
+  if arg=="ping"&&!seen{seen=true;continue};if arg=="--"{positional=true;continue}
+  if !positional{
+   if arg=="--key"{next="key";continue};if arg.starts_with("--key="){key=arg[6..arg.len()].clone();continue}
+   if arg=="--derpmap-url"{next="url";continue};if arg.starts_with("--derpmap-url="){url=arg[14..arg.len()].clone();continue}
+   if arg=="--verbose"||arg=="--verbose=true"||arg=="--verbose=false"{continue}
+   if arg=="--until-direct"||arg=="--until-direct=true"{until=true;continue};if arg=="--until-direct=false"{until=false;continue}
+   if arg=="--timeout"{next="timeout";continue}
+   if arg.starts_with("--timeout="){let v=net_parse("duration","",arg[10..arg.len()],"","");let ns=w_int(v,"ns");if w_text(v,"error")!=""||ns<=0{return .Invalid{error:"invalid ping timeout"}};timeout=(ns.to_u64()+999999)/1000000;continue}
+   if arg.starts_with("-"){return .Invalid{error:"unsupported ping argument $arg"}}
+  }
+  if !seen{return .Invalid{error:"ping requires one <tc-addr> argument"}};addresses.push(arg.clone())
+ }
+ if !seen||addresses.len()!=1||next!=""{return .Invalid{error:"ping requires one <tc-addr> argument"}}
+ .Ready{config:PingCLIConfig{address:(addresses.get(0)??"").clone(),derp_url:url.clone(),key_name:key,timeout_ms:timeout,until_direct:until}}
+}
+
+pub fn execute_ping_cli(args:Vec<str>)->str needs {std.sys.Stdio,IdentityDependency,CryptoDependency,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,EngineTransportDependency,DERPQueueDependency,BroadcastLatchDependency,CborBridge,HTTPBytesDependency,DerpJSONDependency,BoundedIO,NetcheckDependency,PeerCallbacksDependency,NetworkMapDependency,TimerDependency,ContextStatusDependency,EngineEndpointStatusDependency,DiscoSealDependency,NetParseDependency,std.tasks.Tasks,EngineDiscoDependency,EngineDrainDependency,KeyFixtureIO}{
+ let parsed=parse_ping_cli(args)
+ if parsed is .Invalid{error}{return error.clone()}
+ let .Ready{config}=parsed else{return "invalid ping arguments"}
+ let cache=DerpCache.new()
+ let result=ping_cli_cache(config,cache)
+ DerpCache.close(move cache);result
+}
+priv fn ping_cli_cache(config:PingCLIConfig,cache:DerpCache)->str needs {std.sys.Stdio,IdentityDependency,CryptoDependency,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,EngineTransportDependency,DERPQueueDependency,BroadcastLatchDependency,CborBridge,HTTPBytesDependency,DerpJSONDependency,BoundedIO,NetcheckDependency,PeerCallbacksDependency,NetworkMapDependency,TimerDependency,ContextStatusDependency,EngineEndpointStatusDependency,DiscoSealDependency,NetParseDependency,std.tasks.Tasks,EngineDiscoDependency,EngineDrainDependency,KeyFixtureIO}{
+ provide {DerpStore.Runtime(cache),ClientSessionRunner.PingCLI(config.until_direct,config.timeout_ms)}{
+  let desired=forward_client_key(ForwardConfig{address:config.address.clone(),derp_url:config.derp_url.clone(),key:config.key_name.clone(),verbose:false,mappings:[],open_browser:false});if desired is .Invalid{error}{return error.clone()};let .Ready{key}=desired else{return "invalid key"};let c=NativeClientRuntime.new(NativeClientConfig{server:config.address.clone(),configured_key:.Some(key),derp_url:config.derp_url.clone(),provided_map:.None})
+  let ctx=BoundedIO.context_timeout(0,config.timeout_ms)
+  if ctx==0{NativeClientRuntime.dispose(move c);return "invalid ping timeout"}
+  let result=c.run_session(ctx)
+  NativeClientRuntime.dispose(move c);let _=BoundedIO.context_close(ctx)
+  result
+ }
+}
+test "Ping CLI original one argument, timeout and global flags"{
+ provide {NetParseDependency}{
+  let r=parse_ping_cli(["--key=new","--derpmap-url=http://127.0.0.1:1234","ping","--until-direct","--timeout=30s","tcabc"])
+  if r is .Ready{config}{assert config.address=="tcabc";assert config.key_name=="new";assert config.derp_url=="http://127.0.0.1:1234";assert config.timeout_ms==30000;assert config.until_direct}else{assert false}
+  assert parse_ping_cli(["ping"]) is .Invalid{..}
+  assert parse_ping_cli(["ping","tc1","tc2"]) is .Invalid{..}
+ }
+}

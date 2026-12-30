@@ -1,0 +1,40 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Address classification before DNS, with explicit address disclosure prevention.
+namespace bloodcat
+pub enum CLIAddress{Address{value:str},DNS{value:str},Invalid{error:str}}
+priv fn ascii_hostname(c:u8)->bool{(c>=65u8&&c<=90u8)||(c>=97u8&&c<=122u8)||(c>=48u8&&c<=57u8)||c==45u8}
+pub fn validate_cli_dns_name(name:str)->str needs {NetParseDependency}{
+ if name==""{return "name is empty"};if name.len()>253{return "name is longer than 253 bytes"}
+ for label in std.text.split(name,"."){
+  if label==""{return "name contains an empty label"};if label.len()>63{return "name contains a label longer than 63 bytes"};if label.starts_with("-")||label.ends_with("-"){return "name contains a label beginning or ending with a hyphen"}
+  for i in 0..label.len(){let c=label.byte(i);if !ascii_hostname(c){let q=w_text(net_parse("quote_byte","","${c.to_u64()}","",""),"quote");return "name contains invalid character $q"}}
+ }
+ ""
+}
+pub fn classify_cli_address(arg:str)->CLIAddress needs {CborBridge,NetParseDependency}{
+ if parse_addr(arg) is .Ok{..}{return .Address{value:arg.clone()}}
+ let q=w_text(net_parse("quote","",arg,"",""),"quote")
+ if !arg.contains("."){return .Invalid{error:"argument $q is neither a valid tailcat address nor a DNS name"}}
+ let name=if arg.ends_with("."){arg[0..arg.len()-1].clone()}else{arg.clone()}
+ for label in std.text.split(name,"."){if parse_addr(label) is .Ok{..}{return .Invalid{error:"argument contains a valid tailcat address as a DNS label; refusing DNS lookup"}}}
+ let err=validate_cli_dns_name(name);if err!=""{return .Invalid{error:"invalid DNS name $q: $err"}};.DNS{value:arg.clone()}
+}
+pub fn cli_address_case(v:std.json.Value)->str needs {CborBridge,NetParseDependency}{
+ let o=std.json.object();let r=classify_cli_address(w_text(v,"arg"));let addr="";let dns="";let error=""
+ if r is .Address{value}{addr=value.clone()}else if r is .DNS{value}{dns=value.clone()}else if r is .Invalid{error:e}{error=e.clone()};o.push("addr",.Str{value:addr});o.push("dns",.Str{value:dns});o.push("error",.Str{value:error});std.json.encode(o.finish())
+}
+test "Original ten address and DNS classifier cases including no disclosure"{
+ provide {CborBridge,NetParseDependency}{
+  let a="tcomFwWCAAAQIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAH2FpCg";assert classify_cli_address(a) is .Address{..};assert classify_cli_address("server.example.com") is .DNS{..};assert classify_cli_address("server.example.com.") is .DNS{..};assert classify_cli_address("tc-server.example.com") is .DNS{..}
+  for v in ["$a.","prefix.$a.example","server_name.example","server..example","not-an-address"]{assert classify_cli_address(v) is .Invalid{..}}
+  let long="";for i in 0..64{long="${long}a"};assert classify_cli_address("$long.example") is .Invalid{..}
+ }
+}
+shareable extern service CLITXTDependency{fn lookup(@ptr in:[u8],n:u64,@ptr mut out:[u8],cap:u64)->i64="bc_cli_lookup_txt";}
+pub fn choose_cli_txt(name:str,records:Vec<str>)->CLIAddress needs {NetParseDependency}{
+ for txt in records{if txt.starts_with("tailcat="){return .Address{value:std.text.trim(txt[8..txt.len()])}}};let q=w_text(net_parse("quote","",name,"",""),"quote");.Invalid{error:"no \"tailcat=\" TXT record found for $q"}
+}
+pub fn resolve_cli_address(arg:str)->CLIAddress needs {CborBridge,NetParseDependency,CLITXTDependency}{
+ let r=classify_cli_address(arg);if r is .Address{value}{return .Address{value:value.clone()}};if r is .Invalid{error}{return .Invalid{error:error.clone()}};let .DNS{value}=r else{return .Invalid{error:"invalid address"}};let raw=wire_request(value);let out:Vec<u8>=Vec.filled(1048576,0u8);let n=CLITXTDependency.lookup(raw.view_of(),raw.len(),mut out.view_of_mut(),1048576);if n<=0{return .Invalid{error:"isolated TXT lookup required"}};let b:Vec<u8>=[];for i in 0..n.to_u64(){b.push(out.get(i)??0)};let v=std.json.decode<std.json.Value>(std.text.from_utf8(b)??"null")??.Null;let e=w_text(v,"error");if e!=""{let q=w_text(net_parse("quote","",value,"",""),"quote");return .Invalid{error:"looking up TXT record for $q: $e"}};let rows:Vec<str>=[];if (v.get("records")??.Null) is .List{items}{for i in 0..items.len(){rows.push(items.get(i).as_str()??"")}};choose_cli_txt(value,rows)
+}
+test "Address TXT record selection preserves first prefix and trims space"{provide {NetParseDependency}{let .Address{value}=choose_cli_txt("example.org",["other=foo","tailcat=  tcFIRST ","tailcat=tcSECOND"]) else{assert false;return};assert value=="tcFIRST";assert choose_cli_txt("example.org",["tailcat:x"]) is .Invalid{..}}}

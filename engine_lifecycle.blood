@@ -1,0 +1,38 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Blood owns lifecycle order for an actual pinned engine. The dependency guard
+// permits this test path only in a separate Linux loopback-only namespace.
+namespace bloodcat
+extern service EngineLifecycleDependency{
+ fn step(h:u64,stage:u32,arg:i64)->i32="bc_engine_step";
+ fn client_deny_inbound(h:u64)->i32="bc_engine_client_deny_inbound";
+}
+pub fn isolated_engine_start(h:u64,node:NodePrivate,server:bool)->str needs {IdentityDependency,EngineConfigDependency,EngineLifecycleDependency,NetworkMapDependency}{
+ if !prepare_engine_config(h,node,server){return "configure"}
+ if EngineLifecycleDependency.step(h,1,1)!=0{return "engine"}
+ if EngineLifecycleDependency.step(h,2,5000000000)!=0{return "netstack"}
+ if EngineLifecycleDependency.step(h,3,3)!=0{return "configure netstack"}
+ if EngineLifecycleDependency.step(h,4,0)!=0{return "tun"}
+ if EngineLifecycleDependency.step(h,5,0)!=0{return "start netstack"}
+ if EngineLifecycleDependency.step(h,8,0)!=0{return "verify engine"}
+ let .Some(k)=node.public() else{return "node public"}
+ let .Some(d)=disco_public_for_node(node) else{return "disco public"}
+ // Fixture has no private key/DERP map configured on the transport and no
+ // live peer connections. Apply a typed map to the actual dependency sink.
+ if !native_network_map_set(h,server_network_map(k,d,1,[])){return "map value"}
+ if EngineLifecycleDependency.step(h,7,1)!=0{return "map sink"}
+ ""
+}
+pub fn isolated_engine_close(h:u64) needs {EngineLifecycleDependency,SystemDependency}{
+ let _=EngineLifecycleDependency.step(h,6,0)
+ system_close(h)
+}
+pub fn isolated_engine_case(v:std.json.Value)->str needs {IdentityDependency,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,NetworkMapDependency}{
+ let .Some(node)=NodePrivate.from_raw32(disco_json_bytes(v.get("key")??.Null)) else{return "null"}
+ let .Ready {handle}=system_prepare_static() else{return "null"}
+ let error=isolated_engine_start(handle,node,w_bool(v,"server"))
+ isolated_engine_close(handle)
+ let o=std.json.object();o.push("error",.Str {value:error.clone()});o.push("closed",.Bool {value:SystemDependency.step(handle,10)== -1})
+ std.json.encode(o.finish())
+}
+
+

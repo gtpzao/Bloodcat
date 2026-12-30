@@ -1,0 +1,78 @@
+// SPDX-License-Identifier: BSD-3-Clause
+namespace bloodcat
+pub struct SSHPlatformCommand{pub argv:Vec<str>,pub dir:str,pub env:Vec<str>}
+pub fn ssh_unix_default_path(uid:str)->str{if uid=="0"{"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"}else{"/usr/local/bin:/usr/bin:/bin"}}
+pub fn ssh_unix_login_shell(darwin:bool,dscl_output:str,environment_shell:str)->str{if darwin&&dscl_output.starts_with("UserShell: "){return std.text.trim(dscl_output[11..dscl_output.len()])};if environment_shell!=""{environment_shell.clone()}else{"/bin/sh"}}
+pub fn ssh_unix_command(shell:str,uid:str,user:str,home:str,raw:str)->SSHPlatformCommand{let argv:Vec<str>=[shell.clone(),if raw==""{"-l"}else{"-c"}];if raw!=""{argv.push(raw.clone())};SSHPlatformCommand{argv:argv,dir:home.clone(),env:["SHELL=$shell","USER=$user","HOME=$home","PATH=${ssh_unix_default_path(uid)}"]}}
+pub fn ssh_windows_basename(path:str)->str{let i=path.len();while i>0&&path.byte(i-1)!=47u8&&path.byte(i-1)!=92u8{i-=1};std.text.lower(path[i..path.len()])}
+pub fn ssh_windows_shell(registry_value:str,registry_found:str,pwsh_found:str,programfiles_found:str,powershell_found:str,systemroot:str)->str{let name=ssh_windows_basename(registry_value);if (name=="pwsh.exe"||name=="powershell.exe")&&registry_found!=""{return registry_found.clone()};for candidate in [pwsh_found.clone(),programfiles_found.clone(),powershell_found.clone()]{if candidate!=""{return candidate.clone()}};"$systemroot\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"}
+pub fn ssh_windows_command(shell:str,home:str,raw:str,parent_env:Vec<str>)->SSHPlatformCommand{let argv:Vec<str>=[shell.clone(),if raw==""{"-NoLogo"}else{"-Command"}];if raw!=""{argv.push(raw.clone())};SSHPlatformCommand{argv:argv,dir:home.clone(),env:parent_env.clone()}}
+pub fn ssh_pty_environment(env:Vec<str>,term:str)->Vec<str>{let out=env.clone();if term!=""{out.push("TERM=$term")};out}
+test "SSH platform command policy preserves login shell and Windows environment"{let u=ssh_unix_command("/bin/bash","0","root","/root","");assert u.argv==["/bin/bash","-l"]&&u.env.contains("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");assert ssh_unix_login_shell(true,"UserShell: /bin/zsh\n","/bin/bash")=="/bin/zsh";assert ssh_unix_login_shell(false,"","/bin/bash")=="/bin/bash";assert ssh_unix_login_shell(false,"","")=="/bin/sh";let w=ssh_windows_command("pwsh.exe","C:\\fixture","synthetic",["SystemRoot=C:\\Windows"]);assert w.argv==["pwsh.exe","-Command","synthetic"]&&w.env==["SystemRoot=C:\\Windows"];assert ssh_windows_shell("C:\\bad.exe","bad","pwsh.exe","","","C:\\Windows")=="pwsh.exe";assert ssh_windows_shell("C:\\PowerShell.EXE","p","q","","","C:\\Windows")=="p";assert ssh_pty_environment(["LANG=C"],"xterm")==["LANG=C","TERM=xterm"]}
+
+pub fn ssh_pty_opcode(op:u8)->Option<str>{
+ if op==1u8{return .Some("intr")}
+ if op==2u8{return .Some("quit")}
+ if op==3u8{return .Some("erase")}
+ if op==4u8{return .Some("kill")}
+ if op==5u8{return .Some("eof")}
+ if op==6u8{return .Some("eol")}
+ if op==7u8{return .Some("eol2")}
+ if op==8u8{return .Some("start")}
+ if op==9u8{return .Some("stop")}
+ if op==10u8{return .Some("susp")}
+ if op==11u8{return .Some("dsusp")}
+ if op==12u8{return .Some("rprnt")}
+ if op==13u8{return .Some("werase")}
+ if op==14u8{return .Some("lnext")}
+ if op==15u8{return .Some("flush")}
+ if op==16u8{return .Some("swtch")}
+ if op==17u8{return .Some("status")}
+ if op==18u8{return .Some("discard")}
+ if op==30u8{return .Some("ignpar")}
+ if op==31u8{return .Some("parmrk")}
+ if op==32u8{return .Some("inpck")}
+ if op==33u8{return .Some("istrip")}
+ if op==34u8{return .Some("inlcr")}
+ if op==35u8{return .Some("igncr")}
+ if op==36u8{return .Some("icrnl")}
+ if op==37u8{return .Some("iuclc")}
+ if op==38u8{return .Some("ixon")}
+ if op==39u8{return .Some("ixany")}
+ if op==40u8{return .Some("ixoff")}
+ if op==41u8{return .Some("imaxbel")}
+ if op==42u8{return .Some("iutf8")}
+ if op==50u8{return .Some("isig")}
+ if op==51u8{return .Some("icanon")}
+ if op==52u8{return .Some("xcase")}
+ if op==53u8{return .Some("echo")}
+ if op==54u8{return .Some("echoe")}
+ if op==55u8{return .Some("echok")}
+ if op==56u8{return .Some("echonl")}
+ if op==57u8{return .Some("noflsh")}
+ if op==58u8{return .Some("tostop")}
+ if op==59u8{return .Some("iexten")}
+ if op==60u8{return .Some("echoctl")}
+ if op==61u8{return .Some("echoke")}
+ if op==62u8{return .Some("pendin")}
+ if op==70u8{return .Some("opost")}
+ if op==71u8{return .Some("olcuc")}
+ if op==72u8{return .Some("onlcr")}
+ if op==73u8{return .Some("ocrnl")}
+ if op==74u8{return .Some("onocr")}
+ if op==75u8{return .Some("onlret")}
+ if op==90u8{return .Some("cs7")}
+ if op==91u8{return .Some("cs8")}
+ if op==92u8{return .Some("parenb")}
+ if op==93u8{return .Some("parodd")}
+ if op==128u8{return .Some("tty_op_ispeed")}
+ if op==129u8{return .Some("tty_op_ospeed")}
+ .None
+}
+
+shareable extern service SSHPlatformDependency{fn info(@ptr mut out:[u8],cap:u64)->i64="bc_ssh_shell_info";fn fixture_info(@ptr mut out:[u8],cap:u64)->i64="bc_ssh_platform_fixture_info";}
+pub fn ssh_platform_context()->std.json.Value needs {SSHPlatformDependency}{let out:Vec<u8>=Vec.filled(65536,0u8);let n=SSHPlatformDependency.info(mut out.view_of_mut(),65536);if n<=0{return .Null};let b:Vec<u8>=[];for i in 0..n.to_u64(){b.push(out.get(i)??0)};std.json.decode<std.json.Value>(std.text.from_utf8(b)??"null")??.Null}
+pub enum SSHPlatformPlan{Ready{command:SSHPlatformCommand,inherit:bool},Invalid{error:str}}
+pub fn ssh_platform_shell_plan(raw:str,env:Vec<str>)->SSHPlatformPlan needs {SSHPlatformDependency}{let info=ssh_platform_context();if info is .Null{return .Invalid{error:"isolated shell fixture home required"}};let w=w_bool(info,"Windows");let home=w_text(info,"Home");let command=if w{let shell=ssh_windows_shell(w_text(info,"Registry"),w_text(info,"RegistryFound"),w_text(info,"PwshFound"),w_text(info,"ProgramFilesFound"),w_text(info,"PowerShellFound"),w_text(info,"SystemRoot"));ssh_windows_command(shell,home,raw,[])}else{let shell=ssh_unix_login_shell(w_bool(info,"Darwin"),w_text(info,"DSCL"),w_text(info,"EnvironmentShell"));ssh_unix_command(shell,w_text(info,"UID"),w_text(info,"User"),home,raw)};for kv in env{command.env.push(kv.clone())};.Ready{command:command,inherit:w}}
+
+pub fn ssh_platform_windows_fixture()->str needs {SSHPlatformDependency,ArgvContextDependency}{let out:Vec<u8>=Vec.filled(65536,0u8);let n=SSHPlatformDependency.fixture_info(mut out.view_of_mut(),65536);if n<=0{return "false"};let b:Vec<u8>=[];for i in 0..n.to_u64(){b.push(out.get(i)??0)};let v=std.json.decode<std.json.Value>(std.text.from_utf8(b)??"null")??.Null;let shell=ssh_windows_shell(w_text(v,"Registry"),w_text(v,"RegistryFound"),w_text(v,"PwshFound"),w_text(v,"ProgramFilesFound"),w_text(v,"PowerShellFound"),w_text(v,"SystemRoot"));let raw=wire_request(shell);let name=ssh_windows_basename(shell);if (name=="pwsh.exe"||name=="powershell.exe")&&ArgvContextDependency.regular(raw.view_of(),raw.len())==1{"true"}else{"false"}}

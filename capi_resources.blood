@@ -1,0 +1,53 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Pre-start resource definitions preserve original configuration and key defaults.
+// Creation itself does not start a listener, connect, or fetch any external map.
+namespace bloodcat
+pub enum CapiClientDefinition{Ready{config:NativeClientConfig},Invalid{error:str}}
+pub struct CapiServerDefinition{pub config:ServerStartConfig,pub allowed:Vec<NodePublic>}
+pub enum CapiServerDefinitionResult{Ready{definition:CapiServerDefinition},Invalid{error:str}}
+priv fn capi_create_key(text:str)->Option<NodePrivate> needs {IdentityDependency}{if text==""{new_node_private()}else{node_private_parse(text)}}
+pub fn capi_define_client(raw:str)->CapiClientDefinition needs {NetParseDependency,CborBridge,CryptoDependency,IdentityDependency}{
+ let d=capi_decode_config(raw,"client");if d.error!=""{return .Invalid{error:d.error.clone()}}
+ let v=d.data;let error=capi_validate_value(v,"client");if error!=""{return .Invalid{error:error}}
+ let .Some(k)=capi_create_key(w_text(v,"key")) else{return .Invalid{error:"key generation failed"}}
+ .Ready{config:NativeClientConfig{server:w_text(v,"address"),configured_key:.Some(k),derp_url:w_text(v,"derp_map_url"),provided_map:.None}}
+}
+pub fn capi_define_server(raw:str)->CapiServerDefinitionResult needs {NetParseDependency,CborBridge,CryptoDependency,IdentityDependency,DerpJSONDependency}{
+ let d=capi_decode_config(raw,"server");if d.error!=""{return .Invalid{error:d.error.clone()}}
+ let v=d.data;let error=capi_validate_value(v,"server");if error!=""{return .Invalid{error:error}}
+ let .Some(k)=capi_create_key(w_text(v,"key")) else{return .Invalid{error:"key generation failed"}}
+ let psk_text=w_text(v,"preshared_key");let p=if psk_text==""{new_preshared_key()}else{PresharedKey.from_text(psk_text)}
+ let .Some(psk)=p else{return .Invalid{error:"pre-shared key generation failed"}}
+ let region_value=v.get("region")??.Null;let json:Option<str>=if region_value.is_null(){.None}else{canonical_derp_region(std.json.encode(region_value))}
+ if !region_value.is_null()&&json is .None{return .Invalid{error:"invalid argument: invalid configuration"}}
+ let allowed:Vec<NodePublic>=[];if (v.get("allowed_clients")??.Null) is .List{items}{for i in 0..items.len(){if capi_public_key(items.get(i).as_str()??"") is .Some(a){allowed.push(a)}}}
+ let timeout=std.num.parse_f64(std.json.encode(v.get("udp_idle_timeout")??.Null))??0.0
+ .Ready{definition:CapiServerDefinition{config:ServerStartConfig{started:false,udp_idle_ns:(timeout*1000000000.0).to_i64(),key:.Some(k),psk:psk,disable_psk:false,hybrid:false,region_json:json,region_id:w_int(v,"region_id"),derp_url:w_text(v,"derp_map_url")},allowed:allowed}}
+}
+priv fn capi_definition_error(error:str)->str{let o=std.json.object();o.push("code",w_json_int(CAPI_INVALID_ARGUMENT));o.push("error",.Str{value:error.clone()});std.json.encode(o.finish())}
+priv fn capi_key_matches(k:NodePrivate,input:str)->bool{if input==""{true}else{node_private_text(k)==std.text.lower(input)}}
+pub fn capi_resources_case(v:std.json.Value)->str needs {NetParseDependency,CborBridge,CryptoDependency,IdentityDependency,DerpJSONDependency,DERPQueueDependency,EngineLifecycleDependency,SystemDependency,BroadcastLatchDependency}{
+ let raw=w_text(v,"config");let kind=w_text(v,"kind");let d=capi_decode_config(raw,kind);let o=std.json.object()
+ if kind=="client"{
+  let result=capi_define_client(raw);if result is .Invalid{error}{return capi_definition_error(error)}
+  let .Ready{config}=result else{return "null"};let .Some(k)=config.configured_key.clone() else{return "null"}
+  let c=NativeClientRuntime.new(config);let .Some(pubkey)=c.public_key() else{NativeClientRuntime.dispose(move c);return "null"}
+  o.push("code",w_json_int(CAPI_OK));o.push("key_nonzero",.Bool{value:!k.is_zero()});o.push("key_matches",.Bool{value:capi_key_matches(k,w_text(d.data,"key"))});o.push("public_matches",.Bool{value:if k.public() is .Some(want){want.equal(pubkey)}else{false}})
+  o.push("address",.Str{value:config.server.clone()});o.push("derp_map_url",.Str{value:config.derp_url.clone()});o.push("unstarted",.Bool{value:c.handle()==0});NativeClientRuntime.dispose(move c)
+ }else{
+  let result=capi_define_server(raw);if result is .Invalid{error}{return capi_definition_error(error)}
+  let .Ready{definition}=result else{return "null"};let cfg=definition.config;let .Some(k)=cfg.key.clone() else{return "null"}
+  let allow=CapiAllow.new();for a in definition.allowed{let _=allow.add(a.text())}
+  let probes:Vec<bool>=[];if (v.get("probes")??.Null) is .List{items}{for i in 0..items.len(){if capi_public_key(items.get(i).as_str()??"") is .Some(a){probes.push(allow.admits(a))}}};CapiAllow.dispose(move allow)
+  o.push("code",w_json_int(CAPI_OK));o.push("key_nonzero",.Bool{value:!k.is_zero()});o.push("key_matches",.Bool{value:capi_key_matches(k,w_text(d.data,"key"))})
+  o.push("psk_nonzero",.Bool{value:!cfg.psk.is_zero()});let psk_input=w_text(d.data,"preshared_key");o.push("psk_matches",.Bool{value:psk_input==""||cfg.psk.marshal_text()==std.text.lower(psk_input)})
+  o.push("region",if cfg.region_json is .Some(raw_region){std.json.decode<std.json.Value>(raw_region)??.Null}else{.Null});o.push("region_id",w_json_int(cfg.region_id));o.push("derp_map_url",.Str{value:cfg.derp_url.clone()});o.push("udp_idle_ns",w_json_int(cfg.udp_idle_ns));o.push("admitted",std.json.decode<std.json.Value>(std.json.encode(probes))??.Null);o.push("unstarted",.Bool{value:!cfg.started})
+ };std.json.encode(o.finish())
+}
+test "C API valid server config generates nonzero identities and keeps timeout and restrictions"{
+ provide {NetParseDependency,CborBridge,CryptoDependency,IdentityDependency,DerpJSONDependency}{
+  let .Ready{definition}=capi_define_server("{\"region_id\":7,\"udp_idle_timeout\":0.25}") else{assert false;return}
+  assert definition.config.region_id==7&&definition.config.udp_idle_ns==250000000&&!definition.config.started&&!definition.config.psk.is_zero()
+  assert definition.config.key is .Some{..};assert definition.allowed.len()==0
+ }
+}

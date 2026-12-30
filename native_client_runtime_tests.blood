@@ -1,0 +1,26 @@
+namespace bloodcat
+test "Client context status preserves cancellation and deadline"{
+ provide {BoundedIO,ContextStatusDependency,TimerDependency}{
+  let ctx=BoundedIO.context_new();assert ctx!=0&&ContextStatusDependency.status(ctx)==0
+  assert BoundedIO.context_cancel(ctx)==0&&ContextStatusDependency.status(ctx)==1
+  assert BoundedIO.context_close(ctx)==0&&ContextStatusDependency.status(ctx)!=0
+  let child=BoundedIO.context_timeout(0,1);assert child!=0
+  let stop=TimerDependency.now_ns()+1000000000
+  while ContextStatusDependency.status(child)==0&&TimerDependency.now_ns()<stop{}
+  assert ContextStatusDependency.status(child)==2
+  let _=BoundedIO.context_close(child)
+ }
+}
+test "Client effective node key is stable and Close before first use leaves no engine"{
+ provide {IdentityDependency,CryptoDependency,SystemDependency,EngineLifecycleDependency,DERPQueueDependency,BroadcastLatchDependency}{
+  let .Some(node)=NodePrivate.from_raw32(Vec.filled(32,17u8)) else{assert false;return}
+  let cfg=NativeClientConfig {server:"invalid",configured_key:.Some(node.clone()),derp_url:"",provided_map:.None}
+  let c=NativeClientRuntime.new(cfg)
+  assert c.handle()==0&&c.derp_region() is .None
+  let a=c.public_key();let b=c.public_key()
+  if a is .Some(x){if b is .Some(y){assert x.equal(y)}else{assert false}}else{assert false}
+  c.close();assert c.handle()==0&&c.derp_region() is .None
+  NativeClientRuntime.dispose(move c)
+ }
+}
+

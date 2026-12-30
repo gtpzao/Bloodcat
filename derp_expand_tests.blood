@@ -1,0 +1,57 @@
+namespace bloodcat
+test "DERP existing region normalizes zero IDs and leaves unrelated fields intact"{
+ let r=std.json.decode<std.json.Value>("{\"RegionID\":0,\"NoMeasureNoHome\":true,\"Nodes\":[{\"Name\":\"a\",\"RegionID\":0,\"STUNOnly\":true},{\"Name\":\"b\",\"RegionID\":9}]}")?
+ let n=normalize_derp_existing(r);assert w_int(n,"RegionID")==1;assert w_bool(n,"NoMeasureNoHome")
+ let ns=n.get("Nodes")??.Null;assert w_int(ns.at(0)??.Null,"RegionID")==1;assert w_bool(ns.at(0)??.Null,"STUNOnly");assert w_int(ns.at(1)??.Null,"RegionID")==9
+ assert w_int(r,"RegionID")==0
+}
+test "DERP pick region report excludes foreign regions and starts at one hour"{
+ let dm=std.json.decode<std.json.Value>("{\"Regions\":{\"1\":{},\"2\":{},\"3\":{}}}")?
+ let report=std.json.decode<std.json.Value>("{\"1\":2000000,\"2\":1000000,\"3\":3600000000000,\"9\":1}")?
+ assert pick_region_from_report(dm,report)==2
+ assert pick_region_from_report(dm,std.json.decode<std.json.Value>("{\"1\":3600000000000}")?)==0
+}
+test "DERP expansion fetches only when region ID requires map"{
+ provide {std.sys.Host,BoundedIO,NetcheckDependency,HTTPBytesDependency,DerpJSONDependency}{
+  let c=DerpCache.new();let base=w_text(source_test_config(),"base");assert base.starts_with("http://127.0.0.1:")
+  let r=expand_fixed_regions(0,1,[],.None,"${base}derp-ok","client",c)
+  let .Ok {expanded}=r else{assert false;return}
+  assert expanded.id==1&&expanded.regions.len()==1
+  assert c.get("${base}derp-ok") is .Some
+  assert expand_fixed_regions(0,0,[],.None,"${base}derp-503","client",c) is .Ok
+  assert c.get("${base}derp-503") is .None
+  assert expand_fixed_regions(0,2,[],.None,"${base}derp-ok","client",c) is .Invalid
+  DerpCache.close(move c)
+ }
+}
+
+test "DERP Resolve with HTTP map embeds relays and resets short region ID"{
+ provide {std.sys.Host,BoundedIO,NetcheckDependency,HTTPBytesDependency,DerpJSONDependency,CborBridge,CryptoDependency}{
+  let c=DerpCache.new();let base=w_text(source_test_config(),"base");assert base.starts_with("http://127.0.0.1:")
+  let .Some(k)=NodePublic.from_raw32(Vec.filled(32,5u8)) else{assert false;return}
+  let .Some(short)=conn_info_addr(ConnInfo {server_public:move k,server_disco_public:zero_disco(),psk:Vec.filled(32,0u8),hybrid:false,regions:[],region_id:1}) else{assert false;return}
+  let .Ok {address}=resolve_expanded_addr(0,short,.None,"${base}derp-ok","client",c) else{assert false;return}
+  let .Ok {conn}=parse_addr(address) else{assert false;return}
+  assert conn.region_id==0&&conn.regions.len()==1
+  let .Ok {address:again}=resolve_expanded_addr(0,address,.None,"${base}derp-503","client",c) else{assert false;return}
+  assert again==address;assert c.get("${base}derp-503") is .None
+  DerpCache.close(move c)
+ }
+}
+
+test "DERP auto fallback preserves complete cleaned region and handles empty map"{
+ provide {BoundedIO}{
+  let dm=std.json.decode<std.json.Value>("{\"Regions\":{\"11\":null,\"2\":{\"RegionID\":2,\"Nodes\":[null,{\"Name\":\"a\",\"STUNOnly\":true},{\"Name\":\"b\"}]}}}")?
+  let cleaned=clean_derp_map(dm);let shuffled=shuffle_derp_nodes(cleaned)
+  let .Ok {expanded}=select_auto_region(shuffled,0) else{assert false;return}
+  assert expanded.id==0&&expanded.regions.len()==1
+  let r=std.json.decode<std.json.Value>(expanded.regions.get(0)??"null")?
+  assert w_int(r,"RegionID")==2
+  let nodes=r.get("Nodes")??.Null
+  let a=w_text(nodes.at(0)??.Null,"Name");let b=w_text(nodes.at(1)??.Null,"Name")
+  assert (a=="a"&&b=="b")||(a=="b"&&b=="a")
+  assert derp_region_exists(dm.get("Regions")??.Null,"11")
+  assert select_auto_region(std.json.decode<std.json.Value>("{\"Regions\":{}}")?,0) is .Invalid
+ }
+}
+

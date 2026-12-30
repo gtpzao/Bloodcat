@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Browser/JS target has no raw STUN probes. No dependency invocation.
+namespace bloodcat
+pub fn pick_best_region_js(ctx:u64,dm:std.json.Value)->RegionPick{.Ok{id:0}}
+test "JS pickregion stub always zero even cancelled context and null/valid map"{
+ provide {BoundedIO}{
+ let ctx=BoundedIO.context_new();let _=BoundedIO.context_cancel(ctx)
+ let v=std.json.decode<std.json.Value>("{\"Regions\":{\"1\":{\"RegionID\":1}}}")??.Null
+ if pick_best_region_js(0,.Null) is .Ok{id}{assert id==0}else{assert false}
+ if pick_best_region_js(ctx,v) is .Ok{id}{assert id==0}else{assert false}
+ let _=BoundedIO.context_close(ctx)
+ }
+}

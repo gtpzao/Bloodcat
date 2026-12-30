@@ -1,0 +1,51 @@
+// Endpoint policy from locoBackend.onEngineStatus. Canonical parsing comes
+// from pinned netip dependency; sort, compaction, comparison are Blood.
+namespace bloodcat
+priv struct EndpointValue {priv text:str,priv is6:bool,priv bytes:Vec<u8>,priv zone:str,priv port:u16}
+priv fn endpoint_cmp(a:EndpointValue,b:EndpointValue)->std.Ordering{
+ if a.is6!=b.is6{return (if a.is6{1u64}else{0u64}).cmp(if b.is6{1u64}else{0u64})}
+ for i in 0..16{let x=a.bytes.get(i)??0;let y=b.bytes.get(i)??0;if x!=y{return x.cmp(y)}}
+ let n=if a.zone.len()<b.zone.len(){a.zone.len()}else{b.zone.len()}
+ for i in 0..n{let x=a.zone.byte(i);let y=b.zone.byte(i);if x!=y{return x.cmp(y)}}
+ if a.zone.len()!=b.zone.len(){return a.zone.len().cmp(b.zone.len())}
+ a.port.cmp(b.port)
+}
+pub fn canonical_endpoints(raw:Vec<str>)->Vec<str> needs {NetParseDependency}{
+ let rows:Vec<EndpointValue>=[]
+ for text in raw{
+  let d=net_parse("flow","",text,"","")
+  if w_bool(d,"valid"){rows.push(EndpointValue {text:w_text(d,"destination"),is6:w_bool(d,"is6"),bytes:disco_json_bytes(d.get("bytes")??.Null),zone:w_text(d,"zone"),port:w_int(d,"port").to_u16()})}
+ }
+ rows.sort_by(|a:EndpointValue,b:EndpointValue|->std.Ordering{endpoint_cmp(a,b)})
+ let out:Vec<str>=[];let last=""
+ for r in rows{if out.len()==0||r.text!=last{last=r.text.clone();out.push(r.text.clone())}}
+ out
+}
+pub struct EndpointState {priv values:std.sync.Mutex<Vec<str>>}
+pub fn EndpointState.new()->EndpointState{EndpointState {values:std.sync.Mutex.new([])}}
+pub fn EndpointState.snapshot(s:EndpointState)->Vec<str>{s.values.with(|mut v:Vec<str>|->Vec<str>{v.clone()})}
+pub fn EndpointState.update(s:EndpointState,valid:bool,raw:Vec<str>)->bool needs {NetParseDependency}{
+ if !valid{return false}
+ let eps=canonical_endpoints(raw)
+ s.values.with(|mut previous:Vec<str>|->bool{
+  let changed=previous.len()!=eps.len()
+  if !changed{for i in 0..eps.len(){if (previous.get(i)??"")!=(eps.get(i)??""){changed=true;break}}}
+  if changed{previous.clear();for ep in eps{previous.push(ep.clone())}}
+  changed&&eps.len()>0
+ })
+}
+pub fn EndpointState.dispose(move s:EndpointState){let _=std.sync.Mutex.into_inner(move s.values)}
+pub fn endpoint_case(v:std.json.Value)->str needs {NetParseDependency}{
+ let s=EndpointState.new();let rows:Vec<str>=[]
+ if (v.get("ops")??.Null) is .List {items}{
+  for i in 0..items.len(){
+   let op=items.get(i);let raw:Vec<str>=[]
+   if (op.get("endpoints")??.Null) is .List {items:eps}{for j in 0..eps.len(){if eps.get(j) is .Str {value}{raw.push(value.clone())}}}
+   let advertise=s.update(w_bool(op,"valid"),raw)
+   let o=std.json.object();o.push("advertise",.Bool {value:advertise});o.push("eps",std.json.decode<std.json.Value>(std.json.encode(s.snapshot()))??.Null);rows.push(std.json.encode(o.finish()))
+  }
+ }
+ EndpointState.dispose(move s)
+ "[${std.text.join(rows,",")}]"
+}
+

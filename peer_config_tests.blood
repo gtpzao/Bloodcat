@@ -1,0 +1,19 @@
+namespace bloodcat
+test "Peer config and map preserve client scope and server denial"{
+ let .Some(a)=NodePublic.from_raw32(Vec.filled(32,1u8)) else{assert false;return}
+ let .Some(b)=NodePublic.from_raw32(Vec.filled(32,2u8)) else{assert false;return}
+ let .Some(d)=DiscoPublic.from_raw32(Vec.filled(32,3u8)) else{assert false;return}
+ let r=PeerRegistry.new(1,false)
+ assert peer_config(r,.None,a,PresharedKey.zero(),false) is .None
+ assert peer_config(r,.Some(b),a,PresharedKey.zero(),true) is .None
+ let c=peer_config(r,.Some(a.clone()),a,PresharedKey.zero(),true)
+ if c is .Some(q){assert q.allowed_ips.len()==2&&q.hybrid}else{assert false}
+ let m=server_network_map(a,d,1,[])
+ assert m.self_node.stable_id=="1"&&m.self_node.allowed_ips.len()==2
+ let f=peer_for_ip(.Some(m),tc_addr_for_key(a),"")
+ if f is .Some(x){assert x.is_self}else{assert false}
+ PeerRegistry.dispose(move r)
+}
+
+
+

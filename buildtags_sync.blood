@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: BSD-3-Clause
+namespace bloodcat
+pub struct ReleaseTagSync{pub txt_ok:bool,pub tag_present:bool,pub occurrences:u64}
+pub fn release_tag_sync(txt:str,yml:str,tags:str)->ReleaseTagSync{
+ let expected="$tags\n";let norm=std.text.replace(txt,"\r\n","\n");let occurrence=0u64;let i=0u64;while i+6<=yml.len(){if yml[i..i+6]=="-tags="{occurrence+=1;i+=6}else{i+=1}};ReleaseTagSync{txt_ok:norm==expected,tag_present:yml.contains("-tags=$tags"),occurrences:occurrence}
+}
+pub fn release_tag_sync_case(v:std.json.Value)->str needs {FeatureRegistryDependency}{let .Some(reg)=feature_registry() else{return "null"};let s=release_tag_sync(w_text(v,"txt"),w_text(v,"yaml"),release_build_tags(reg));let o=std.json.object();o.push("txt_ok",.Bool{value:s.txt_ok});o.push("tag_present",.Bool{value:s.tag_present});o.push("occurrences",std.json.Value.from_i64(s.occurrences.to_i64()));std.json.encode(o.finish())}
+test "Release tag sync accepts CRLF and detects duplicate or stale tags"{let a=release_tag_sync("x,y\r\n","flags: -tags=x,y","x,y");assert a.txt_ok&&a.tag_present&&a.occurrences==1;let b=release_tag_sync("x\n","-tags=x,y\n-tags=z","x,y");assert !b.txt_ok&&b.tag_present&&b.occurrences==2;let c=release_tag_sync("x,y\n","-tags=z","x,y");assert c.txt_ok&&!c.tag_present&&c.occurrences==1}

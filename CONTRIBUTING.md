@@ -1,0 +1,3 @@
+# Contributing
+
+Read AGENTS.md and the architecture/validation notes. Open a focused issue for non-security bugs. Keep changes small, preserve compatibility, and include a reproduction and tests. Use synthetic data and isolated connections. Development builds intentionally deny non-loopback networking. Do not include real identities, keys or addresses in an issue or pull request. For vulnerabilities, use SECURITY.md instead of public issues.

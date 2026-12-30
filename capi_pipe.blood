@@ -1,0 +1,106 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Isolated native C API TCP pump/lease behavior over caller-provided in-memory pipes.
+namespace bloodcat
+priv struct CapiPipeState{pub read:CapiReadState,pub stopped:bool,pub pump_done:bool}
+pub struct CapiPipe{priv state:std.sync.Mutex<CapiPipeState>,priv read_gate:CapiGate,priv write_gate:CapiGate,pub handle:u64}
+pub fn CapiPipe.new(h:u64)->CapiPipe{
+ CapiPipe{state:std.sync.Mutex.new(CapiPipeState{read:CapiReadState.new(),stopped:false,pump_done:false}),read_gate:CapiGate.new(),write_gate:CapiGate.new(),handle:h}
+}
+priv fn capi_pause() needs {TimerDependency}{let t=TimerDependency.new(1000000);if t!=0{let _=TimerDependency.wait(t);let _=TimerDependency.stop(t)}}
+pub fn CapiPipe.pump(c:CapiPipe) needs {NativeConnIO,TimerDependency}{
+ let stop=false;while !stop{
+  if c.state.with(|mut s:CapiPipeState|->bool{s.stopped}){break};let buf:Vec<u8>=Vec.filled(32768,0u8);let r=native_conn_read(c.handle,mut buf)
+  let bytes:Vec<u8>=[];if r.count>0{for i in 0..r.count.to_u64(){bytes.push(buf.get(i)??0)}}
+  if bytes.len()==0&&r.status==0{continue};let code=if r.status==0{CAPI_OK}else if r.status==1{CAPI_EOF}else{CAPI_FAILURE}
+  while true{let action=c.state.with(|mut s:CapiPipeState|->i64{if s.stopped{return -1};if s.read.enqueue(bytes,code){return 1};0});if action<0{stop=true;break};if action>0{break};capi_pause()}
+  if code!=0{break}
+ }
+ c.state.with(|mut s:CapiPipeState|{s.read.close_source();s.pump_done=true;()})
+}
+pub fn CapiPipe.stop(c:CapiPipe) needs {ConnectionDependency}{
+ let close=c.state.with(|mut s:CapiPipeState|->bool{if s.stopped{return false};s.stopped=true;true});if close{let _=ConnectionDependency.close(c.handle)}
+}
+pub fn CapiPipe.wait_pump(c:CapiPipe) needs {TimerDependency}{while !c.state.with(|mut s:CapiPipeState|->bool{s.pump_done}){capi_pause()}}
+pub fn CapiPipe.readable(c:CapiPipe)->bool{
+ if !c.read_gate.try_lock(){return false};let yes=c.state.with(|mut s:CapiPipeState|->bool{s.read.readable()});c.read_gate.unlock();yes
+}
+pub fn CapiPipe.read_lease(c:CapiPipe,r:CapiRegistry,lease:CapiLease,n:u64)->CapiReadResult needs {TimerDependency}{
+ while !c.read_gate.try_lock(){let x=r.lease_status_at(lease,TimerDependency.now_ns());if x!=0{return CapiReadResult{bytes:[],code:x}};capi_pause()}
+ let out=CapiReadResult{bytes:[],code:0};while true{let x=r.lease_status_at(lease,TimerDependency.now_ns());if x!=0{out=CapiReadResult{bytes:[],code:x};break}
+  if n==0{break};let yes=c.state.with(|mut s:CapiPipeState|->bool{s.read.readable()});if yes{out=c.state.with(|mut s:CapiPipeState|->CapiReadResult{s.read.read(n,CAPI_CANCELLED)});break};capi_pause()}
+ c.read_gate.unlock();out
+}
+pub fn CapiPipe.dispose(move c:CapiPipe){let _=std.sync.Mutex.into_inner(move c.state);CapiGate.dispose(move c.read_gate);CapiGate.dispose(move c.write_gate)}
+priv fn capi_pipe_body(c:CapiPipe,r:CapiRegistry,h:u64,peer:u64)->str needs {NativeConnIO,ConnectionDependency,TimerDependency,std.tasks.Tasks}{
+ let now=TimerDependency.now_ns();let t=r.new_token_at(-1,now)
+ let .Ready{lease}=r.begin_lease_at(h,t.handle,"connection",now) else{return "null"}
+ let (invalid,wait_timeout,blocked)=scope(max_concurrency=2){let job=fork{c.read_lease(r,lease,4)};let until=TimerDependency.now_ns()+1000000000i64;while !c.read_gate.is_held()&&TimerDependency.now_ns()<until{capi_pause()};let blocked=c.read_gate.is_held();let td=r.new_token_at(15000000,TimerDependency.now_ns());let wait_code=CAPI_FAILURE;if r.begin_lease_at(h,td.handle,"connection",TimerDependency.now_ns()) is .Ready{lease:waiting}{let rr=c.read_lease(r,waiting,1);wait_code=r.end_lease(waiting,rr.code)};let _=r.cancel_at(t.handle,TimerDependency.now_ns());let invalid=std.tasks.Task.join_ok(move job);(invalid,wait_code,blocked)};let _=r.end_lease(lease,invalid.code)
+ let .Ready{lease:next}=r.begin_lease_at(h,0,"connection",TimerDependency.now_ns()) else{return "null"}
+ let wrote=native_conn_write(peer,wire_request("hello"));let limit=TimerDependency.now_ns()+1000000000i64;while !c.readable()&&TimerDependency.now_ns()<limit{capi_pause()}
+ let ready1=c.readable();let ready2=c.readable();let read=c.read_lease(r,next,5);let _=r.end_lease(next,read.code);let wrote_back=capi_pipe_write_fixture(c,r,h,peer);let _=ConnectionDependency.close(peer)
+ let .Ready{lease:last}=r.begin_lease_at(h,0,"connection",TimerDependency.now_ns()) else{return "null"}
+ let eof_limit=TimerDependency.now_ns()+1000000000i64;while !c.readable()&&TimerDependency.now_ns()<eof_limit{capi_pause()};let eof_ready=c.readable();let eof=c.read_lease(r,last,1);let _=r.end_lease(last,eof.code)
+ let o=std.json.object();o.push("cancel_code",std.json.Value.from_i64(invalid.code));o.push("wait_timeout",std.json.Value.from_i64(wait_timeout));o.push("blocked_before_cancel",.Bool{value:blocked});o.push("write_count",std.json.Value.from_i64(wrote.count));o.push("ready_first",.Bool{value:ready1});o.push("ready_second",.Bool{value:ready2});o.push("read",.Str{value:std.text.from_utf8(read.bytes)??""});o.push("eof_ready",.Bool{value:eof_ready});o.push("eof_count",std.json.Value.from_i64(eof.bytes.len().to_i64()));o.push("eof",std.json.Value.from_i64(eof.code));o.push("peer_read",.Str{value:wrote_back});std.json.encode(o.finish())
+}
+pub fn capi_pipe_fixture()->str needs {PipeFixture,NativeConnIO,ConnectionDependency,TimerDependency,std.tasks.Tasks}{
+ let ids:[u64;2]=[0,0];if PipeFixture.pair(mut ids,2)!=0{return "null"};let local=ids[0];let peer=ids[1];let r=CapiRegistry.new();let h=r.register("connection",0,CAPI_OK);let c=CapiPipe.new(local)
+ let out=scope(max_concurrency=2){let pump=fork{c.pump()};let output=capi_pipe_body(c,r,h.handle,peer);let _=ConnectionDependency.close(peer);c.stop();std.tasks.Task.join_ok(move pump);output}
+ let _=r.close_idle_tree(h.handle);CapiPipe.dispose(move c);CapiRegistry.dispose(move r);out
+}
+
+pub fn CapiPipe.write_lease(c:CapiPipe,r:CapiRegistry,lease:CapiLease,b:Vec<u8>)->NativeIOResult needs {NativeConnIO,TimerDependency,std.tasks.Tasks}{
+ let out=capi_deadline_io(c.write_gate,r,lease,c.handle,true,b,0,CAPI_TCP);NativeIOResult{count:out.count,status:out.code.to_i32()}
+}
+priv fn capi_pipe_write_fixture(c:CapiPipe,r:CapiRegistry,h:u64,peer:u64)->str needs {NativeConnIO,TimerDependency,std.tasks.Tasks}{
+ let .Ready{lease}=r.begin_lease_at(h,0,"connection",TimerDependency.now_ns()) else{return ""}
+ let result=scope(max_concurrency=2){let job=fork{let buf:Vec<u8>=Vec.filled(5,0u8);let n=native_conn_read(peer,mut buf);if n.count==5{std.text.from_utf8(buf)??""}else{""}};let w=c.write_lease(r,lease,wire_request("world"));let b=std.tasks.Task.join_ok(move job);if w.count==5&&w.status==0{b}else{""}};let _=r.end_lease(lease,CAPI_OK);result
+}
+priv layer CapiResourceHooks.Pipe(c:CapiPipe,child:u64):CapiResourceHooks needs {ConnectionDependency,TimerDependency}{
+ fn cancel_entry(e:CapiEntry)->(){()}
+ fn cancel_token(e:CapiEntry)->(){()}
+ fn close_connection(e:CapiEntry)->(){if e.id==child{c.stop()}}
+ fn close_listener(e:CapiEntry)->(){()}
+ fn wait_connection(e:CapiEntry)->(){if e.id==child{c.wait_pump()}}
+ fn close_client(e:CapiEntry)->i64{CAPI_OK}
+ fn close_server(e:CapiEntry)->i64{CAPI_OK}
+}
+priv fn capi_pipe_close_body(c:CapiPipe,r:CapiRegistry,target:u64,child:u64)->bool needs {TimerDependency,std.tasks.Tasks,NativeConnIO,ConnectionDependency}{
+ let .Ready{lease}=r.begin_lease_at(child,0,"connection",TimerDependency.now_ns()) else{return false}
+ let (ended,blocked,closed)=scope(max_concurrency=2){
+  let job=fork{let out=c.read_lease(r,lease,4);r.end_lease(lease,out.code)}
+  let limit=TimerDependency.now_ns()+1000000000i64;while !c.read_gate.is_held()&&TimerDependency.now_ns()<limit{capi_pause()};let blocked=c.read_gate.is_held()
+  let rc=provide {CapiResourceHooks.Pipe(c,child),CapiRetireHooks.Typed}{r.retire_and_wait(target)}
+  let code=std.tasks.Task.join_ok(move job);(code,blocked,rc)
+ }
+ let stale=r.borrow(child) is .None;let stale_write=c.write_handle(r,child,0,wire_request("x"))
+ blocked&&ended==CAPI_CLOSED&&closed==CAPI_OK&&stale&&stale_write.status==CAPI_CLOSED.to_i32()&&stale_write.count==0
+}
+pub fn capi_pipe_close_fixture(close_parent:bool)->bool needs {PipeFixture,NativeConnIO,ConnectionDependency,TimerDependency,std.tasks.Tasks}{
+ let ids:[u64;2]=[0,0];if PipeFixture.pair(mut ids,2)!=0{return false};let r=CapiRegistry.new();let p=r.register("dummy",0,CAPI_OK);let h=r.register("connection",p.handle,CAPI_OK);let c=CapiPipe.new(ids[0]);let peer=ids[1]
+ let ok=scope(max_concurrency=2){let pump=fork{c.pump()};let target=if close_parent{p.handle}else{h.handle};let result=capi_pipe_close_body(c,r,target,h.handle);c.stop();let _=ConnectionDependency.close(peer);std.tasks.Task.join_ok(move pump);result}
+ let _=r.close_idle_tree(p.handle);CapiPipe.dispose(move c);CapiRegistry.dispose(move r);ok
+}
+pub fn capi_full_pipe_fixture()->str needs {PipeFixture,NativeConnIO,ConnectionDependency,TimerDependency,std.tasks.Tasks}{
+ let read=std.json.decode<std.json.Value>(capi_pipe_fixture())??.Null;let o=std.json.object();o.push("io",read);o.push("resource_close",.Bool{value:capi_pipe_close_fixture(false)});o.push("parent_close",.Bool{value:capi_pipe_close_fixture(true)});std.json.encode(o.finish())
+}
+
+pub fn CapiPipe.write_handle(c:CapiPipe,r:CapiRegistry,h:u64,token:u64,b:Vec<u8>)->NativeIOResult needs {NativeConnIO,TimerDependency,std.tasks.Tasks}{
+ let now=TimerDependency.now_ns();let entered=r.begin_lease_at(h,token,"connection",now)
+ if entered is .Invalid{code}{return NativeIOResult{count:0,status:code.to_i32()}}
+ let .Ready{lease}=entered else{return NativeIOResult{count:0,status:CAPI_FAILURE.to_i32()}}
+ let result=c.write_lease(r,lease,b);let code=r.end_lease(lease,result.status.to_i64());NativeIOResult{count:result.count,status:code.to_i32()}
+}
+pub struct CapiReadableResult{pub ready:bool,pub code:i64}
+pub fn CapiPipe.readable_handle(c:CapiPipe,r:CapiRegistry,h:u64)->CapiReadableResult{
+ let .Some(e)=r.borrow(h) else{return CapiReadableResult{ready:true,code:CAPI_CLOSED}}
+ let result=if e.kind!="connection"||e.network!=CAPI_TCP{CapiReadableResult{ready:false,code:CAPI_INVALID_ARGUMENT}}else if e.native_id!=c.handle{CapiReadableResult{ready:false,code:CAPI_FAILURE}}else{CapiReadableResult{ready:c.readable(),code:CAPI_OK}}
+ let _=r.release(h);result
+}
+pub fn CapiPipe.close_write(c:CapiPipe,r:CapiRegistry,h:u64,token:u64)->i64 needs {NativeConnIO,TimerDependency}{
+ let entered=r.begin_lease_at(h,token,"connection",TimerDependency.now_ns());if entered is .Invalid{code}{return code};let .Ready{lease}=entered else{return CAPI_FAILURE}
+ let .Some(e)=r.resource_entry(h) else{return r.end_lease(lease,CAPI_CLOSED)}
+ if e.native_id!=c.handle{return r.end_lease(lease,CAPI_FAILURE)}
+ while !c.write_gate.try_lock(){let x=r.lease_status_at(lease,TimerDependency.now_ns());if x!=0{return r.end_lease(lease,x)};capi_pause()}
+ let x=r.lease_status_at(lease,TimerDependency.now_ns());let out=if x!=0{x}else{let rc=NativeConnIO.halfclose(c.handle);if rc== -2{CAPI_INVALID_ARGUMENT}else{capi_native_io_code(rc)}}
+ c.write_gate.unlock();r.end_lease(lease,out)
+}

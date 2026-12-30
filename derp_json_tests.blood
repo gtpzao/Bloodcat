@@ -1,0 +1,26 @@
+namespace bloodcat
+test "typed DERP JSON rejects invalid types and preserves full upstream fields"{
+ provide {DerpJSONDependency}{
+  assert decode_derp_map("") is .None
+  assert decode_derp_map("{\"Regions\":{\"x\":null}}") is .None
+  assert decode_derp_map("{\"Regions\":{\"1\":{\"RegionID\":\"1\"}}}") is .None
+  assert decode_derp_map("{\"Regions\":[1]}") is .None
+  let .Some(raw)=decode_derp_map("{\"regions\":{\"1\":{\"RegionID\":1,\"Nodes\":[null,{\"Name\":\"a\",\"STUNOnly\":true,\"CanPort80\":true}]}}}") else{assert false;return}
+  let v=std.json.decode<std.json.Value>(raw)?
+  let r=(v.get("Regions")??.Null).get("1")??.Null
+  let ns=r.get("Nodes")??.Null
+  assert ns.len()==2; assert (ns.at(0)??.Null) is .Null
+  assert w_bool(ns.at(1)??.Null,"STUNOnly")&&w_bool(ns.at(1)??.Null,"CanPort80")
+  assert decode_derp_map("null") is .Some
+ }
+}
+test "External cache may contain a valid DERP map beyond the HTTP fetch limit"{
+ provide {DerpJSONDependency}{
+  let raw:Vec<u8>=wire_request("{\"Regions\":{\"1\":{\"RegionID\":1}},\"padding\":\"")
+  for i in 0..8388609{raw.push(97u8)}
+  raw.push(34u8);raw.push(125u8)
+  let .Some(canonical)=decode_derp_bytes(raw) else{assert false;return}
+  let parsed=std.json.decode<std.json.Value>(canonical)?
+  assert w_int((parsed.get("Regions")??.Null).get("1")??.Null,"RegionID")==1
+ }
+}

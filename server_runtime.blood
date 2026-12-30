@@ -1,0 +1,102 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Server ownership and ordered startup orchestration. No transport implementation
+// here: ServerEngine is the explicit dependency seam, with a guarded native layer.
+namespace bloodcat
+pub enum EngineAllocation {Ready {handle:u64,addr:str},Invalid {error:str}}
+pub service ServerEngine {
+ fn initialize(plan:ServerStartPlan)->EngineAllocation;
+ fn create_engine(handle:u64)->str;
+ fn new_netstack(handle:u64)->str;
+ fn configure_netstack(handle:u64);
+ fn start_tun(handle:u64);
+ fn install_filter(handle:u64,plan:FilterPlan);
+ fn start_backend(handle:u64)->str;
+ fn close(handle:u64);
+ fn tailcat_addr(handle:u64)->Option<str>;
+ fn status(handle:u64)->std.json.Value;
+}
+priv struct RuntimeState {priv handle:u64,priv addr:str,priv closed:bool}
+pub struct ServerRuntime {priv state:std.sync.Mutex<RuntimeState>,priv listeners:ListenerRegistry}
+pub fn ServerRuntime.new()->ServerRuntime{
+ ServerRuntime {state:std.sync.Mutex.new(RuntimeState {handle:0,addr:"",closed:false}),listeners:ListenerRegistry.new()}
+}
+priv fn config_for_runtime(c:ServerStartConfig,started:bool)->ServerStartConfig{
+ ServerStartConfig {started:started,udp_idle_ns:c.udp_idle_ns,key:c.key.clone(),psk:c.psk.clone(),disable_psk:c.disable_psk,hybrid:c.hybrid,region_json:c.region_json.clone(),region_id:c.region_id,derp_url:c.derp_url.clone()}
+}
+priv fn runtime_filter(c:ServerFilterConfig,addr:str)->ServerFilterConfig{
+ ServerFilterConfig {addr_prefix:"$addr/128",tcp_ports:c.tcp_ports.clone(),udp_ports:c.udp_ports.clone(),tcp_listeners:[],udp_listeners:[],on_udp:c.on_udp,tcp_forward:c.tcp_forward,udp_forward:c.udp_forward}
+}
+// Caller holds start lock. Set ownership before initial filter install, then
+// clear it on backend-start failure, as the original startLocked does.
+priv fn runtime_start_locked(mut s:RuntimeState,r:ListenerRegistry,ctx:u64,c:ServerStartConfig,f:ServerFilterConfig,local_only:bool)->str needs {IdentityDependency,CryptoDependency,DerpJSONDependency,HTTPBytesDependency,BoundedIO,NetcheckDependency,DerpStore,ServerEngine}{
+ let prep=prepare_server_start(ctx,config_for_runtime(c,s.handle!=0),local_only)
+ if prep is .Invalid {error}{return error.clone()}
+ let .Prepared {plan}=prep else{return "server preparation failed"}
+ let alloc=ServerEngine.initialize(plan)
+ if alloc is .Invalid {error}{return error.clone()}
+ let .Ready {handle,addr}=alloc else{return "engine initialization failed"}
+ if handle==0||addr==""{if handle!=0{ServerEngine.close(handle)};return "engine initialization failed"}
+ let e=ServerEngine.create_engine(handle);if e!=""{ServerEngine.close(handle);return "createEngine: $e"}
+ let n=ServerEngine.new_netstack(handle);if n!=""{ServerEngine.close(handle);return "newNetstack: $n"}
+ ServerEngine.configure_netstack(handle);ServerEngine.start_tun(handle)
+ s.handle=handle;s.addr=addr.clone();s.closed=false
+ r.install_filter(handle,runtime_filter(f,addr))
+ let start=ServerEngine.start_backend(handle)
+ if start!=""{s.handle=0;s.addr="";ServerEngine.close(handle);return start.clone()}
+ ""
+}
+pub fn ServerRuntime.start(r:ServerRuntime,ctx:u64,c:ServerStartConfig,f:ServerFilterConfig,local_only:bool)->str needs {IdentityDependency,CryptoDependency,DerpJSONDependency,HTTPBytesDependency,BoundedIO,NetcheckDependency,DerpStore,ServerEngine}{
+ r.state.with(|mut s:RuntimeState|->str{runtime_start_locked(mut s,r.listeners,ctx,c,f,local_only)})
+}
+pub fn ServerRuntime.listen(r:ServerRuntime,ctx:u64,c:ServerStartConfig,f:ServerFilterConfig,network:str,address:str,local_only:bool)->RegistryOpen needs {IdentityDependency,CryptoDependency,DerpJSONDependency,HTTPBytesDependency,BoundedIO,NetcheckDependency,DerpStore,ServerEngine,RendezvousDependency,NetParseDependency}{
+ let p=listen_preflight(network,address)
+ if p is .Invalid {error}{return .Invalid {error:error.clone()}}
+ let .Ready {udp,host,port}=p else{return .Invalid {error:"listen preflight failed"}}
+ // Runtime owner serializes startup and close, registry lock serializes filter
+ // install with registration. No connection callback holds the startup lock.
+ r.state.with(|mut s:RuntimeState|->RegistryOpen{
+  if s.handle==0{
+   let error=runtime_start_locked(mut s,r.listeners,ctx,c,f,local_only)
+   if error!=""{return .Invalid {error:error.clone()}}
+  }
+  if s.closed{return .Invalid {error:"use of closed network connection"}}
+  let error=listen_validate_host(host,address,s.addr)
+  if error!=""{return .Invalid {error:error.clone()}}
+  r.listeners.open_filtered(s.handle,runtime_filter(f,s.addr),network,udp,port,if port==0{BoundedIO.rand_intn(28232)}else{0})
+ })
+}
+pub fn ServerRuntime.close_listener(r:ServerRuntime,b:ListenerBinding,f:ServerFilterConfig)->str needs {ServerEngine,RendezvousDependency}{
+ r.state.with(|mut s:RuntimeState|->str{
+  if s.handle==0||s.closed{return "use of closed network connection"}
+  r.listeners.close_filtered(s.handle,runtime_filter(f,s.addr),b)
+ })
+}
+pub fn ServerRuntime.lookup(r:ServerRuntime,network:str,port:u16)->Option<ListenerBinding>{r.listeners.lookup(network,port)}
+pub fn ServerRuntime.close(r:ServerRuntime) needs {RendezvousDependency,ServerEngine}{
+ r.state.with(|mut s:RuntimeState|{
+  if s.handle!=0&&!s.closed{let _=r.listeners.close_all();s.closed=true;ServerEngine.close(s.handle)}
+  ()
+ })
+}
+pub fn ServerRuntime.dispose(move r:ServerRuntime) needs {RendezvousDependency,ServerEngine}{
+ r.close();ListenerRegistry.dispose(move r.listeners);let _=std.sync.Mutex.into_inner(move r.state)
+}
+
+pub fn ServerRuntime.flow(r:ServerRuntime,udp:bool,server_addr:str,destination:str,p:FlowPolicy)->FlowRoute needs {NetParseDependency}{
+ select_flow(r.listeners,udp,server_addr,destination,p)
+}
+
+
+pub fn ServerRuntime.tailcat_addr(r:ServerRuntime)->Option<str> needs {ServerEngine}{
+ r.state.with(|mut s:RuntimeState|->Option<str>{if s.handle==0{.None}else{ServerEngine.tailcat_addr(s.handle)}})
+}
+
+pub fn ServerRuntime.addr(r:ServerRuntime)->Option<str>{r.state.with(|mut s:RuntimeState|->Option<str>{if s.handle==0{.None}else{.Some(s.addr.clone())}})}
+pub fn ServerRuntime.status(r:ServerRuntime)->std.json.Value needs {ServerEngine}{
+ let h=r.state.with(|mut s:RuntimeState|->u64{if s.closed{0}else{s.handle}});if h==0{.Null}else{ServerEngine.status(h)}
+}
+
+
+pub fn ServerRuntime.drain_tcp(r:ServerRuntime,ctx:u64)->str needs {EngineDrainDependency}{let h=r.state.with(|mut s:RuntimeState|->u64{if s.closed{0}else{s.handle}});server_drain_tcp(h,ctx)}
+
+pub fn ServerRuntime.dispatch_flow(r:ServerRuntime,udp:bool,destination:str,p:FlowPolicy)->u64 needs {NetParseDependency,FlowHandlers}{if r.addr() is .Some(addr){return flow_dispatch_token(r.listeners,udp,addr,destination,p)};0}

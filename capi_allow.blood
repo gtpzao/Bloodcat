@@ -1,0 +1,31 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// C API admission policy; synthetic tests do not start any server or transport.
+namespace bloodcat
+pub fn capi_public_key(text:str)->Option<NodePublic>{
+ if !text.starts_with("nodekey:"){return .None}
+ let .Some(k)=NodePublic.parse(text) else{return .None}
+ if node_public_zero(k){return .None};.Some(k)
+}
+pub struct CapiAllow{priv keys:std.sync.Mutex<Set<str>>}
+pub fn CapiAllow.new()->CapiAllow{CapiAllow{keys:std.sync.Mutex.new(Set.new())}}
+pub fn CapiAllow.add(a:CapiAllow,text:str)->i64{
+ let .Some(k)=capi_public_key(text) else{return CAPI_INVALID_ARGUMENT}
+ a.keys.with(|mut m:Set<str>|{m.insert(k.text());()});CAPI_OK
+}
+pub fn CapiAllow.admits(a:CapiAllow,k:NodePublic)->bool{
+ a.keys.with(|mut m:Set<str>|->bool{m.len()==0||m.contains(k.text())})
+}
+pub fn CapiAllow.dispose(move a:CapiAllow){let _=std.sync.Mutex.into_inner(move a.keys)}
+pub fn capi_allow_case(v:std.json.Value)->str needs {NetParseDependency,CborBridge,CryptoDependency}{
+ let cfg=w_text(v,"config");let err=capi_validate_config(cfg,"server");let results:Vec<i64>=[]
+ if err!=""{results.push(CAPI_INVALID_ARGUMENT);return std.json.encode(results)}
+ let a=CapiAllow.new();let d=capi_decode_config(cfg,"server");if (d.data.get("allowed_clients")??.Null) is .List{items}{for i in 0..items.len(){let _=a.add(items.get(i).as_str()??"")}}
+ results.push(CAPI_OK)
+ if (v.get("ops")??.Null) is .List{items}{for i in 0..items.len(){let q=items.get(i);let k=w_text(q,"key");if w_text(q,"op")=="add"{results.push(a.add(k))}else{if capi_public_key(k) is .Some(pubkey){results.push(if a.admits(pubkey){1}else{0})}else{results.push(-1)}}}}
+ CapiAllow.dispose(move a);std.json.encode(results)
+}
+test "C API preserves empty and configured allowlist and rejects invalid public keys"{
+ let .Some(k1)=NodePublic.from_raw32(Vec.filled(32,1u8)) else{assert false;return};let .Some(k2)=NodePublic.from_raw32(Vec.filled(32,2u8)) else{assert false;return};let .Some(k3)=NodePublic.from_raw32(Vec.filled(32,3u8)) else{assert false;return}
+ let a=CapiAllow.new();assert a.admits(k1)&&a.admits(k2);assert a.add(k1.text())==CAPI_OK;assert a.admits(k1)&&!a.admits(k2);assert a.add(k1.text()[8..72])==CAPI_INVALID_ARGUMENT;assert !a.admits(k2)
+ let b=CapiAllow.new();assert b.add(k1.text())==CAPI_OK;assert b.admits(k1)&&!b.admits(k2);assert b.add(k3.text())==CAPI_OK;assert b.admits(k3)&&!b.admits(k2);CapiAllow.dispose(move a);CapiAllow.dispose(move b)
+}

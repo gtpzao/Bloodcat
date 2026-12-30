@@ -1,0 +1,56 @@
+namespace bloodcat
+test "Listener Registry protocol namespaces and stale handles"{
+ provide {RendezvousDependency}{
+ let r=ListenerRegistry.new()
+ let a=r.open_at("tcp",false,8080,0);let b=r.open_at("udp",true,8080,0)
+ assert a is .Opened{..}&&b is .Opened{..}
+ let dup=r.open_at("tcp6",false,8080,0);assert dup is .Invalid{..}
+ if a is .Opened {binding:x}{
+  assert r.close_binding(x)==""
+  let c=r.open_at("tcp6",false,8080,0);assert c is .Opened{..}
+  assert r.close_binding(x)=="use of closed network connection"
+  assert r.lookup("tcp",8080) is .Some(_)
+ }
+ assert r.lookup("udp",8080) is .Some(_)
+ assert r.close_all()==2
+ assert r.lookup("tcp",8080) is .None&&r.lookup("udp",8080) is .None
+ ListenerRegistry.dispose(move r)
+ }
+}
+test "Listener Registry coherent filter snapshots"{
+ provide {RendezvousDependency}{
+ let r=ListenerRegistry.new()
+ let a=r.open_at("tcp",false,8080,0);let b=r.open_at("udp",true,8080,0)
+ let c=ServerFilterConfig {addr_prefix:"fd00::1/128",tcp_ports:.Some([]),udp_ports:.Some([]),tcp_listeners:[],udp_listeners:[],on_udp:false,tcp_forward:false,udp_forward:false}
+ let f=r.filter_snapshot(c);assert f.revision==2&&f.plan.matches.len()==2
+ if b is .Opened {binding:x}{assert r.close_binding(x)==""}else{assert false}
+ let g=r.filter_snapshot(c);assert g.revision==3&&g.plan.matches.len()==1
+ if a is .Opened {binding:x}{assert r.close_binding(x)==""}else{assert false}
+ let h=r.filter_snapshot(c);assert h.revision==4&&h.plan.matches.len()==1
+ let m=h.plan.matches.get(0)??FilterMatch {proto:0,srcs:[],dsts:[]}
+ assert m.proto==6&&m.dsts.len()==0
+ ListenerRegistry.dispose(move r)
+ }
+}
+test "Listener Registry concurrent reservation same port only one winner"{
+ provide {RendezvousDependency}{
+ let r=ListenerRegistry.new();let jobs:Vec<u64>=[];for i in 0..64{jobs.push(i)}
+ let won:Vec<u64>=provide {Arena,std.tasks.Tasks=std.tasks.PoolTasks}{std.tasks.par_map(jobs.view_of()){i=>let a=r.open_at("tcp",false,9000,0);if a is .Opened{..}{1u64}else{0u64}}}
+ let count=0u64;for n in won{count=count+n}
+ assert count==1&&r.snapshot().tcp.len()==1
+ ListenerRegistry.dispose(move r)
+ }
+}
+test "Listener Registry dynamic random allocation from original dependency"{
+ provide {RendezvousDependency}{
+ provide {BoundedIO}{
+  let r=ListenerRegistry.new();let a=r.open("tcp",false,0);let b=r.open("tcp",false,0)
+  assert a is .Opened{..}&&b is .Opened{..}
+  let ports=r.snapshot();assert ports.tcp.len()==2
+  for p in ports.tcp{assert p>=32768&&p<=60999}
+  ListenerRegistry.dispose(move r)
+ }
+ }
+}
+
+

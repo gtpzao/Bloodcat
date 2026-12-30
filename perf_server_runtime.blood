@@ -1,0 +1,49 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Server control handshake + TCP and UDP attachment dispatch.
+namespace bloodcat
+pub fn perf_server_error(c:PerfControlConn,error:str) needs {NativeConnIO,TimerDependency}{let m=perf_simple_message("error");m.error=error.clone();let _=c.send(m)}
+pub fn perf_server_watchdog(t:PerfRuntimeTest,limit:i64) needs {TimerDependency,ConnectionDependency,std.tasks.Tasks}{
+ let until=TimerDependency.now_ns()+limit
+ while !t.snapshot().ended{if TimerDependency.now_ns()>=until{t.finish("context deadline exceeded");return};perf_wait_ns(10000000)}
+}
+pub fn perf_server_hello(r:PerfServerRegistry,move c:PerfControlConn,hello:PerfMessage,max_streams:i64,max_duration:i64)->Option<PerfRuntimeResult> needs {CryptoDependency,NativeConnIO,NetParseDependency,TimerDependency,std.sys.Clock,ConnectionDependency,std.tasks.Tasks,std.sys.Stdio,std.sys.Threads}{
+ let .Some(p)=hello.params else{perf_server_error(c,"hello without params");let _=ConnectionDependency.close(c.handle);PerfControlConn.dispose(move c);return .None}
+ let e=perf_validate(p,perf_max_streams(max_streams),perf_max_duration(max_duration))
+ if e!=""{perf_server_error(c,e);let _=ConnectionDependency.close(c.handle);PerfControlConn.dispose(move c);return .None}
+ let raw:[u8;8]=[0;8];if CryptoDependency.random(mut raw,8)!=0{perf_server_error(c,"server error");let _=ConnectionDependency.close(c.handle);PerfControlConn.dispose(move c);return .None}
+ let id:Vec<u8>=[];for i in 0..8{id.push(raw[i])};let hex=std.text.to_hex(id)
+ if !r.register(hex,p.streams){perf_server_error(c,"the server is busy with another test");let _=ConnectionDependency.close(c.handle);PerfControlConn.dispose(move c);return .None}
+ let t=PerfRuntimeTest.new(p,id,true,move c);let ok=perf_simple_message("ok");ok.id=hex.clone();let er=t.control.send(ok)
+ let owner=std.sync.Shared.new(move t)
+ let result=owner.with(|t:PerfRuntimeTest|->Option<PerfRuntimeResult>{
+  if er!=""{t.finish(er);return .None}
+  scope(max_concurrency=3){
+   let attach=fork{perf_server_attach_loop(r,t)}
+   let guard=fork{perf_server_watchdog(t,perf_max_duration(max_duration)+PERF_HANDSHAKE_NS+PERF_REPORT_NS)}
+   let out=perf_runtime_run_owned(owner);std.tasks.Task.join_ok(move attach);std.tasks.Task.join_ok(move guard);.Some(out)
+  }
+ })
+ r.unregister(hex);perf_test_release(move owner);result
+}
+pub fn perf_server_tcp(r:PerfServerRegistry,h:u64,max_streams:i64,max_duration:i64)->Option<PerfRuntimeResult> needs {CryptoDependency,NativeConnIO,NetParseDependency,TimerDependency,std.sys.Clock,ConnectionDependency,std.tasks.Tasks,std.sys.Stdio,std.sys.Threads}{
+ let c=PerfControlConn.new(h);let _=NativeConnIO.deadline(h,1,PERF_HANDSHAKE_NS);let first=c.recv();let _=NativeConnIO.deadline(h,1,0)
+ if first.error!=""{let _=ConnectionDependency.close(h);PerfControlConn.dispose(move c);return .None}
+ let m=perf_message_from(first.message)
+ if m.kind=="hello"{return perf_server_hello(r,move c,m,max_streams,max_duration)}
+ if m.kind=="stream"{
+  let id=std.text.from_hex(m.id)??[];let hex=std.text.to_hex(id)
+  if id.len()==8&&r.attach(hex,m.stream,h,c.take_pending())==""{
+   PerfControlConn.dispose(move c);while r.is_active(hex){perf_wait_ns(10000000)};let _=ConnectionDependency.close(h);return .None
+  }
+ }
+ let _=ConnectionDependency.close(h);PerfControlConn.dispose(move c);.None
+}
+pub fn perf_server_udp(r:PerfServerRegistry,h:u64) needs {NativeConnIO,TimerDependency,ConnectionDependency,std.tasks.Tasks}{
+ let b:Vec<u8>=Vec.filled(65507,0u8);let _=NativeConnIO.deadline(h,1,PERF_HANDSHAKE_NS);let read=native_conn_read(h,mut b);let _=NativeConnIO.deadline(h,1,0)
+ if read.status!=0||read.count<32{let _=ConnectionDependency.close(h);return}
+ let packet:Vec<u8>=[];for i in 0..read.count.to_u64(){packet.push(b.get(i)??0)}
+ let .Some(head)=perf_header_parse(packet) else{let _=ConnectionDependency.close(h);return}
+ let id=std.text.to_hex(head.id);if r.attach(id,head.stream.to_i64(),h,packet)!=""{let _=ConnectionDependency.close(h);return}
+ while r.is_active(id){perf_wait_ns(10000000)};let _=ConnectionDependency.close(h)
+}
+

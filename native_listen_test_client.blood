@@ -1,0 +1,46 @@
+// Blood counterpart of listen_test.go client assertions, using native
+// ClientRuntime and native ServerRuntime; Go only supplies local DERP fixture.
+namespace bloodcat
+priv fn original_listen_read_tcp(c:NativeClientRuntime,ctx:u64,port:u16,expected:str)->bool needs {IdentityDependency,CryptoDependency,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,EngineTransportDependency,DERPQueueDependency,BroadcastLatchDependency,CborBridge,HTTPBytesDependency,DerpJSONDependency,BoundedIO,NetcheckDependency,DerpStore,PeerCallbacksDependency,NetworkMapDependency,TimerDependency,ContextStatusDependency,EngineContextDial,NativeConnIO,ConnectionDependency}{
+ let r=c.dial_port(ctx,false,port);let .Opened {handle}=r else{return false}
+ let _=NativeConnIO.deadline(handle,0,2000000000)
+ let got:Vec<u8>=[];let ok=false
+ while got.len()<128{
+  let buf:Vec<u8>=Vec.filled(128-got.len(),0u8);let n=native_conn_read(handle,mut buf)
+  if n.count>0{for i in 0..n.count.to_u64(){got.push(buf.get(i)??0)}}
+  if n.status==1{ok=true;break}
+  if n.status!=0||n.count==0{break}
+ }
+ let _=ConnectionDependency.close(handle)
+ ok&&(std.text.from_utf8(got)??"")==expected
+}
+priv fn original_listen_udp(c:NativeClientRuntime,ctx:u64)->bool needs {IdentityDependency,CryptoDependency,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,EngineTransportDependency,DERPQueueDependency,BroadcastLatchDependency,CborBridge,HTTPBytesDependency,DerpJSONDependency,BoundedIO,NetcheckDependency,DerpStore,PeerCallbacksDependency,NetworkMapDependency,TimerDependency,ContextStatusDependency,EngineContextDial,NativeConnIO,ConnectionDependency}{
+ let r=c.dial_port(ctx,true,9999);let .Opened {handle}=r else{return false}
+ let _=NativeConnIO.deadline(handle,0,2000000000)
+ let want=wire_request("meow");let n=native_conn_write(handle,want)
+ let buf:Vec<u8>=Vec.filled(32,0u8);let got=native_conn_read(handle,mut buf)
+ let _=ConnectionDependency.close(handle)
+ if n.status!=0||n.count!=4||got.status!=0||got.count!=4{return false}
+ let b:Vec<u8>=[];for i in 0..4{b.push(buf.get(i)??0)}
+ (std.text.from_utf8(b)??"")=="MEOW"
+}
+pub fn native_listen_test_client_case(v:std.json.Value)->str needs {IdentityDependency,CryptoDependency,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,EngineTransportDependency,DERPQueueDependency,BroadcastLatchDependency,CborBridge,HTTPBytesDependency,DerpJSONDependency,BoundedIO,NetcheckDependency,PeerCallbacksDependency,NetworkMapDependency,TimerDependency,ContextStatusDependency,EngineContextDial,NativeConnIO,ConnectionDependency}{
+ let cache=DerpCache.new();let out=native_listen_test_client_with_cache(v,cache);DerpCache.close(move cache);out
+}
+priv fn native_listen_test_client_with_cache(v:std.json.Value,cache:DerpCache)->str needs {IdentityDependency,CryptoDependency,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,EngineTransportDependency,DERPQueueDependency,BroadcastLatchDependency,CborBridge,HTTPBytesDependency,DerpJSONDependency,BoundedIO,NetcheckDependency,PeerCallbacksDependency,NetworkMapDependency,TimerDependency,ContextStatusDependency,EngineContextDial,NativeConnIO,ConnectionDependency}{
+ provide {DerpStore.Memory(cache)}{
+  let c=NativeClientRuntime.new(NativeClientConfig {server:w_text(v,"address"),configured_key:NodePrivate.from_raw32(disco_json_bytes(v.get("key")??.Null)),derp_url:"",provided_map:.None})
+  let ctx=BoundedIO.context_timeout(0,6000)
+  let ping=c.ping(ctx) is .Ok{..}
+  let listener80=ping&&original_listen_read_tcp(c,ctx,80,"listener 80\n")
+  let hook81=listener80&&original_listen_read_tcp(c,ctx,81,"hook\n")
+  let listener_auto=hook81&&original_listen_read_tcp(c,ctx,w_int(v,"auto").to_u16(),"listener auto\n")
+  let udp=listener_auto&&original_listen_udp(c,ctx)
+  let hook80=udp&&original_listen_read_tcp(c,ctx,80,"hook\n")
+  let h=c.handle();let _=BoundedIO.context_close(ctx);c.close()
+  let closed=h!=0&&c.handle()==0&&SystemDependency.step(h,10)== -1
+  NativeClientRuntime.dispose(move c)
+  let o=std.json.object();o.push("ping",.Bool {value:ping});o.push("listener80",.Bool {value:listener80});o.push("hook81",.Bool {value:hook81});o.push("listener_auto",.Bool {value:listener_auto});o.push("udp",.Bool {value:udp});o.push("hook80",.Bool {value:hook80});o.push("closed",.Bool {value:closed});std.json.encode(o.finish())
+ }
+}
+

@@ -1,0 +1,80 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Server packet filter declaration. Preserves nil versus explicitly empty port
+// lists and original per-protocol listener/callback gates. Actual filter engine
+// remains the pinned dependency; this module does not transmit packets.
+namespace bloodcat
+pub struct PortRange {pub first:u16,pub last:u16}
+pub struct FilterMatch {pub proto:u8,pub srcs:Vec<str>,pub dsts:Vec<(str,PortRange)>}
+pub struct FilterPlan {pub matches:Vec<FilterMatch>,pub local:Vec<str>,pub log_ula:bool}
+pub struct ServerFilterConfig {pub addr_prefix:str,pub tcp_ports:Option<Vec<PortRange>>,pub udp_ports:Option<Vec<PortRange>>,pub tcp_listeners:Vec<u16>,pub udp_listeners:Vec<u16>,pub on_udp:bool,pub tcp_forward:bool,pub udp_forward:bool}
+pub fn append_listener_ports(ranges:Vec<PortRange>,listeners:Vec<u16>)->Vec<PortRange>{
+ let result:Vec<PortRange>=[]
+ for pr in ranges{result.push(PortRange {first:pr.first,last:pr.last})}
+ for p in listeners{result.push(PortRange {first:p,last:p})}
+ result
+}
+priv fn all_port_ranges()->Vec<PortRange>{[PortRange {first:0,last:65535}]}
+priv fn filter_match(proto:u8,net:str,ranges:Vec<PortRange>)->FilterMatch{
+ let dsts:Vec<(str,PortRange)>=[]
+ for pr in ranges{dsts.push((net.clone(),PortRange {first:pr.first,last:pr.last}))}
+ FilterMatch {proto:proto,srcs:["::/0"],dsts:move dsts}
+}
+pub fn server_filter_plan(c:ServerFilterConfig)->FilterPlan{
+ let self_ports=all_port_ranges()
+ if c.tcp_ports is .Some(ports){self_ports=append_listener_ports(ports,c.tcp_listeners)}
+ let matches:Vec<FilterMatch>=[filter_match(6,c.addr_prefix,self_ports)]
+ if c.on_udp||c.udp_listeners.len()>0{
+  let udp_ports=all_port_ranges()
+  if !c.on_udp{udp_ports=append_listener_ports([],c.udp_listeners)}
+  else if c.udp_ports is .Some(ports){udp_ports=append_listener_ports(ports,c.udp_listeners)}
+  matches.push(filter_match(17,c.addr_prefix,udp_ports))
+ }
+ let local:Vec<str>=[c.addr_prefix.clone()]
+ if c.tcp_forward||c.udp_forward{local.push("::/0")}
+ if c.tcp_forward{matches.push(filter_match(6,"::/0",all_port_ranges()))}
+ if c.udp_forward{matches.push(filter_match(17,"::/0",all_port_ranges()))}
+ FilterPlan {matches:move matches,local:move local,log_ula:true}
+}
+extern service FilterDependency {
+ fn eval(@ptr input:[u8],n:u64)->i32="bc_filter_eval";
+}
+priv fn read_port_ranges(v:std.json.Value)->Option<Vec<PortRange>>{
+ if v is .Null{return .None}
+ let rs:Vec<PortRange>=[]
+ if v is .List {items}{
+  for i in 0..items.len(){
+   let p=items.get(i);let first=w_int(p,"first");let last=w_int(p,"last")
+   if first<0||first>65535||last<0||last>65535{continue}
+   rs.push(PortRange {first:first.to_u16(),last:last.to_u16()})
+  }
+ }
+ .Some(rs)
+}
+priv fn read_listener_ports(v:std.json.Value)->Vec<u16>{
+ let rs:Vec<u16>=[]
+ if v is .List{items}{for i in 0..items.len(){let p=items.get(i).as_i64()?? -1;if p>=0&&p<=65535{rs.push(p.to_u16())}}}
+ rs
+}
+pub fn filter_plan_json(plan:FilterPlan,packet:str)->str{
+ let ms=""
+ for m in plan.matches{
+  let dsts=""
+  for (net,pr) in m.dsts{
+   let d=std.json.object();d.push("Net",.Str {value:net.clone()});d.push("First",w_json_int(pr.first.to_i64()));d.push("Last",w_json_int(pr.last.to_i64()))
+   if dsts!=""{dsts="$dsts,"};dsts="$dsts${std.json.encode(d.finish())}"
+  }
+  let srcs="";for s in m.srcs{if srcs!=""{srcs="$srcs,"};srcs="$srcs${std.json.encode(std.json.Value.Str {value:s.clone()})}"};let o=std.json.object();o.push("Proto",w_json_int(m.proto.to_i64()));o.push("Srcs",std.json.decode<std.json.Value>("[$srcs]")??.Null);o.push("Dsts",std.json.decode<std.json.Value>("[$dsts]")??.Null)
+  if ms!=""{ms="$ms,"};ms="$ms${std.json.encode(o.finish())}"
+ }
+ let local=""
+ for p in plan.local{if local!=""{local="$local,"};local="$local${std.json.encode(std.json.Value.Str {value:p.clone()})}"}
+ let o=std.json.object();o.push("Matches",std.json.decode<std.json.Value>("[$ms]")??.Null);o.push("Local",std.json.decode<std.json.Value>("[$local]")??.Null);o.push("LogULA",.Bool {value:plan.log_ula});o.push("Packet",.Str {value:packet.clone()})
+ std.json.encode(o.finish())
+}
+pub fn filter_case(v:std.json.Value)->str needs {FilterDependency}{
+ let c=ServerFilterConfig {addr_prefix:w_text(v,"addr_prefix"),tcp_ports:read_port_ranges(v.get("tcp_ports")??.Null),udp_ports:read_port_ranges(v.get("udp_ports")??.Null),tcp_listeners:read_listener_ports(v.get("tcp_listeners")??.Null),udp_listeners:read_listener_ports(v.get("udp_listeners")??.Null),on_udp:w_bool(v,"on_udp"),tcp_forward:w_bool(v,"tcp_forward"),udp_forward:w_bool(v,"udp_forward")}
+ let plan=server_filter_plan(c);let raw=wire_request(filter_plan_json(plan,w_text(v,"packet")))
+ std.json.encode(w_json_int(FilterDependency.eval(raw.view_of(),raw.len()).to_i64()))
+}
+
+

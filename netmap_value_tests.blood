@@ -1,0 +1,25 @@
+namespace bloodcat
+test "Native network map stores typed client and server views and rejects bad updates"{
+ provide {SystemDependency,NetworkMapDependency}{
+  let .Some(k)=NodePublic.from_raw32(Vec.filled(32,1u8)) else{assert false;return}
+  let .Some(d)=DiscoPublic.from_raw32(Vec.filled(32,2u8)) else{assert false;return}
+  let .Some(s)=NodePublic.from_raw32(Vec.filled(32,3u8)) else{assert false;return}
+  let .Ready {handle}=system_prepare_static() else{assert false;return}
+  let p=backend_start_plan(k,d,.Some(s),d,1)
+  assert !p.server_mode&&p.wg_addresses.len()==1
+  assert native_network_map_set(handle,p.map)
+  let raw=native_network_map_get(handle)??""
+  assert raw!=""&&(std.json.decode<std.json.Value>(raw)??.Null) is .Object{..}
+  let q=backend_start_plan(k,d,.None,d,1)
+  assert q.server_mode&&q.wg_addresses.len()==2
+  assert native_network_map_set(handle,q.map)
+  assert (native_network_map_get(handle)??"")!=raw
+  let bad=wire_request("{}")
+  let before=native_network_map_get(handle)??""
+  assert NetworkMapDependency.set(handle,bad.view_of(),bad.len())!=0
+  assert (native_network_map_get(handle)??"")==before
+  system_close(handle)
+  assert native_network_map_get(handle) is .None
+ }
+}
+

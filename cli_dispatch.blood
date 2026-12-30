@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: BSD-3-Clause
+namespace bloodcat
+// Only the first positional word chooses a command; remote command arguments and paths never redispatch.
+pub fn cli_primary_command(args:Vec<str>)->str{
+ let skip=false;for a in args{if skip{skip=false;continue};if a=="--"{return ""};if a.starts_with("--serve=")||a=="--serve"{return "serve"};if a=="--key"||a=="--derpmap-url"||a=="--allow"{skip=true;continue};if a.starts_with("-"){continue};for name in ["ping","parse","resolve","genkey","printpub","socks","serve","recv","ssh","cp","ls","forward","browse","perf","version","readme","webdist","webdev","apple-clangwrap","kit-demo","apple-test","capitest","apple-package-manifest","kit-e2e-test","directtest","release-tag","updateflakes"]{if a==name{return name.clone()}};return ""};""
+}
+test "Primary CLI command never redispatches remote arguments"{assert cli_primary_command(["--key","ssh","cp","local","tcX:ls"])=="cp";assert cli_primary_command(["ssh","tcX","ping","-c","1"])=="ssh";assert cli_primary_command(["serve","ssh"])=="serve";assert cli_primary_command(["--serve=1"])=="serve";assert cli_primary_command(["tcX","ls"])==""}
+
+
+
+

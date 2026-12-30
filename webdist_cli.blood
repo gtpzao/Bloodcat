@@ -1,0 +1,32 @@
+// SPDX-License-Identifier: BSD-3-Clause
+namespace bloodcat
+pub struct WebDistCLIConfig{pub output:str,pub web_dir:str,pub wasm:str,pub runtime_js:str,pub compiler:str,pub entry:str}
+pub enum WebDistCLIParse{Ready{config:WebDistCLIConfig},Help,Invalid{error:str}}
+pub fn parse_webdist_cli(args:Vec<str>)->WebDistCLIParse{
+ let output="";let web_dir="web";let wasm="";let runtime_js="";let compiler="blood";let entry="bloodcat_web.main";let pending=""
+ for a in args{
+  if pending!=""{if pending=="out"{output=a.clone()}else if pending=="web"{web_dir=a.clone()}else if pending=="wasm"{wasm=a.clone()}else if pending=="runtime"{runtime_js=a.clone()}else if pending=="compiler"{compiler=a.clone()}else{entry=a.clone()};pending="";continue}
+  if a=="webdist"{continue};if a=="-h"||a=="--help"{return .Help}
+  if a=="-o"||a=="--out"{pending="out";continue};if a=="--web-dir"{pending="web";continue};if a=="--wasm"{pending="wasm";continue};if a=="--runtime-js"{pending="runtime";continue};if a=="--compiler"{pending="compiler";continue};if a=="--entry"{pending="entry";continue}
+  if a.starts_with("-o="){output=a[3..a.len()].clone();continue};if a.starts_with("--web-dir="){web_dir=a[10..a.len()].clone();continue}
+  if a.starts_with("--wasm="){wasm=a[7..a.len()].clone();continue};if a.starts_with("--runtime-js="){runtime_js=a[13..a.len()].clone();continue};if a.starts_with("--compiler="){compiler=a[11..a.len()].clone();continue};if a.starts_with("--entry="){entry=a[8..a.len()].clone();continue}
+  return .Invalid{error:"unsupported webdist argument $a"}
+ }
+ if pending!=""{return .Invalid{error:"missing webdist flag value"}};if output==""{return .Invalid{error:"bloodcat-webdist: -o output directory is required"}}
+ if runtime_js==""{runtime_js=webdist_join(web_dir,"wasm_exec.js")}
+ .Ready{config:WebDistCLIConfig{output,web_dir,wasm,runtime_js,compiler,entry}}
+}
+pub fn execute_webdist_cli(args:Vec<str>)->str needs {std.sys.Fs,std.sys.Stdio,std.sys.Process}{
+ let parsed=parse_webdist_cli(args);if parsed is .Help{std.sys.Stdio.write_out("Usage: bloodcat webdist -o <dir> [--web-dir <dir>] [--wasm <file>] [--runtime-js <file>] [--compiler <path>]\n")??();return ""}
+ if parsed is .Invalid{error}{return error.clone()};let .Ready{config}=parsed else{return "invalid webdist"}
+ let wasm=config.wasm.clone()
+ if wasm==""{try{std.sys.Fs.make_dir_all(config.output)?}catch{_=>{return "webdist: output directory failed"}};wasm=webdist_join(config.output,"main.wasm");if !webdist_compile_blood(config.compiler,config.entry,wasm){return "webdist: Blood WebAssembly compilation failed"}}
+ let ok=webdist_write_from_artifacts(WebDistInput{web_dir:config.web_dir.clone(),wasm,runtime_js:config.runtime_js.clone(),output_dir:config.output.clone()})
+ if !ok{return "webdist: distribution build failed"};let out=config.output;std.sys.Stdio.write_out("built dist in $out\n")??();""
+}
+test "Webdist CLI preserves required output and default web directory"{
+ assert parse_webdist_cli(["webdist"]) is .Invalid{..}
+ let .Ready{config}=parse_webdist_cli(["webdist","-o","fixture"]) else{assert false;return};assert config.output=="fixture"&&config.web_dir=="web"&&config.runtime_js=="web/wasm_exec.js"
+ let .Ready{config:q}=parse_webdist_cli(["webdist","--web-dir=assets","--wasm=main.wasm","-o=dist"]) else{assert false;return};assert q.web_dir=="assets"&&q.wasm=="main.wasm"&&q.output=="dist"
+}
+

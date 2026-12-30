@@ -1,0 +1,23 @@
+namespace bloodcat
+test "Perf server rejects busy duplicate and unknown attachments and reuses registry"{
+ provide {PipeFixture,ConnectionDependency}{
+ let pair:[u64;2]=[0;2];assert PipeFixture.pair(mut pair,2)==0
+ let registry=PerfServerRegistry.new();let id="0102030405060708";let other="1112131415161718"
+ assert registry.register(id,1)&&!registry.register(other,1)
+ assert registry.attach(other,0,pair[0],[])=="unknown test"&&registry.attach(id,1,pair[0],[])=="stream index 1 out of range"
+ assert registry.attach(id,0,pair[0],[1u8,2,3])==""
+ assert registry.attach(id,0,pair[1],[])=="stream already attached"
+ let .Some(s)=registry.claim(id,0) else{assert false;return};assert s.handle==pair[0]&&s.pending==[1u8,2,3]&&registry.claim(id,0) is .None
+ registry.unregister(id);assert !registry.is_active(id)&&registry.register(other,1);registry.unregister(other)
+ let _=ConnectionDependency.close(pair[0]);let _=ConnectionDependency.close(pair[1]);PerfServerRegistry.dispose(move registry)
+ }
+}
+test "Perf client deadline cancels the active test and closes owned handles"{
+ provide {PipeFixture,ConnectionDependency,ContextStatusDependency,BoundedIO,TimerDependency,std.tasks.Tasks=std.tasks.PoolTasks}{
+ let p=PerfParams{proto:"tcp",direction:"up",duration:1000000000,bytes:0,streams:1,length:4096,bitrate:0,interval:0}
+ let pair:[u64;2]=[0;2];assert PipeFixture.pair(mut pair,2)==0
+ let t=PerfRuntimeTest.new(p,[1u8,2,3,4,5,6,7,8],false,PerfControlConn.new(pair[0]));let ctx=BoundedIO.context_timeout(0,30)
+ perf_client_watch(t,ctx);let q=t.snapshot();assert q.ended&&q.error=="context deadline exceeded";let _=BoundedIO.context_close(ctx);let _=ConnectionDependency.close(pair[1]);PerfRuntimeTest.dispose(move t)
+ }
+}
+

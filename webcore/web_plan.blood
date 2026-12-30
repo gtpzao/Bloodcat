@@ -1,0 +1,63 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Native typed network map and per-peer configuration. No engine or sockets.
+namespace bloodcat_web
+pub struct PeerPrefix {pub address:Vec<u8>,pub bits:u8}
+pub struct PeerConfig {pub allowed_ips:Vec<PeerPrefix>,pub psk:PresharedKey,pub hybrid:bool}
+pub struct PeerNode {pub id:u64,pub stable_id:str,pub name:str,pub user_id:i64,pub key:NodePublic,pub disco:DiscoPublic,pub addresses:Vec<PeerPrefix>,pub allowed_ips:Vec<PeerPrefix>,pub home_derp:i64}
+pub struct PeerNetworkMap {pub node_key:NodePublic,pub self_node:PeerNode,pub peers:Vec<PeerNode>}
+pub struct PeerRecord {pub id:u64,pub key:NodePublic,pub disco:DiscoPublic,pub address:Vec<u8>,pub region_id:i64}
+pub fn peer_prefix(k:NodePublic)->PeerPrefix{PeerPrefix {address:tc_addr_for_key(k),bits:128}}
+pub fn all_ipv6_prefix()->PeerPrefix{PeerPrefix {address:Vec.filled(16,0u8),bits:0}}
+pub fn server_network_map(key:NodePublic,disco:DiscoPublic,region_id:i64,records:Vec<PeerRecord>)->PeerNetworkMap{
+ let peers:Vec<PeerNode>=[]
+ let sorted=records.clone();sorted.sort_by(|a:PeerRecord,b:PeerRecord|->std.Ordering{a.id.cmp(b.id)})
+ for p in sorted{
+  let prefix=PeerPrefix {address:p.address.clone(),bits:128}
+  peers.push(PeerNode {id:p.id,stable_id:"nodeid:${p.id}",name:"client${p.id}.tailcat.",user_id:100,key:p.key.clone(),disco:p.disco.clone(),addresses:[prefix.clone()],allowed_ips:[prefix],home_derp:p.region_id})
+ }
+ let prefix=peer_prefix(key)
+ PeerNetworkMap {node_key:key.clone(),self_node:PeerNode {id:1,stable_id:"1",name:"server.tailcat.",user_id:100,key:key.clone(),disco:disco.clone(),addresses:[prefix.clone()],allowed_ips:[prefix,all_ipv6_prefix()],home_derp:region_id},peers:peers}
+}
+priv fn prefix_json(p:PeerPrefix)->std.json.Value{
+ let o=std.json.object();o.push("address",std.json.decode<std.json.Value>(std.json.encode(p.address))??.Null);o.push("bits",w_json_int(p.bits.to_i64()));o.finish()
+}
+pub fn prefixes_json(v:Vec<PeerPrefix>)->std.json.Value{
+ let rows:Vec<str>=[];for p in v{rows.push(std.json.encode(prefix_json(p)))}
+ std.json.decode<std.json.Value>("[${std.text.join(rows,",")}]")??.Null
+}
+priv fn peer_node_json(n:PeerNode)->std.json.Value{
+ let o=std.json.object();o.push("id",w_json_int(n.id.to_i64()));o.push("stable",.Str {value:n.stable_id.clone()});o.push("name",.Str {value:n.name.clone()});o.push("user",w_json_int(n.user_id));o.push("key",.Str {value:n.key.text()});o.push("disco",.Str {value:n.disco.text()});o.push("addresses",prefixes_json(n.addresses));o.push("allowed",prefixes_json(n.allowed_ips));o.push("region",w_json_int(n.home_derp));o.finish()
+}
+pub fn network_map_json(m:PeerNetworkMap)->str{
+ let o=std.json.object();o.push("node_key",.Str {value:m.node_key.text()});o.push("self_node",peer_node_json(m.self_node))
+ let peers:Vec<str>=[];for p in m.peers{peers.push(std.json.encode(peer_node_json(p)))}
+ o.push("peers",std.json.decode<std.json.Value>("[${std.text.join(peers,",")}]")??.Null)
+ std.json.encode(o.finish())
+}
+
+pub fn client_network_map(k:NodePublic,d:DiscoPublic,server:NodePublic,server_disco:DiscoPublic,region_id:i64)->PeerNetworkMap{
+ let own=peer_prefix(k);let other=peer_prefix(server)
+ let own_node=PeerNode {id:2,stable_id:"2",name:"client.tailcat.",user_id:100,key:k.clone(),disco:d.clone(),addresses:[own],allowed_ips:[],home_derp:region_id}
+ let server_node=PeerNode {id:1,stable_id:"1",name:"server.tailcat.",user_id:100,key:server.clone(),disco:server_disco.clone(),addresses:[other.clone()],allowed_ips:[other,all_ipv6_prefix()],home_derp:region_id}
+ PeerNetworkMap {node_key:k.clone(),self_node:own_node,peers:[server_node]}
+}
+pub struct BackendStartPlan {pub map:PeerNetworkMap,pub wg_addresses:Vec<PeerPrefix>,pub router_local:Vec<PeerPrefix>,pub server_mode:bool}
+pub fn backend_start_plan(k:NodePublic,d:DiscoPublic,server:Option<NodePublic>,server_d:DiscoPublic,region_id:i64)->BackendStartPlan{
+ let own=peer_prefix(k)
+ if server is .Some(s){
+  if !node_public_zero(s){return BackendStartPlan {map:client_network_map(k,d,s,server_d,region_id),wg_addresses:[own.clone()],router_local:[own],server_mode:false}}
+ }
+ BackendStartPlan {map:server_network_map(k,d,region_id,[]),wg_addresses:[own.clone(),all_ipv6_prefix()],router_local:[own],server_mode:true}
+}
+
+pub fn tc_addr_for_key(k:NodePublic)->Vec<u8>{let a:Vec<u8>=[253,122,17,92,161,224];let raw=k.raw_bytes();for i in 0..10{a.push(raw.get(i)??0)};a}
+priv fn node_public_zero(k:NodePublic)->bool{for b in k.raw_bytes(){if b!=0{return false}};true}
+pub fn browser_plan_case(v:std.json.Value)->str{
+ let .Some(k)=NodePublic.parse(w_text(v,"self")) else{return "null"};let .Some(d)=DiscoPublic.from_raw32(disco_json_bytes(v.get("self_disco")??.Null)) else{return "null"};let .Some(sd)=DiscoPublic.from_raw32(disco_json_bytes(v.get("server_disco")??.Null)) else{return "null"};let plan=backend_start_plan(k,d,NodePublic.parse(w_text(v,"server")),sd,w_int(v,"region"));let map=plan.map
+ if plan.server_mode{let records:Vec<PeerRecord>=[];if (v.get("peers")??.Null) is .List{items}{for i in 0..items.len(){let p=items.get(i);let .Some(pk)=NodePublic.parse(w_text(p,"key")) else{return "null"};let .Some(pd)=DiscoPublic.from_raw32(disco_json_bytes(p.get("disco")??.Null)) else{return "null"};records.push(PeerRecord{id:w_int(p,"id").to_u64(),key:pk.clone(),disco:pd,address:tc_addr_for_key(pk),region_id:w_int(p,"region")})}};map=server_network_map(k,d,w_int(v,"region"),records)}
+ let o=std.json.object();o.push("map",std.json.decode<std.json.Value>(network_map_json(map))??.Null);o.push("wg",prefixes_json(plan.wg_addresses));o.push("router",prefixes_json(plan.router_local));o.push("server_mode",.Bool{value:plan.server_mode});if w_text(v,"op")=="runtime"{let prefix=ula_text(k);let filter=if plan.server_mode{server_filter_plan(ServerFilterConfig{addr_prefix:prefix.clone(),tcp_ports:.None,udp_ports:.Some([]),tcp_listeners:[],udp_listeners:[],on_udp:false,tcp_forward:false,udp_forward:false})}else{FilterPlan{matches:[],local:[prefix.clone()],log_ula:true}};o.push("filter",std.json.decode<std.json.Value>(filter_plan_json(filter,""))??.Null);let cb=std.json.object();cb.push("map",std.json.decode<std.json.Value>(network_map_json(map))??.Null);let rows:Vec<str>=[];for p in map.peers{let r=std.json.object();r.push("key",.Str{value:p.key.text()});r.push("allowed",prefixes_json(p.allowed_ips));r.push("hybrid",.Bool{value:w_bool(v,"hybrid")});rows.push(std.json.encode(r.finish()))};cb.push("configs",std.json.decode<std.json.Value>("[${std.text.join(rows,",")}]")??.Null);cb.push("default_peer",.Str{value:if plan.server_mode{""}else{w_text(v,"server")}});o.push("callbacks",cb.finish());o.push("self_addr",.Str{value:prefix[0..prefix.len()-4].clone()})};std.json.encode(o.finish())
+}
+@export("bc_web_plan") pub fn web_plan(input:Option<std.ffi.MutPtr<u8>>,n:u64,output:Option<std.ffi.MutPtr<u8>>,cap:u64)->i64{
+ provide {std.Unsafe}{let .Some(src)=input else{return -1};let .Some(dst)=output else{return -1};if n>1048576||cap>1048576{return -1};let raw:Vec<u8>=[];for i in 0..n{raw.push(src.read_at(i))};let result=browser_plan_case(std.json.decode<std.json.Value>(std.text.from_utf8(raw)??"null")??.Null);if result.len()>cap{return -2};for i in 0..result.len(){dst.write_at(i,result.byte(i))};result.len().to_i64()}
+}
+pub fn ula_text(k:NodePublic)->str{let a=tc_addr_for_key(k);let s="";for i in 0..8{if i>0{s="$s:"};let v=(a.get(i*2)??0).to_u64()*256+(a.get(i*2+1)??0).to_u64();std.text.push_hex_u64(mut s,v,1)};"$s/128"}

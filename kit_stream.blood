@@ -1,0 +1,86 @@
+// SPDX-License-Identifier: BSD-3-Clause
+namespace bloodcat
+pub struct KitConnectionFlags{pub reading:bool,pub writing:bool,pub eof:bool,pub pending:Option<KitError>}
+pub struct KitConnection{pub handle:u64,pub info:KitResourceInfo,pub local_port:Option<u16>,priv flags:std.sync.Mutex<KitConnectionFlags>}
+pub fn KitConnection.new(handle:u64,info:KitResourceInfo)->KitConnection{
+ KitConnection{handle,info:info.clone(),local_port:kit_local_port(info),flags:std.sync.Mutex.new(KitConnectionFlags{reading:false,writing:false,eof:false,pending:.None})}
+}
+pub fn KitConnection.begin(c:KitConnection,write:bool)->Option<KitError>{
+ c.flags.with(|mut x:KitConnectionFlags|->Option<KitError>{
+  if write{if x.writing{return .Some(.InvalidArgument{message:"a write is already in progress"})};x.writing=true}
+  else{if x.reading{return .Some(.InvalidArgument{message:"a receive is already in progress"})};x.reading=true};.None
+ })
+}
+pub fn KitConnection.end(c:KitConnection,write:bool){c.flags.with(|mut x:KitConnectionFlags|{if write{x.writing=false}else{x.reading=false};()})}
+pub enum KitReadResult{Ready{bytes:Vec<u8>},Invalid{error:KitError}}
+pub enum KitReadPreflight{Continue,Complete{result:KitReadResult}}
+pub fn KitConnection.read_preflight(c:KitConnection)->KitReadPreflight{
+ c.flags.with(|mut x:KitConnectionFlags|->KitReadPreflight{
+  if x.pending is .Some(e){let value=e.clone();x.pending=.None;return .Complete{result:.Invalid{error:value}}}
+  if x.eof{return .Complete{result:.Ready{bytes:[]}}};.Continue
+ })
+}
+pub fn KitConnection.finish_read(c:KitConnection,io:CapiDeadlineIOResult)->KitReadResult{
+ let e:Option<KitError>=if io.code==CAPI_EOF{.None}else{kit_status_error(io.code,.None)}
+ c.flags.with(|mut x:KitConnectionFlags|->KitReadResult{
+  if io.code==CAPI_EOF{x.eof=true}
+  if io.count>0{x.pending=e.clone();return .Ready{bytes:io.bytes.clone()}}
+  if e is .Some(err){return .Invalid{error:err.clone()}};.Ready{bytes:[]}
+ })
+}
+pub fn KitConnection.receive(c:KitConnection,s:CapiLiveStore,token:u64,max_len:i64)->KitReadResult needs {NativeConnIO,TimerDependency,std.tasks.Tasks}{
+ if max_len<=0{return .Invalid{error:.InvalidArgument{message:"maxLength must be positive"}}}
+ if c.begin(false) is .Some(error){return .Invalid{error:error.clone()}}
+ let q=c.read_preflight();let out=if q is .Complete{result}{result.clone()}else{c.finish_read(s.conn_io(c.handle,token,false,[],max_len.to_u64()))};c.end(false);out
+}
+pub enum KitWriteResult{Complete,Invalid{error:KitError},Partial{failure:KitPartialWrite}}
+pub fn kit_write_error(written:u64,error:KitError)->KitWriteResult{if written==0{.Invalid{error:error.clone()}}else{.Partial{failure:KitPartialWrite{bytes_written:written,underlying:error.clone()}}}}
+pub fn KitConnection.send(c:KitConnection,s:CapiLiveStore,token:u64,data:Vec<u8>)->KitWriteResult needs {NativeConnIO,TimerDependency,std.tasks.Tasks}{
+ if c.begin(true) is .Some(error){return .Invalid{error:error.clone()}}
+ let offset=0u64;let result:KitWriteResult=.Complete
+ while offset<data.len(){let part:Vec<u8>=[];for i in offset..data.len(){part.push(data.get(i)??0u8)}
+  let q=s.conn_io(c.handle,token,true,part,0);if q.count>0{offset+=q.count.to_u64()}
+  if kit_status_error(q.code,.None) is .Some(e){result=kit_write_error(offset,e);break}
+  if q.count<=0{result=kit_write_error(offset,.Internal{message:"C write made no progress"});break}
+ }
+ c.end(true);result
+}
+pub fn KitConnection.close_write(c:KitConnection,s:CapiLiveStore,token:u64)->Option<KitError> needs {NativeConnIO,TimerDependency}{
+ if c.begin(true) is .Some(e){return .Some(e.clone())};let q=kit_status_error(s.conn_halfclose(c.handle,token),.None);c.end(true);q
+}
+pub fn KitConnection.dispose(move c:KitConnection){let _=std.sync.Mutex.into_inner(move c.flags)}
+pub struct KitListener{pub handle:u64,pub port:u16}
+pub enum KitConnectionResult{Ready{connection:KitConnection},Invalid{error:KitError}}
+pub fn kit_adopt(s:CapiLiveStore,raw:u64,token:u64)->KitConnectionResult needs {TimerDependency,DERPQueueDependency,EngineLifecycleDependency,SystemDependency,BroadcastLatchDependency,RendezvousDependency,ServerEngine,ConnectionDependency,FlowQueueDependency}{
+ let q=s.conn_info(raw,token);if kit_status_error(w_int(q,"code"),.None) is .Some(e){let _=s.close(raw);return .Invalid{error:e.clone()}}
+ .Ready{connection:KitConnection.new(raw,kit_resource_info(q.get("info")??.Null))}
+}
+pub fn KitListener.accept(l:KitListener,s:CapiLiveStore,token:u64)->KitConnectionResult needs {BoundedIO,TimerDependency,std.tasks.Tasks,RendezvousDependency,NativeConnIO,ConnectionDependency,DERPQueueDependency,EngineLifecycleDependency,SystemDependency,BroadcastLatchDependency,ServerEngine,FlowQueueDependency}{
+ let q=s.listener_accept(l.handle,token);if kit_status_error(q.code,.None) is .Some(e){return .Invalid{error:e.clone()}};kit_adopt(s,q.handle,token)
+}
+test "Kit stream gates allow independent receive and send and retain deferred error"{
+ let c=KitConnection.new(1,kit_resource_info(.Null))
+ assert c.begin(false) is .None;assert c.begin(true) is .None;assert c.begin(false) is .Some(_);assert c.begin(true) is .Some(_)
+ let out=c.finish_read(CapiDeadlineIOResult{count:2,code:CAPI_TIMEOUT,bytes:[1u8,2u8]});assert out is .Ready{..}
+ assert c.read_preflight() is .Complete{..};assert c.read_preflight() is .Continue
+ let out=c.finish_read(CapiDeadlineIOResult{count:0,code:CAPI_EOF,bytes:[]});assert out is .Ready{..};assert c.read_preflight() is .Complete{..}
+ c.end(true);c.end(false);assert c.begin(true) is .None;c.end(true);KitConnection.dispose(move c)
+ assert kit_write_error(2,.Timeout) is .Partial{..};assert kit_write_error(0,.Closed) is .Invalid{..}
+}
+
+
+
+test "Kit stream sends receives and closes actual native memory pipe"{
+ provide {NativeConnIO,PipeFixture,TimerDependency,std.tasks.Tasks=std.tasks.PoolTasks,DERPQueueDependency,EngineLifecycleDependency,SystemDependency,BroadcastLatchDependency,RendezvousDependency,ServerEngine.HostedFallback,ConnectionDependency,FlowQueueDependency}{
+  let s=CapiLiveStore.new();let ids:[u64;2]=[0,0];assert PipeFixture.pair(mut ids,2)==0
+  let parent=s.registry.register("fixture",0,CAPI_OK)
+  let a=s.publish_conn(parent.handle,ids[0],1);let b=s.publish_conn(parent.handle,ids[1],1);assert a.code==0&&b.code==0
+  let .Ready{connection:left}=kit_adopt(s,a.handle,0) else{assert false;return}
+  let .Ready{connection:right}=kit_adopt(s,b.handle,0) else{assert false;return}
+  let outcome=scope(max_concurrency=2){let tx=fork{left.send(s,0,[7u8,8u8,9u8])};let rx=right.receive(s,0,32);let sent=std.tasks.Task.join_ok(move tx);assert sent is .Complete;rx}
+  let .Ready{bytes}=outcome else{assert false;return};assert bytes.len()==3&&(bytes.get(0)??0u8)==7u8&&(bytes.get(2)??0u8)==9u8
+  let _=s.close(left.handle);let _=s.close(right.handle);KitConnection.dispose(move left);KitConnection.dispose(move right);CapiLiveStore.dispose(move s)
+ }
+}
+
+

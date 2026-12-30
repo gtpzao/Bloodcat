@@ -1,0 +1,81 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Shared Blood state for one performance test, isolated from transport.
+namespace bloodcat
+pub struct PerfAttachedStream{pub handle:u64,pub pending:Vec<u8>}
+pub struct PerfRuntimeSnapshot{pub attached:i64,pub ready:bool,pub peer_done:bool,pub peer_result:bool,pub ended:bool,pub error:str,pub send_bytes:i64,pub recv_bytes:i64,pub send_datagrams:i64,pub recv_datagrams:i64}
+priv struct PerfRuntimeState{
+ pub streams:Vec<PerfAttachedStream>,pub attached:i64,pub ready:bool,pub peer_done:bool,pub peer_result:bool,pub ended:bool,pub error:str,
+ pub peer_sent:Option<PerfStats>,pub peer_received:Option<PerfStats>,pub rtt:PerfRTTStats,pub measuring:bool,pub progress:bool,pub send_intervals:Vec<PerfInterval>,pub recv_intervals:Vec<PerfInterval>,
+ pub send_bytes:i64,pub recv_bytes:i64,pub send_datagrams:i64,pub recv_datagrams:i64
+}
+pub struct PerfRuntimeTest{pub params:PerfParams,pub id:Vec<u8>,pub server:bool,pub control:PerfControlConn,priv state:std.sync.Mutex<PerfRuntimeState>}
+pub fn PerfRuntimeTest.new(p:PerfParams,id:Vec<u8>,server:bool,move ctrl:PerfControlConn)->PerfRuntimeTest{
+ let streams:Vec<PerfAttachedStream>=[]
+ for i in 0..p.streams.to_u64(){streams.push(PerfAttachedStream{handle:0,pending:[]})}
+ PerfRuntimeTest{params:p.clone(),id:id.clone(),server:server,control:move ctrl,state:std.sync.Mutex.new(PerfRuntimeState{
+ streams:move streams,attached:0,ready:false,peer_done:false,peer_result:false,ended:false,error:"",
+ peer_sent:.None,peer_received:.None,rtt:PerfRTTStats.new(),measuring:false,progress:false,send_intervals:[],recv_intervals:[],send_bytes:0,recv_bytes:0,send_datagrams:0,recv_datagrams:0})}
+}
+pub fn PerfRuntimeTest.attach(t:PerfRuntimeTest,index:i64,h:u64,pending:Vec<u8>)->bool{
+ if index<0||index>=t.params.streams||h==0{return false}
+ t.state.with(|mut s:PerfRuntimeState|->bool{
+  let i=index.to_u64();if s.ended||((s.streams.get(i)??PerfAttachedStream{handle:0,pending:[]}).handle)!=0{return false}
+  s.streams[i]=PerfAttachedStream{handle:h,pending:pending.clone()};s.attached+=1;true
+ })
+}
+pub fn PerfRuntimeTest.stream(t:PerfRuntimeTest,index:i64)->Option<PerfAttachedStream>{
+ if index<0||index>=t.params.streams{return .None}
+ t.state.with(|mut s:PerfRuntimeState|->Option<PerfAttachedStream>{
+  let q=s.streams.get(index.to_u64())??PerfAttachedStream{handle:0,pending:[]};if q.handle==0{.None}else{.Some(q)}
+ })
+}
+pub fn PerfRuntimeTest.snapshot(t:PerfRuntimeTest)->PerfRuntimeSnapshot{
+ t.state.with(|mut s:PerfRuntimeState|->PerfRuntimeSnapshot{PerfRuntimeSnapshot{attached:s.attached,ready:s.ready,peer_done:s.peer_done,peer_result:s.peer_result,ended:s.ended,error:s.error.clone(),send_bytes:s.send_bytes,recv_bytes:s.recv_bytes,send_datagrams:s.send_datagrams,recv_datagrams:s.recv_datagrams}})
+}
+pub fn PerfRuntimeTest.count(t:PerfRuntimeTest,send:bool,n:i64,datagrams:i64){
+ t.state.with(|mut s:PerfRuntimeState|{if send{s.send_bytes+=n;s.send_datagrams+=datagrams}else{s.recv_bytes+=n;s.recv_datagrams+=datagrams};()})
+}
+pub fn PerfRuntimeTest.reported(t:PerfRuntimeTest)->bool{
+ let q=t.snapshot();perf_peer_reported(t.params.direction,t.server,q.peer_done,q.peer_result)
+}
+pub fn PerfRuntimeTest.finish(t:PerfRuntimeTest,error:str) needs {ConnectionDependency}{
+ let handles=t.state.with(|mut s:PerfRuntimeState|->Vec<u64>{
+  if s.ended{return []};s.ended=true;s.error=error.clone();let v:Vec<u64>=[t.control.handle];for q in s.streams{if q.handle!=0{v.push(q.handle)}};v
+ });for h in handles{let _=ConnectionDependency.close(h)}
+}
+pub fn PerfRuntimeTest.read_control(t:PerfRuntimeTest) needs {NativeConnIO,NetParseDependency,TimerDependency,ConnectionDependency,std.sys.Clock}{
+ while true{
+  let read=t.control.recv()
+  if read.error!=""{if !t.snapshot().ended&&!t.reported(){let e=read.error;t.finish("control connection: $e")};return}
+  let m=perf_message_from(read.message)
+  if m.kind=="ping"{let _=t.control.send(PerfMessage{kind:"pong",params:.None,id:"",stream:0,error:"",t:m.t,stats:.None})}
+  else if m.kind=="pong"{let elapsed=std.time.wall_ns()-m.t;t.state.with(|mut s:PerfRuntimeState|{s.rtt.record(elapsed);()})}
+  else if m.kind=="ready"{t.state.with(|mut s:PerfRuntimeState|{s.ready=true;()})}
+  else if m.kind=="done"{t.state.with(|mut s:PerfRuntimeState|{s.peer_sent=m.stats;s.peer_done=true;()})}
+  else if m.kind=="result"{t.state.with(|mut s:PerfRuntimeState|{s.peer_received=m.stats;s.peer_result=true;()})}
+  else if m.kind=="error"{let e=m.error;t.finish("peer: $e");return}
+ }
+}
+pub fn PerfRuntimeTest.dispose(move t:PerfRuntimeTest){let _=std.sync.Mutex.into_inner(move t.state);PerfControlConn.dispose(move t.control)}
+
+
+
+
+pub struct PerfRuntimePeerReports{pub sent:Option<PerfStats>,pub received:Option<PerfStats>,pub rtt:PerfRTTStats}
+pub fn PerfRuntimeTest.peer_reports(t:PerfRuntimeTest)->PerfRuntimePeerReports{
+ t.state.with(|mut s:PerfRuntimeState|->PerfRuntimePeerReports{PerfRuntimePeerReports{sent:s.peer_sent.clone(),received:s.peer_received.clone(),rtt:s.rtt.clone()}})
+}
+
+
+pub fn PerfRuntimeTest.set_measuring(t:PerfRuntimeTest,yes:bool){t.state.with(|mut s:PerfRuntimeState|{s.measuring=yes;()})}
+pub fn PerfRuntimeTest.measuring(t:PerfRuntimeTest)->bool{t.state.with(|mut s:PerfRuntimeState|->bool{s.measuring&&!s.ended})}
+pub fn PerfRuntimeTest.add_intervals(t:PerfRuntimeTest,send:PerfInterval,receive:PerfInterval){
+ t.state.with(|mut s:PerfRuntimeState|{if perf_sends(t.params.direction,t.server){s.send_intervals.push(send.clone())};if perf_receives(t.params.direction,t.server){s.recv_intervals.push(receive.clone())};()})
+}
+pub fn PerfRuntimeTest.intervals(t:PerfRuntimeTest,send:bool)->Vec<PerfInterval>{
+ t.state.with(|mut s:PerfRuntimeState|->Vec<PerfInterval>{if send{s.send_intervals.clone()}else{s.recv_intervals.clone()}})
+}
+
+pub fn PerfRuntimeTest.set_progress(t:PerfRuntimeTest,yes:bool){t.state.with(|mut s:PerfRuntimeState|{s.progress=yes;()})}
+pub fn PerfRuntimeTest.progress(t:PerfRuntimeTest)->bool{t.state.with(|mut s:PerfRuntimeState|->bool{s.progress})}
+pub fn PerfRuntimeTest.last_rtt(t:PerfRuntimeTest)->i64{t.state.with(|mut s:PerfRuntimeState|->i64{s.rtt.last})}

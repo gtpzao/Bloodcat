@@ -1,0 +1,21 @@
+// Deprecated ConnBlob compatibility; all behavior delegates to the same Addr implementation.
+namespace bloodcat
+// Addr and deprecated ConnBlob use the same native str representation; Blood has no bare alias declaration.
+pub fn ConnInfo.conn_blob(c:ConnInfo)->Option<str> needs {CborBridge,CryptoDependency}{conn_info_addr(c)}
+pub fn conn_info_conn_blob(c:ConnInfo)->Option<str> needs {CborBridge,CryptoDependency}{c.conn_blob()}
+pub fn parse_conn_blob_raw(addr:str)->Option<WireConnInfo> needs {CborBridge}{parse_addr_raw(addr)}
+pub fn parse_conn_blob(addr:str)->AddrResult needs {CborBridge}{parse_addr(addr)}
+pub fn ServerRuntime.conn_blob(r:ServerRuntime)->Option<str> needs {ServerEngine}{r.tailcat_addr()}
+pub fn NativeServerOwner.tailcat_addr(o:NativeServerOwner)->Option<str> needs {IdentityDependency,CborBridge,CryptoDependency}{
+ let .Some(p)=o.plan() else{return .None}
+ let .Some(k)=p.node.public() else{return .None}
+ let .Some(d)=disco_public_for_node(p.node) else{return .None}
+ let dm=std.json.decode<std.json.Value>(p.derp_json)??.Null
+ let regions:Vec<WireRegion>=[]
+ if (dm.get("Regions")??.Null) is .Object {values,..}{for i in 0..values.len(){regions.push(wire_region_of(values.get(i)))}}
+ if regions.len()==0{return .None}
+ conn_info_addr(ConnInfo {server_public:k,server_disco_public:d,psk:p.psk.marshal_binary(),hybrid:p.hybrid,regions:move regions,region_id:0})
+}
+
+
+

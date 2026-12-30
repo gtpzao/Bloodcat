@@ -1,0 +1,51 @@
+// Process-scoped default DERP cache owner. The CLI may supply a disk layer;
+// the library default is shared for the lifetime of its runtime.
+namespace bloodcat
+pub fn runtime_derp_case(v:std.json.Value)->str needs {HTTPBytesDependency,DerpJSONDependency,BoundedIO,NetcheckDependency,DerpStore}{
+ let url=w_text(v,"url");let o=std.json.object()
+ let opts:Vec<DerpOption>=[.URL {url:url.clone()}]
+ if w_bool(v,"server"){opts.push(.ForServer)}
+ let ctx:u64=if w_bool(v,"cancel"){BoundedIO.context_new()}else{0}
+ if ctx!=0{let _=BoundedIO.context_cancel(ctx)}
+ if w_text(v,"op")=="expand"{
+  let r=expand_derp_options(ctx,w_int(v,"id"),[],opts,false,true)
+  if r is .Ok {expanded}{
+   o.push("id",w_json_int(expanded.id))
+   if expanded.regions.len()==0{o.push("regions",.Null)}else{o.push("regions",std.json.decode<std.json.Value>("[${std.text.join(expanded.regions,",")}]")??.Null)}
+  }
+  if r is .Invalid {error}{o.push("error",.Str {value:error.clone()})}
+ }else{
+  let r=fetch_derp_options(ctx,opts)
+  if r is .Ok {map_json}{o.push("map",std.json.decode<std.json.Value>(map_json)??.Null)}
+  if r is .Invalid {error}{o.push("error",.Str {value:error.clone()})}
+ }
+ if ctx!=0{let _=BoundedIO.context_close(ctx)}
+ std.json.encode(o.finish())
+}
+priv fn runtime_derp_dispatch(v:std.json.Value,cache:DerpCache)->str needs {std.sys.Env,std.sys.Fs,std.sys.Clock,HTTPBytesDependency,DerpJSONDependency,BoundedIO,NetcheckDependency}{
+ // This harness is isolated: it accepts only the loopback mock and a cache root
+ // explicitly supplied by the oracle. The runtime library itself is not restricted.
+ let base=std.os.env("BLOODCAT_ISOLATED_DERP_BASE")??""
+ let expected_root=std.os.env("BLOODCAT_ISOLATED_CACHE_ROOT")??""
+ if !base.starts_with("http://127.0.0.1:")||!base.ends_with("/")||!w_text(v,"url").starts_with(base){return "{\"error\":\"isolated fixture required\"}"}
+ if w_text(v,"store")=="disk"{
+  let .Ok {path}=user_cache_root() else{return "{\"error\":\"isolated root required\"}"}
+  if expected_root==""||path!=expected_root{return "{\"error\":\"isolated root required\"}"}
+  provide {DerpStore.UserCache}{runtime_derp_case(v)}
+ }else{
+  provide {DerpStore.Memory(cache)}{runtime_derp_case(v)}
+ }
+}
+priv fn runtime_derp_rows(data:str,cache:DerpCache) needs {std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Stdio,HTTPBytesDependency,DerpJSONDependency,BoundedIO,NetcheckDependency} fails {std.sys.IoError,std.Malformed,std.json.Bad}{
+ for l in data.lines(){
+  if !l.is_empty(){let v=std.json.decode<std.json.Value>(l)?;let result=runtime_derp_dispatch(v,cache);std.sys.Stdio.write_out("$result\n")?}
+ }
+}
+pub fn run_derp_runtime(data:str) needs {std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Stdio,HTTPBytesDependency,DerpJSONDependency,BoundedIO,NetcheckDependency} fails {std.sys.IoError,std.Malformed,std.json.Bad}{
+ let cache=DerpCache.new()
+ // Scope the owner across every operation; a failure must still release it.
+ let r:Option<str>=try{runtime_derp_rows(data,cache)?;.None}catch{std.sys.IoError {kind,path}=>.Some("runtime IO failure: $path"),std.Malformed{..}=>.Some("malformed runtime data"),std.json.Bad{..}=>.Some("invalid runtime row")}
+ DerpCache.close(move cache)
+ if r is .Some(error){std.sys.Stdio.write_out("$error\n")?}
+}
+

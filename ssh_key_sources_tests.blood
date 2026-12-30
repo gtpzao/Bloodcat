@@ -1,0 +1,50 @@
+namespace bloodcat
+test "SSH source GitHub username contract and literal recognition"{
+ assert github_username_valid("a");assert github_username_valid("Alice-9");assert !github_username_valid("-alice");assert !github_username_valid("alice-");assert !github_username_valid("a_b")
+ assert looks_like_ssh_public_key("ssh-ed25519 malformed");assert looks_like_ssh_public_key("ecdsa-x");assert looks_like_ssh_public_key("sk-x");assert !looks_like_ssh_public_key("fixture")
+}
+test "SSH key sources literal, empty, validation errors and context lifetime"{
+ provide {BoundedIO,SSHKeyDependency}{
+  let a="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB fixture"
+  if load_ssh_authorized_keys_from("http://127.0.0.1:1/",a) is .Ok {texts}{assert texts.len()==1;assert (texts.get(0)??"")==a}else{assert false}
+  if load_ssh_authorized_keys_from("http://127.0.0.1:1/",",") is .Invalid {error}{assert error=="source 1 is empty"}else{assert false}
+  if load_ssh_authorized_keys_from("http://127.0.0.1:1/","-alice@github") is .Invalid {error}{assert error.contains("invalid GitHub username")}else{assert false}
+  if load_ssh_authorized_keys_from("http://127.0.0.1:1/","ssh-ed25519 bad") is .Invalid {error}{assert error.contains("invalid SSH public key")}else{assert false}
+  let h=BoundedIO.context_new();assert h!=0;assert BoundedIO.context_cancel(h)==0;assert BoundedIO.context_close(h)==0;assert BoundedIO.context_close(h)!=0
+ }
+}
+priv fn source_test_config()->std.json.Value needs {std.sys.Env,BoundedIO}{
+ let cfg=std.os.env("BLOODCAT_NATIVE_SSH_FIXTURE")??""
+ let raw=key_io(0,cfg,"",false)
+ std.json.decode<std.json.Value>(w_text(raw,"Text"))??.Null
+}
+test "original LoadSSHAuthorizedKeysLiteralAndFile"{
+ provide {std.sys.Host,BoundedIO,SSHKeyDependency}{
+  let v=source_test_config();let root=w_text(v,"root");let base=w_text(v,"base");let key=w_text(v,"literal")
+  assert root!=""&&base.starts_with("http://127.0.0.1:")&&key!=""
+  let s="$key,$root\\authorized_keys"
+  if load_ssh_authorized_keys_from(base,s) is .Ok {texts}{assert texts.len()==2;assert validate_ssh_authorized_keys(texts) is .None}else{assert false}
+ }
+}
+test "original LoadSSHAuthorizedKeysGitHub via isolated mock checks path and UA"{
+ provide {std.sys.Host,BoundedIO,SSHKeyDependency}{
+  let v=source_test_config();let base=w_text(v,"base");let key=w_text(v,"literal");assert base.starts_with("http://127.0.0.1:")
+  if load_ssh_authorized_keys_from(base,"alice@github") is .Ok {texts}{assert texts.len()==1;assert (texts.get(0)??"")=="$key\n"}else{assert false}
+ }
+}
+test "original LoadSSHAuthorizedKeysErrors and size limit"{
+ provide {std.sys.Host,BoundedIO,SSHKeyDependency}{
+  let v=source_test_config();let root=w_text(v,"root");let base=w_text(v,"base");assert root!=""&&base.starts_with("http://127.0.0.1:")
+  let rows:Vec<(str,str)>=[("$root\\missing","reading"),("$root\\malformed","line 1"),("$root\\empty","no SSH public keys"),("ssh-ed25519 not-base64","invalid SSH public key"),(",","source 1 is empty"),("-alice@github","invalid GitHub username"),("$root\\huge","larger than 1048576 bytes")]
+  for row in rows{if load_ssh_authorized_keys_from(base,row.0) is .Invalid {error}{assert error.contains(row.1)}else{assert false}}
+ }
+}
+test "original LoadSSHAuthorizedKeysGitHubErrors and cancel"{
+ provide {std.sys.Host,BoundedIO,SSHKeyDependency}{
+  let base=w_text(source_test_config(),"base");assert base.starts_with("http://127.0.0.1:")
+  for row in [("missing@github","404 Not Found"),("malformed@github","line 1"),("empty@github","no SSH public keys"),("oversize@github","larger than 1048576 bytes")]{if load_ssh_authorized_keys_from(base,row.0) is .Invalid {error}{assert error.contains(row.1)}else{assert false}}
+  let h=BoundedIO.context_new();assert h!=0;assert BoundedIO.context_cancel(h)==0
+  if load_ssh_authorized_keys_context(h,base,"alice@github") is .Invalid {error}{assert error.contains("context canceled")}else{assert false}
+  assert BoundedIO.context_close(h)==0
+ }
+}

@@ -1,0 +1,63 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Client stdio transfer policy. The transport is the guarded native client.
+namespace bloodcat
+pub fn cli_conn_to_stdout(h:u64)->str needs {NativeConnIO,std.sys.Stdio}{
+ let buf:Vec<u8>=Vec.filled(32768,0u8)
+ while true{
+  let r=native_conn_read(h,mut buf)
+  if r.count>0{
+   let out:Vec<u8>=[];for i in 0..r.count.to_u64(){out.push(buf.get(i)??0)}
+   let ok=try{std.sys.Stdio.write_out(out.view_of())?;true}catch{std.sys.IoError{..}=>false}
+   if !ok{return "stdout write failed"}
+  }
+  if r.status==1{return ""}
+  if r.status!=0||r.count<0{return "connection read failed"}
+ }
+ ""
+}
+priv fn cli_stdin_to_conn(h:u64)->str needs {NativeConnIO,std.sys.Stdio,ProxyShutdownDependency}{
+ let buf=std.bytes.Bytes.with_capacity(32768)
+ while true{
+  buf.clear();let n=try{std.sys.Stdio.read_in(mut buf)?}catch{std.sys.IoError{..}=>return "stdin read failed"}
+  if n==0{break}
+  let raw:Vec<u8>=[];for i in 0..n{raw.push(buf.view_of()[i])}
+  let status:[i32;1]=[4];let sent=NativeConnIO.io(h,1,mut raw.view_of_mut(),n,mut status)
+  if status[0]!=0||sent!=n.to_i64(){return "connection write failed"}
+ }
+ if ProxyShutdownDependency.write(h)!=1{return "CloseWrite unavailable"}
+ ""
+}
+pub enum ClientDestination{Port{port:u16},Address{address:str},Invalid{error:str}}
+pub fn client_destination(s:str)->ClientDestination needs {NetParseDependency}{
+ if s==""{return .Port{port:1}}
+ if !s.contains(":"){
+  let p=std.num.parse_u64(s)??65536
+  if p>65535{return .Invalid{error:"invalid port number $s"}}
+  return .Port{port:p.to_u16()}
+ }
+ if !w_bool(net_parse("flow","",s,"",""),"valid"){return .Invalid{error:"invalid IP:port $s"}}
+ .Address{address:s.clone()}
+}
+pub layer ClientSessionRunner.StdioTransfer(dest:ClientDestination):ClientSessionRunner needs {std.sys.Stdio,BoundedIO,EngineContextDial,EngineLocalDialDependency,NetParseDependency,NativeConnIO,ConnectionDependency,ProxyShutdownDependency,EngineDrainDependency,std.tasks.Tasks}{
+ fn run(c:NativeClientRuntime,ctx:u64)->str{
+  let dial_ctx=BoundedIO.context_timeout(ctx,10000)
+  let result:ClientConnectionResult=if dest is .Port{port}{c.dial_ready_port(dial_ctx,false,port)}else if dest is .Address{address}{c.dial_ready_ip(dial_ctx,false,address)}else{.Invalid{error:"invalid destination"}}
+  let _=BoundedIO.context_close(dial_ctx)
+  if result is .Invalid{error}{return "Dial: $error"}
+  let .Opened{handle}=result else{return "Dial failed"}
+  let e=cli_transfer_pumps(handle)
+  let _=ConnectionDependency.close(handle)
+  let drain=BoundedIO.context_timeout(0,5000);let _=c.drain_tcp(drain);let _=BoundedIO.context_close(drain)
+  e
+ }
+}
+priv fn cli_transfer_pumps(handle:u64)->str needs {NativeConnIO,std.sys.Stdio,ProxyShutdownDependency,std.tasks.Tasks}{
+ provide {Arena,std.tasks.Tasks=std.tasks.PoolTasks}{
+  scope(max_concurrency=2){
+   let pump=fork{cli_stdin_to_conn(handle)}
+   let read=cli_conn_to_stdout(handle)
+   let write=std.tasks.Task.join_ok(move pump)
+   if read!=""{read}else{write}
+  }
+ }
+}

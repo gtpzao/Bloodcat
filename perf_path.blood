@@ -1,0 +1,20 @@
+// SPDX-License-Identifier: BSD-3-Clause
+namespace bloodcat
+// Shared relays are never eligible for throughput tests; preserve upstream restriction.
+pub fn perf_shared_relay(hosts:Vec<str>)->Option<str>{
+ for n in hosts{let h=std.text.lower(n);if h.ends_with("."){h=h[0..h.len()-1].clone()};if h.ends_with(".ipn.dev")||h.ends_with(".tailscale.com"){return .Some(n.clone())}};.None
+}
+pub fn perf_path_text(direct:bool,endpoint:str,region_name:str,rtt:i64)->str needs {NetParseDependency}{
+ let d=perf_fmt_rtt(rtt);if direct{"direct via $endpoint, rtt $d"}else{"relayed via DERP($region_name), rtt $d"}
+}
+pub fn perf_path_case(v:std.json.Value)->str needs {NetParseDependency}{
+ let h:Vec<str>=[];if (v.get("hosts")??.Null) is .List{items}{for i in 0..items.len(){h.push(items.get(i).as_str()??"")}}
+ let host=perf_shared_relay(h);let p=v.get("path")??.Null;let o=std.json.object();o.push("host",.Str{value:(host??"").clone()});o.push("shared",.Bool{value:host is .Some{..}});o.push("text",.Str{value:perf_path_text(w_bool(p,"direct"),w_text(p,"endpoint"),w_text(p,"derpRegion"),w_int(p,"rtt"))});std.json.encode(o.finish())
+}
+test "Perf rejects shared public relays by exact hostname suffix" {
+ assert perf_shared_relay(["my.example.com"]) is .None
+ assert perf_shared_relay(["derp1.tailscale.com."]) is .Some{..}
+ assert perf_shared_relay(["DERP2.Tailscale.COM"]) is .Some{..}
+ assert perf_shared_relay(["nottailscale.com","ipn.dev.example.com"]) is .None
+ let .Some(h)=perf_shared_relay(["derp.example.com","tc1.ipn.dev","tc2.ipn.dev"]) else{assert false;return};assert h=="tc1.ipn.dev"
+}

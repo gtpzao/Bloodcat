@@ -1,0 +1,29 @@
+namespace bloodcat
+
+test "C API registry retires parent and descendants before releasing active borrows"{
+ let r=CapiRegistry.new();let p=r.register("dummy",0,CAPI_OK);let c=r.register("dummy",p.handle,CAPI_OK);assert p.code==CAPI_OK&&c.code==CAPI_OK
+ assert r.borrow(c.handle) is .Some{..};let retired=r.retire_tree(p.handle);assert retired.len()==2
+ assert r.borrow(c.handle) is .None;assert r.borrow(p.handle) is .None
+ assert r.register("dummy",p.handle,CAPI_OK).code==CAPI_CLOSED
+ assert !r.finalize_retired(c.handle);assert r.release(c.handle);assert r.finalize_retired(c.handle);assert r.finalize_retired(p.handle)
+ CapiRegistry.dispose(move r)
+}
+test "C API no-cancel sentinel, token cancellation and type checks"{
+ let r=CapiRegistry.new();let token=r.new_token(-1);let expired=r.new_token(0);let resource=r.register("dummy",0,CAPI_OK)
+ assert r.new_token(-2).code==CAPI_INVALID_ARGUMENT
+ assert r.cancel(0)==CAPI_CLOSED&&r.close_idle_tree(0)==CAPI_CLOSED
+ assert r.token_context(0).context==CAPI_OK
+ assert r.use_check(resource.handle,0,"dummy")==CAPI_OK
+ assert r.use_check(resource.handle,expired.handle,"dummy")==CAPI_TIMEOUT
+ assert r.cancel(token.handle)==CAPI_OK&&r.use_check(resource.handle,token.handle,"dummy")==CAPI_CANCELLED
+ assert r.use_check(resource.handle,0,"wrong")==CAPI_INVALID_ARGUMENT
+ assert r.use_check(resource.handle,resource.handle,"dummy")==CAPI_INVALID_ARGUMENT
+ assert r.close_idle_tree(token.handle)==CAPI_OK&&r.token_context(token.handle).code==CAPI_CLOSED
+ CapiRegistry.dispose(move r)
+}
+
+test "C API positive token deadline is absolute and cancellation cannot replace timeout"{
+ let r=CapiRegistry.new();let a=r.new_token_at(100,1000);assert a.code==CAPI_OK;assert r.token_context_at(a.handle,1099).context==CAPI_OK;assert r.token_context_at(a.handle,1100).context==CAPI_TIMEOUT
+ assert r.cancel_at(a.handle,1101)==CAPI_OK;assert r.token_context_at(a.handle,1101).context==CAPI_TIMEOUT
+ let b=r.new_token_at(10,2000);assert r.cancel_at(b.handle,2009)==CAPI_OK;assert r.token_context_at(b.handle,2010).context==CAPI_CANCELLED;CapiRegistry.dispose(move r)
+}

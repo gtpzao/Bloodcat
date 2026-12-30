@@ -1,0 +1,105 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Resource lifecycle dispatch: actual transport is provided by the engine seam.
+// No sockets or external networking are opened by this policy module.
+namespace bloodcat
+pub const CAPI_TCP:i64=1
+pub const CAPI_UDP:i64=2
+pub struct CapiPendingResource{pub code:i64,pub native_id:u64,pub kind:str}
+pub service CapiRuntimeHooks{
+ fn dial(e:CapiEntry,lease:CapiLease,port:u16,network:i64)->CapiPendingResource;
+ fn start(e:CapiEntry,lease:CapiLease)->i64;
+ // The server adapter owns the gate over idempotent startup and listen.
+ fn listen(e:CapiEntry,lease:CapiLease,port:u16,network:i64)->CapiPendingResource;
+ fn accept(e:CapiEntry,lease:CapiLease)->CapiPendingResource;
+ fn discard(p:CapiPendingResource)->();
+}
+priv fn capi_invalid_handle(code:i64)->CapiHandleResult{CapiHandleResult{handle:0,code:code}}
+priv fn capi_network_ok(n:i64)->bool{n==CAPI_TCP||n==CAPI_UDP}
+pub fn capi_publish_pending(r:CapiRegistry,lease:CapiLease,parent:u64,kind:str,network:i64,p:CapiPendingResource)->CapiHandleResult needs {CapiRuntimeHooks,TimerDependency}{
+ if p.code!=CAPI_OK{return capi_invalid_handle(p.code)}
+ if p.native_id==0{return capi_invalid_handle(CAPI_FAILURE)}
+ let code=r.lease_status_at(lease,TimerDependency.now_ns());if code!=CAPI_OK{CapiRuntimeHooks.discard(p);return capi_invalid_handle(code)}
+ let h=r.register_native(kind,parent,CAPI_OK,p.native_id,network)
+ if h.code!=CAPI_OK{CapiRuntimeHooks.discard(p)};h
+}
+priv fn capi_finish_call(r:CapiRegistry,lease:CapiLease,result:CapiHandleResult)->CapiHandleResult{
+ let code=r.end_lease(lease,result.code);CapiHandleResult{handle:result.handle,code:code}
+}
+pub fn capi_dial(r:CapiRegistry,id:u64,token:u64,port:u16,network:i64)->CapiHandleResult needs {CapiRuntimeHooks,TimerDependency}{
+ if port==0||!capi_network_ok(network){return capi_invalid_handle(CAPI_INVALID_ARGUMENT)}
+ let entered=r.begin_lease_at(id,token,"client",TimerDependency.now_ns());if entered is .Invalid{code}{return capi_invalid_handle(code)}
+ let .Ready{lease}=entered else{return capi_invalid_handle(CAPI_FAILURE)}
+ let .Some(e)=r.resource_entry(id) else{return capi_finish_call(r,lease,capi_invalid_handle(CAPI_CLOSED))}
+ let p=CapiRuntimeHooks.dial(e,lease,port,network);let result=capi_publish_pending(r,lease,e.id,"connection",network,p);capi_finish_call(r,lease,result)
+}
+pub fn capi_start(r:CapiRegistry,id:u64,token:u64)->i64 needs {CapiRuntimeHooks,TimerDependency}{
+ let entered=r.begin_lease_at(id,token,"server",TimerDependency.now_ns());if entered is .Invalid{code}{return code}
+ let .Ready{lease}=entered else{return CAPI_FAILURE};let .Some(e)=r.resource_entry(id) else{return r.end_lease(lease,CAPI_CLOSED)}
+ let code=CapiRuntimeHooks.start(e,lease);r.end_lease(lease,code)
+}
+pub fn capi_listen(r:CapiRegistry,id:u64,token:u64,port:u16,network:i64)->CapiHandleResult needs {CapiRuntimeHooks,TimerDependency}{
+ if !capi_network_ok(network){return capi_invalid_handle(CAPI_INVALID_ARGUMENT)}
+ let entered=r.begin_lease_at(id,token,"server",TimerDependency.now_ns());if entered is .Invalid{code}{return capi_invalid_handle(code)}
+ let .Ready{lease}=entered else{return capi_invalid_handle(CAPI_FAILURE)};let .Some(e)=r.resource_entry(id) else{return capi_finish_call(r,lease,capi_invalid_handle(CAPI_CLOSED))}
+ let p=CapiRuntimeHooks.listen(e,lease,port,network);let result=capi_publish_pending(r,lease,e.id,"listener",network,p);capi_finish_call(r,lease,result)
+}
+pub fn capi_accept(r:CapiRegistry,id:u64,token:u64)->CapiHandleResult needs {CapiRuntimeHooks,TimerDependency}{
+ let entered=r.begin_lease_at(id,token,"listener",TimerDependency.now_ns());if entered is .Invalid{code}{return capi_invalid_handle(code)}
+ let .Ready{lease}=entered else{return capi_invalid_handle(CAPI_FAILURE)};let .Some(e)=r.resource_entry(id) else{return capi_finish_call(r,lease,capi_invalid_handle(CAPI_CLOSED))}
+ let p=CapiRuntimeHooks.accept(e,lease)
+ // Accepted connections belong to server, never listener.
+ let result=capi_publish_pending(r,lease,e.parent,"connection",e.network,p);capi_finish_call(r,lease,result)
+}
+priv struct CapiRuntimeTrace{pub values:std.sync.Mutex<Vec<str>>}
+priv fn CapiRuntimeTrace.new()->CapiRuntimeTrace{CapiRuntimeTrace{values:std.sync.Mutex.new([])}}
+priv fn CapiRuntimeTrace.add(t:CapiRuntimeTrace,s:str){t.values.with(|mut v:Vec<str>|{v.push(s.clone());()})}
+priv fn CapiRuntimeTrace.rows(t:CapiRuntimeTrace)->Vec<str>{t.values.with(|mut v:Vec<str>|->Vec<str>{v.clone()})}
+priv fn CapiRuntimeTrace.dispose(move t:CapiRuntimeTrace){let _=std.sync.Mutex.into_inner(move t.values)}
+priv layer CapiRuntimeHooks.Fixture(r:CapiRegistry,t:CapiRuntimeTrace):CapiRuntimeHooks needs {TimerDependency}{
+ fn dial(e:CapiEntry,lease:CapiLease,port:u16,network:i64)->CapiPendingResource{
+  t.add("dial:$port:$network");if port==9{let _=r.cancel_at(lease.token,TimerDependency.now_ns())};CapiPendingResource{code:CAPI_OK,native_id:11,kind:"connection"}
+ }
+ fn start(e:CapiEntry,lease:CapiLease)->i64{t.add("start");CAPI_OK}
+ fn listen(e:CapiEntry,lease:CapiLease,port:u16,network:i64)->CapiPendingResource{t.add("listen:$port:$network");CapiPendingResource{code:CAPI_OK,native_id:12,kind:"listener"}}
+ fn accept(e:CapiEntry,lease:CapiLease)->CapiPendingResource{t.add("accept");CapiPendingResource{code:CAPI_OK,native_id:13,kind:"connection"}}
+ fn discard(p:CapiPendingResource)->(){t.add("discard:${p.native_id}")}
+}
+priv fn capi_runtime_fixture_test(r:CapiRegistry,t:CapiRuntimeTrace,server:u64,client:u64,token:u64) needs {TimerDependency}{
+ provide {CapiRuntimeHooks.Fixture(r,t)}{
+  assert capi_dial(r,0,0,0,CAPI_TCP).code==CAPI_INVALID_ARGUMENT
+  assert capi_listen(r,0,0,0,99).code==CAPI_INVALID_ARGUMENT
+  assert capi_start(r,server,0)==CAPI_OK
+  let l=capi_listen(r,server,0,0,CAPI_UDP);assert l.code==CAPI_OK
+  let a=capi_accept(r,l.handle,0);assert a.code==CAPI_OK
+  let .Some(e)=r.resource_entry(a.handle) else{assert false;return};assert e.parent==server&&e.network==CAPI_UDP&&e.native_id==13
+  assert r.close_idle_tree(l.handle)==CAPI_OK&&r.is_live(a.handle)
+  let d=capi_dial(r,client,token,9,CAPI_TCP);assert d.code==CAPI_CANCELLED&&d.handle==0
+  let rows=t.rows();assert rows.len()==5&&(rows.get(4)??"")=="discard:11"
+ }
+}
+test "C API runtime dispatch preserves accepted ownership and discards unpublished cancelled connection"{
+ provide {TimerDependency}{
+  let r=CapiRegistry.new();let t=CapiRuntimeTrace.new();let s=r.register_native("server",0,0,1,0);let c=r.register_native("client",0,0,2,0);let token=r.new_token_at(-1,TimerDependency.now_ns())
+  capi_runtime_fixture_test(r,t,s.handle,c.handle,token.handle);CapiRuntimeTrace.dispose(move t);CapiRegistry.dispose(move r)
+ }
+}
+priv layer CapiRuntimeHooks.Reject:CapiRuntimeHooks{
+ fn dial(e:CapiEntry,lease:CapiLease,port:u16,network:i64)->CapiPendingResource{CapiPendingResource{code:CAPI_FAILURE,native_id:0,kind:""}}
+ fn start(e:CapiEntry,lease:CapiLease)->i64{CAPI_FAILURE}
+ fn listen(e:CapiEntry,lease:CapiLease,port:u16,network:i64)->CapiPendingResource{CapiPendingResource{code:CAPI_FAILURE,native_id:0,kind:""}}
+ fn accept(e:CapiEntry,lease:CapiLease)->CapiPendingResource{CapiPendingResource{code:CAPI_FAILURE,native_id:0,kind:""}}
+ fn discard(p:CapiPendingResource)->(){()}
+}
+pub fn capi_runtime_case(v:std.json.Value)->str needs {TimerDependency}{
+ let r=CapiRegistry.new();let kind=w_text(v,"kind");let mode=w_text(v,"token");let op=w_text(v,"op");let now=TimerDependency.now_ns()
+ let h=if kind=="missing"{std.u64.MAX}else if kind=="token"{r.new_token_at(-1,now).handle}else{let q=r.register_native(if kind=="closed"{"dummy"}else{kind},0,CAPI_OK,1,CAPI_TCP);if kind=="closed"{let _=r.close_idle_tree(q.handle)};q.handle}
+ let token=0u64
+ if mode=="cancelled"{let x=r.new_token_at(-1,now);let _=r.cancel_at(x.handle,now);token=x.handle}
+ else if mode=="expired"{token=r.new_token_at(0,now).handle}
+ else if mode=="wrong"{token=r.register("dummy",0,CAPI_OK).handle}
+ else if mode=="closed"{let x=r.new_token_at(-1,now);let _=r.close_idle_tree(x.handle);token=x.handle}
+ let port=w_int(v,"port").to_u16();let network=w_int(v,"network")
+ let code=provide {CapiRuntimeHooks.Reject}{
+  if op=="dial"{capi_dial(r,h,token,port,network).code}else if op=="start"{capi_start(r,h,token)}else if op=="listen"{capi_listen(r,h,token,port,network).code}else{capi_accept(r,h,token).code}
+ };CapiRegistry.dispose(move r);std.json.encode(w_json_int(code))
+}

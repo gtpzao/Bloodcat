@@ -1,0 +1,170 @@
+// ConnInfo.Expand with an explicit map or HTTP/cache source. Full DERP
+// objects are retained, including STUN-only nodes and netcheck attributes.
+// Automatic probing is handled by the PickBestRegion dependency boundary.
+namespace bloodcat
+pub struct ExpandedRegions {pub id:i64,pub regions:Vec<str>}
+pub enum ExpandResult {Ok {expanded:ExpandedRegions},Invalid {error:str}}
+priv fn derp_replace_field(r:std.json.Value,name:str,value:std.json.Value)->std.json.Value{
+ let o=std.json.object()
+ if r is .Object {keys,values}{for i in 0..keys.len(){let k=keys.get(i);if k!=name{o.push(k.clone(),values.get(i))}}}
+ o.push(name.clone(),value);o.finish()
+}
+pub fn normalize_derp_existing(r:std.json.Value)->std.json.Value{
+ let rid=if w_int(r,"RegionID")==0{1}else{w_int(r,"RegionID")}
+ let ns:Vec<str>=[]
+ let nodes=r.get("Nodes")??.Null
+ if nodes is .List {items}{for i in 0..items.len(){let n=items.get(i);if w_int(n,"RegionID")==0{ns.push(std.json.encode(derp_replace_field(n,"RegionID",w_json_int(rid))))}else{ns.push(std.json.encode(n))}}}
+ let result=derp_replace_field(r,"RegionID",w_json_int(rid))
+ if nodes is .Null{return result}
+ derp_replace_nodes(result,std.json.decode<std.json.Value>("[${std.text.join(ns,",")}]")??.Null)
+}
+pub fn clean_derp_map(dm:std.json.Value)->std.json.Value{
+ let rs=std.json.object()
+ if (dm.get("Regions")??.Null) is .Object {keys,values}{
+  for i in 0..keys.len(){let r=values.get(i);if !(r is .Null){rs.push(keys.get(i).clone(),derp_replace_nodes(r,derp_nodes(r,false)))}}
+ }
+ let o=std.json.object();o.push("Regions",rs.finish());o.finish()
+}
+// RegionLatency values are nanoseconds. Preserve map iteration order for ties
+// (Go map ordering is unspecified).
+priv fn derp_region_exists(regs:std.json.Value,k:str)->bool{
+ if regs is .Object {keys,values}{for j in 0..keys.len(){if keys.get(j)==k{return true}}}
+ false
+}
+pub fn pick_region_from_report(dm:std.json.Value,report:std.json.Value)->i64{
+ let best_latency=3600000000000i64;let best=0i64
+ let regs=dm.get("Regions")??.Null
+ if report is .Object {keys,values}{
+  for i in 0..keys.len(){
+   let k=keys.get(i);if !derp_region_exists(regs,k){continue}
+   let d=values.get(i).as_i64()??3600000000000i64
+   if d<best_latency{
+    let rid=(std.json.decode<std.json.Value>(k)??.Null).as_i64()??0
+    best=rid;best_latency=d
+   }
+  }
+ }
+ best
+}
+pub fn shuffle_derp_nodes(dm:std.json.Value)->std.json.Value needs {BoundedIO}{
+ let rs=std.json.object()
+ if (dm.get("Regions")??.Null) is .Object {keys,values}{
+  for i in 0..keys.len(){
+   let r=values.get(i);let ns:Vec<str>=[]
+   if (r.get("Nodes")??.Null) is .List {items}{
+    for j in 0..items.len(){ns.push(std.json.encode(items.get(j)))}
+   }
+   let n=ns.len()
+   while n>1{
+    let j=BoundedIO.rand_intn(n);n=n-1
+    let a=(ns.get(n)??"null").clone();let b=(ns.get(j)??"null").clone()
+    let _=ns.set(n,b)??();let _=ns.set(j,a)??()
+   }
+   let nodes:std.json.Value=if ns.len()==0{.Null}else{std.json.decode<std.json.Value>("[${std.text.join(ns,",")}]")??.Null}
+   rs.push(keys.get(i).clone(),derp_replace_nodes(r,nodes))
+  }
+ }
+ let o=std.json.object();o.push("Regions",rs.finish());o.finish()
+}
+pub fn select_auto_region(dm:std.json.Value,picked:i64)->ExpandResult needs {BoundedIO}{
+ let id=picked
+ let regs=dm.get("Regions")??.Null
+ if id==0{
+  let ids:Vec<i64>=[]
+  if regs is .Object {keys,values}{
+   for i in 0..keys.len(){ids.push((std.json.decode<std.json.Value>(keys.get(i))??.Null).as_i64()??0)}
+  }
+  if ids.len()==0{return .Invalid {error:"failed to auto-detect any regions"}}
+  // Selection sort: preserve the original numeric sort before random choice.
+  for i in 0..ids.len(){
+   let m=i
+   for j in (i+1)..ids.len(){if (ids.get(j)??0)<(ids.get(m)??0){m=j}}
+   let a=ids.get(i)??0;let b=ids.get(m)??0
+   let _=ids.set(i,b)??();let _=ids.set(m,a)??()
+  }
+  id=ids.get(BoundedIO.rand_intn(ids.len()))??0
+ }
+ .Ok {expanded:ExpandedRegions {id:0,regions:[std.json.encode(regs.get("$id")??.Null)]}}
+}
+pub fn expand_fixed_regions(ctx:u64,id:i64,existing:Vec<str>,provided:Option<str>,url:str,mode:str,cache:DerpCache)->ExpandResult needs {HTTPBytesDependency,DerpJSONDependency,BoundedIO,NetcheckDependency}{
+ expand_regions(ctx,id,existing,provided,url,mode,cache,false,true)
+}
+pub fn expand_regions(ctx:u64,id:i64,existing:Vec<str>,provided:Option<str>,url:str,mode:str,cache:DerpCache,verbose:bool,local_only:bool)->ExpandResult needs {HTTPBytesDependency,DerpJSONDependency,BoundedIO,NetcheckDependency}{
+ provide {DerpStore.Runtime(cache)}{expand_regions_using_store(ctx,id,existing,provided,url,mode,verbose,local_only)}
+}
+pub fn expand_regions_using_store(ctx:u64,id:i64,existing:Vec<str>,provided:Option<str>,url:str,mode:str,verbose:bool,local_only:bool)->ExpandResult needs {HTTPBytesDependency,DerpJSONDependency,BoundedIO,NetcheckDependency,DerpStore}{
+ let rs:Vec<str>=[]
+ for s in existing{rs.push(std.json.encode(normalize_derp_existing(std.json.decode<std.json.Value>(s)??.Null)))}
+ if rs.len()>0||id==0{return .Ok {expanded:ExpandedRegions {id:id,regions:move rs}}}
+ let child=BoundedIO.context_timeout(ctx,10000)
+ if child==0{return .Invalid {error:"invalid context handle"}}
+ let result=expand_from_map(child,id,provided,url,mode,verbose,local_only)
+ let _=BoundedIO.context_close(child);result
+}
+priv fn expand_from_map(ctx:u64,id:i64,provided:Option<str>,url:str,mode:str,verbose:bool,local_only:bool)->ExpandResult needs {HTTPBytesDependency,DerpJSONDependency,BoundedIO,NetcheckDependency,DerpStore}{
+ let rs:Vec<str>=[];let map_text="";let source="provided DERP map"
+ if provided is .Some(m){map_text=m.clone()}else{
+  source=url.clone()
+  let r=fetch_derp_map_using_store(ctx,url,mode)
+  if r is .Invalid {error}{return .Invalid {error:"fetching DERPMap for region $id: $error"}}
+  if r is .Ok {map_json}{map_text=map_json.clone()}
+ }
+ let dm=std.json.decode<std.json.Value>(map_text)??.Null
+ if id== -1{
+  let shuffled=shuffle_derp_nodes(clean_derp_map(dm))
+  let pick=pick_best_region(ctx,shuffled,verbose,local_only)
+  if pick is .Invalid {error}{return .Invalid {error:error.clone()}}
+  let .Ok {id:picked}=pick else{return .Invalid {error:"region selection failed"}}
+  return select_auto_region(shuffled,picked)
+ }
+ let sel=select_provided_derp(dm,id,source)
+ if sel is .Missing {error}{return .Invalid {error:error.clone()}}
+ if sel is .Selected {selected}{rs.push(std.json.encode(selected))}
+ .Ok {expanded:ExpandedRegions {id:id,regions:move rs}}
+}
+pub fn expand_fixed_case(v:std.json.Value)->str needs {HTTPBytesDependency,DerpJSONDependency,BoundedIO,NetcheckDependency}{
+ let c=DerpCache.new();let url=w_text(v,"url");let rs:Vec<str>=[]
+ if (v.get("existing")??.Null) is .List {items}{for i in 0..items.len(){rs.push(std.json.encode(items.get(i)))}}
+ let dm:Option<str>=if (v.get("map")??.Null) is .Null{.None}else{.Some(std.json.encode(v.get("map")??.Null))}
+ let r=expand_fixed_regions(0,w_int(v,"id"),rs,dm,url,w_text(v,"mode"),c)
+ let o=std.json.object()
+ if r is .Ok {expanded}{
+  o.push("id",w_json_int(expanded.id))
+  if expanded.regions.len()==0{o.push("regions",.Null)}else{o.push("regions",std.json.decode<std.json.Value>("[${std.text.join(expanded.regions,",")}]")??.Null)}
+ }
+ if r is .Invalid {error}{o.push("error",.Str {value:error.clone()})}
+ DerpCache.close(move c);std.json.encode(o.finish())
+}
+pub fn derp_report_case(v:std.json.Value)->str{
+ std.json.encode(w_json_int(pick_region_from_report(v.get("map")??.Null,v.get("report")??.Null)))
+}
+
+pub fn resolve_expanded_addr(ctx:u64,addr:str,provided:Option<str>,url:str,mode:str,cache:DerpCache)->ResolveProvidedResult needs {CborBridge,CryptoDependency,HTTPBytesDependency,DerpJSONDependency,BoundedIO,NetcheckDependency}{
+ let result=parse_addr(addr)
+ if result is .Invalid {error}{return .Invalid {error:error.clone()}}
+ let .Ok {conn}=result else{return .Invalid {error:"invalid address"}}
+ if conn.regions.len()>0{return .Ok {address:addr.clone()}}
+ let result2=expand_fixed_regions(ctx,conn.region_id,[],provided,url,mode,cache)
+ if result2 is .Invalid {error}{return .Invalid {error:error.clone()}}
+ let .Ok {expanded}=result2 else{return .Invalid {error:"region expansion failed"}}
+ let rs:Vec<WireRegion>=[]
+ for r in expanded.regions{rs.push(resolve_relay_region(std.json.decode<std.json.Value>(r)??.Null))}
+ let next=ConnInfo {server_public:NodePublic {hex:conn.server_public.hex.clone()},server_disco_public:DiscoPublic {key:NodePublic {hex:conn.server_disco_public.key.hex.clone()}},psk:conn.psk.clone(),hybrid:conn.hybrid,regions:move rs,region_id:0}
+ if conn_info_addr(next) is .Some(a){return .Ok {address:a.clone()}}
+ .Invalid {error:"address encoding failed"}
+}
+pub fn resolve_expanded_case(v:std.json.Value)->str needs {CborBridge,CryptoDependency,HTTPBytesDependency,DerpJSONDependency,BoundedIO,NetcheckDependency}{
+ let c=DerpCache.new()
+ let dm:Option<str>=if (v.get("map")??.Null) is .Null{.None}else{.Some(std.json.encode(v.get("map")??.Null))}
+ let r=resolve_expanded_addr(0,w_text(v,"addr"),dm,w_text(v,"url"),w_text(v,"mode"),c)
+ let o=std.json.object()
+ if r is .Ok {address}{o.push("address",.Str {value:address.clone()})}
+ if r is .Invalid {error}{o.push("error",.Str {value:error.clone()})}
+ DerpCache.close(move c);std.json.encode(o.finish())
+}
+
+
+
+
+
+

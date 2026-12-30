@@ -1,0 +1,84 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Generic request/delivery bridge. Route selection and ownership are Blood.
+namespace bloodcat
+shareable extern service FlowQueueDependency{
+ fn new()->u64="bc_flow_queue_new";
+ fn bind(h:u64,q:u64)->i32="bc_flow_queue_bind";
+ fn close(q:u64)->i32="bc_flow_queue_close";
+ fn next(q:u64,@ptr mut out:[u8],cap:u64,timeout_ms:u32)->i64="bc_flow_queue_next";
+ fn respond(q:u64,id:u64,token:u64)->i32="bc_flow_queue_respond";
+ fn next_kind(q:u64,@ptr mut out:[u8],cap:u64,timeout_ms:u32,kind:i32)->i64="bc_flow_queue_next_kind";
+}
+pub enum NativeFlowEvent {Route {id:u64,udp:bool,source:str,destination:str},Delivery {token:u64,udp:bool,conn:u64}}
+pub fn flow_queue_next(q:u64,timeout_ms:u32)->Option<NativeFlowEvent> needs {FlowQueueDependency}{flow_queue_next_kind(q,0,timeout_ms)}
+pub fn flow_queue_next_kind(q:u64,kind:i32,timeout_ms:u32)->Option<NativeFlowEvent> needs {FlowQueueDependency}{
+ let raw:Vec<u8>=Vec.filled(2048,0u8);let cap=raw.len();let n=if kind==0{FlowQueueDependency.next(q,mut raw.view_of_mut(),cap,timeout_ms)}else{FlowQueueDependency.next_kind(q,mut raw.view_of_mut(),cap,timeout_ms,kind)}
+ if n<=0{return .None}
+ let bytes:Vec<u8>=[];for i in 0..n.to_u64(){bytes.push(raw.get(i)??0)}
+ let v=std.json.decode<std.json.Value>(std.text.from_utf8(bytes)??"null")??.Null
+ let kind=w_text(v,"kind")
+ if kind=="route"{return .Some(.Route {id:w_int(v,"id").to_u64(),udp:w_bool(v,"udp"),source:w_text(v,"src"),destination:w_text(v,"dst")})}
+ if kind=="delivery"{return .Some(.Delivery {token:w_int(v,"token").to_u64(),udp:w_bool(v,"udp"),conn:w_int(v,"conn").to_u64()})}
+ .None
+}
+pub fn flow_route_token(r:ListenerRegistry,udp:bool,server_addr:str,dst:str)->u64 needs {NetParseDependency}{
+ let route=select_flow(r,udp,server_addr,dst,FlowPolicy {local_callback:false,forward_callback:false})
+ if route is .Listener {binding}{return binding.generation}
+ 0
+}
+pub fn fixture_accept_handle(b:ListenerBinding,conn:u64)->u64 needs {RendezvousDependency,BoundedIO,ConnectionDependency,std.tasks.Tasks}{
+ let channel=b.generation;let udp=b.udp;let port=b.port;let ctx=BoundedIO.context_timeout(0,1500)
+ let jobs:Vec<u64>=[0,1]
+ let results:Vec<u64>=provide {Arena,std.tasks.Tasks=std.tasks.PoolTasks}{std.tasks.par_map(jobs.view_of()){i=>
+  let bind=ListenerBinding {udp:udp,port:port,generation:channel}
+  if i==0{let result=bind.accept_context(ctx);if result is .Accepted {token}{token}else{let _=listener_channel_close(channel);0u64}}
+  else{if bind.handle(conn){1u64}else{0u64}}
+ }}
+ let _=BoundedIO.context_close(ctx)
+ let accepted=results.get(0)??0
+ if accepted==0||(results.get(1)??0)!=1{return 0}
+ accepted
+}
+pub fn fixture_accept_echo(b:ListenerBinding,conn:u64,payload:Vec<u8>)->bool needs {RendezvousDependency,BoundedIO,ConnectionDependency,PipeFixture,std.tasks.Tasks}{
+ let accepted=fixture_accept_handle(b,conn);if accepted==0{return false}
+ fixture_echo_connected(accepted,payload)
+}
+pub fn fixture_echo_connected(accepted:u64,payload:Vec<u8>)->bool needs {ConnectionDependency,PipeFixture}{
+ let got:Vec<u8>=[];let read_ok=true
+ while got.len()<payload.len(){
+  let buf:Vec<u8>=Vec.filled(payload.len()-got.len(),0u8);let cap=buf.len()
+  let n=PipeFixture.read(accepted,mut buf.view_of_mut(),cap)
+  if n<=0{read_ok=false;break}
+  for i in 0..n.to_u64(){got.push(buf.get(i)??0)}
+ }
+ let exact=read_ok&&got.len()==payload.len()
+ if exact{for i in 0..got.len(){if (got.get(i)??0)!=(payload.get(i)??0){exact=false;break}}}
+ let wrote=if exact{PipeFixture.write(accepted,got.view_of(),got.len())}else{-1i64}
+ let _=ConnectionDependency.close(accepted)
+ exact&&wrote==payload.len().to_i64()
+}
+
+
+pub fn fixture_accept_udp_echo(b:ListenerBinding,conn:u64,payload:Vec<u8>)->bool needs {RendezvousDependency,BoundedIO,ConnectionDependency,PipeFixture,TimerDependency,std.tasks.Tasks,NativeConnIO}{fixture_accept_udp_echo_mode(b,conn,payload,false)}
+pub fn fixture_accept_udp_echo_mode(b:ListenerBinding,conn:u64,payload:Vec<u8>,packet_mode:bool)->bool needs {RendezvousDependency,BoundedIO,ConnectionDependency,PipeFixture,TimerDependency,std.tasks.Tasks,NativeConnIO}{fixture_accept_udp_echo_repeated(b,conn,payload,packet_mode,1)}
+pub fn fixture_accept_udp_echo_repeated(b:ListenerBinding,conn:u64,payload:Vec<u8>,packet_mode:bool,repeat:u64)->bool needs {RendezvousDependency,BoundedIO,ConnectionDependency,PipeFixture,TimerDependency,std.tasks.Tasks,NativeConnIO}{
+ let .Some(idle)=IdlePacketControl.new(conn,700000000) else{let _=ConnectionDependency.close(conn);return false}
+ let accepted=fixture_accept_handle(b,conn);if accepted==0{IdlePacketControl.dispose(move idle);return false}
+ let jobs:Vec<u64>=[0,1]
+ let results:Vec<u64>=provide {Arena,std.tasks.Tasks=std.tasks.PoolTasks}{std.tasks.par_map(jobs.view_of()){i=>
+  if i==0{idle.run_timer();if idle.is_closed(){1u64}else{0u64}}
+  else{
+   let buf:Vec<u8>=Vec.filled(1232,0u8);let completed=0u64
+   while completed<repeat{
+    let _=NativeConnIO.deadline(accepted,0,2000000000);let address=""
+    let read:NativeIOResult=if packet_mode{let packet=idle.read_from(mut buf);address=packet.address.clone();packet.io}else{idle.read(mut buf)}
+    let equal=read.status==0&&read.count==payload.len().to_i64();if packet_mode&&address==""{equal=false}
+    if equal{for j in 0..payload.len(){if (buf.get(j)??0)!=(payload.get(j)??0){equal=false;break}}}
+    let sent:NativeIOResult=if equal{if packet_mode{idle.write_to(payload,address)}else{idle.write(payload)}}else{NativeIOResult{count:-1,status:4}}
+    if !equal||sent.status!=0||sent.count!=payload.len().to_i64(){break};completed+=1
+   };completed
+  }
+ }}
+ let closed=idle.is_closed()&&ConnectionDependency.close(conn)!=0;IdlePacketControl.dispose(move idle)
+ closed&&(results.get(0)??0)==1&&(results.get(1)??0)==repeat
+}

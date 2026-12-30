@@ -1,0 +1,67 @@
+// Copyright (c) Tailscale Inc & contributors
+// SPDX-License-Identifier: BSD-3-Clause
+// Offline provided-map slice of ConnInfo.Expand / Addr.Resolve.
+// The full dependency DERP region stays intact; wire projection only occurs
+// during address encoding. Automatic region selection and HTTP are separate.
+namespace bloodcat
+pub enum DerpSelection {Selected {selected:std.json.Value},Missing {error:str}}
+priv fn derp_nodes(r:std.json.Value, limit_relay:bool)->std.json.Value{
+ let ns:Vec<str>=[]
+ if (r.get("Nodes")??.Null) is .List {items}{
+  for i in 0..items.len(){
+   let n=items.get(i);if n is .Null{continue}
+   if limit_relay&&w_bool(n,"STUNOnly"){continue}
+   ns.push(std.json.encode(n))
+   if limit_relay&&ns.len()==2{break}
+  }
+ }
+ if ns.len()==0{return .Null}
+ std.json.decode<std.json.Value>("[${std.text.join(ns,",")}]")??.Null
+}
+priv fn derp_replace_nodes(r:std.json.Value, nodes:std.json.Value)->std.json.Value{
+ let o=std.json.object()
+ if r is .Object {keys,values}{
+  for i in 0..keys.len(){let k=keys.get(i);if k!="Nodes"{o.push(k.clone(),values.get(i))}}
+ }
+ o.push("Nodes",nodes);o.finish()
+}
+pub fn select_provided_derp(dm:std.json.Value,id:i64,source:str)->DerpSelection{
+ let r=(dm.get("Regions")??.Null).get("$id")??.Null
+ if r is .Null{return .Missing {error:"tailcat address specified DERP RegionID $id but no such region exists in $source"}}
+ .Selected {selected:derp_replace_nodes(r,derp_nodes(r,false))}
+}
+pub fn resolve_relay_region(r:std.json.Value)->WireRegion{
+ wire_region_of(derp_replace_nodes(r,derp_nodes(r,true)))
+}
+pub enum ResolveProvidedResult {Ok {address:str},Invalid {error:str}}
+pub fn resolve_provided_addr(addr:str,dm:std.json.Value)->ResolveProvidedResult needs {CborBridge,CryptoDependency}{
+ let result=parse_addr(addr)
+ if result is .Invalid {error}{return .Invalid {error:error.clone()}}
+ let .Ok {conn}=result else{return .Invalid {error:"invalid address"}}
+ if conn.regions.len()>0{return .Ok {address:addr.clone()}}
+ let rs:Vec<WireRegion>=[]
+ if conn.region_id!=0{
+  if conn.region_id== -1{return .Invalid {error:"automatic region selection not implemented in this offline slice"}}
+  let sel=select_provided_derp(dm,conn.region_id,"provided DERP map")
+  if sel is .Missing {error}{return .Invalid {error:error.clone()}}
+  if sel is .Selected {selected}{rs.push(resolve_relay_region(selected))}
+ }
+ let next=ConnInfo {server_public:NodePublic {hex:conn.server_public.hex.clone()},server_disco_public:DiscoPublic {key:NodePublic {hex:conn.server_disco_public.key.hex.clone()}},psk:conn.psk.clone(),hybrid:conn.hybrid,regions:move rs,region_id:0}
+ if conn_info_addr(next) is .Some(a){return .Ok {address:a.clone()}}
+ .Invalid {error:"address encoding failed"}
+}
+pub fn derp_case(v:std.json.Value)->str needs {CborBridge,CryptoDependency}{
+ let dm=v.get("map")??.Null;let o=std.json.object()
+ if w_text(v,"op")=="resolve"{
+  let r=resolve_provided_addr(w_text(v,"addr"),dm)
+  if r is .Ok {address}{o.push("address",.Str {value:address.clone()})}
+  if r is .Invalid {error}{o.push("error",.Str {value:error.clone()})}
+ }else{
+  let r=select_provided_derp(dm,w_int(v,"id"),"provided DERP map")
+  if r is .Selected {selected}{o.push("region",selected)}
+  if r is .Missing {error}{o.push("error",.Str {value:error.clone()})}
+ }
+ std.json.encode(o.finish())
+}
+
+

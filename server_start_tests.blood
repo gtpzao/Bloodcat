@@ -1,0 +1,16 @@
+namespace bloodcat
+test "Server preparation preflight has original priority and default idle"{
+ assert server_start_preflight(true,-1)=="tailcat: Server.Start called twice"
+ assert server_start_preflight(false,-1)=="tailcat: Server.UDPIdleTimeout must not be negative"
+ assert server_start_preflight(false,0)==""&&server_udp_idle_timeout(0)==120000000000
+ assert server_udp_idle_timeout(5)==5
+}
+test "Server startup PSK disabling overrides supplied key and hybrid pads"{
+ provide {CryptoDependency,IdentityDependency}{
+  let .Some(p)=PresharedKey.from_binary(Vec.filled(32,7u8)) else{assert false;return}
+  let .Some(disabled)=server_start_psk(p,true,true) else{assert false;return};assert disabled.is_zero()
+  let .Some(h)=server_start_psk(p,false,true) else{assert false;return};assert h.equal(p.for_hybrid())&&!h.is_zero()
+  let .Some(g)=server_start_psk(PresharedKey.zero(),false,false) else{assert false;return};assert !g.is_zero()
+  let .Some(k)=server_start_key(NodePrivate.from_raw32(Vec.filled(32,0u8))) else{assert false;return};assert !k.is_zero()
+ }
+}

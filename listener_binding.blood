@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Listener binding owns its rendezvous; accepted connection ownership transfers
+// to the caller, unmatched delivery is closed, independent of port reuse.
+namespace bloodcat
+shareable extern service ConnectionDependency{
+ fn close(h:u64)->i32="bc_conn_close";
+}
+shareable extern service PipeFixture{
+ fn pair(@ptr mut ids:[u64],n:u64)->i32="bc_pipe_fixture";
+ fn read(h:u64,@ptr mut bytes:[u8],n:u64)->i64="bc_conn_read_fixture";
+ fn write(h:u64,@ptr bytes:[u8],n:u64)->i64="bc_conn_write_fixture";
+}
+pub fn ListenerBinding.accept_context(b:ListenerBinding,ctx:u64)->ListenerAccept needs {RendezvousDependency}{
+ listener_accept_context(b.generation,ctx)
+}
+pub fn ListenerBinding.accept(b:ListenerBinding)->ListenerAccept needs {RendezvousDependency}{b.accept_context(0)}
+pub fn ListenerBinding.handle(b:ListenerBinding,conn:u64)->bool needs {RendezvousDependency,ConnectionDependency}{
+ let result=listener_deliver(b.generation,conn)
+ if result is .Delivered{return true}
+ let _=ConnectionDependency.close(conn);false
+}
+

@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: BSD-3-Clause
+namespace bloodcat
+extern service SSHHostKeyDependency{fn generate(@ptr mut out:[u8],cap:u64)->i64="bc_ssh_hostkey_generate";fn validate(@ptr raw:[u8],n:u64)->i32="bc_ssh_hostkey_validate";}
+pub struct SSHHostStore{priv lock:std.sync.Mutex<bool>}
+pub enum SSHHostKeyResult{Ready{pem:str},Invalid{error:str}}
+pub fn SSHHostStore.new()->SSHHostStore{SSHHostStore{lock:std.sync.Mutex.new(false)}}
+pub fn SSHHostStore.dispose(move s:SSHHostStore){let _=std.sync.Mutex.into_inner(move s.lock)}
+priv fn ssh_hostkey_generate()->Option<str> needs {SSHHostKeyDependency}{let raw:Vec<u8>=Vec.filled(8192,0u8);let n=SSHHostKeyDependency.generate(mut raw.view_of_mut(),8192);if n<=0{return .None};let b:Vec<u8>=[];for i in 0..n.to_u64(){b.push(raw.get(i)??0)};let text=std.text.from_utf8(b)??"";if text==""{.None}else{.Some(text)}}
+priv fn ssh_hostkey_validate(pem:str)->SSHHostKeyResult needs {SSHHostKeyDependency}{let raw=wire_request(pem);if SSHHostKeyDependency.validate(raw.view_of(),raw.len())!=0{.Invalid{error:"parsing host key failed"}}else{.Ready{pem:pem.clone()}}}
+priv fn ssh_hostkey_file(path:str)->SSHHostKeyResult needs {KeyFixtureIO,SSHHostKeyDependency}{let status=fixture_key_io("stat",path,"",false);if status is .Null{return .Invalid{error:"isolated host key fixture required"}};if w_bool(status,"exists"){let r=fixture_key_io("read",path,"",false);let e=w_text(r,"error");if e!=""{return .Invalid{error:e}};return ssh_hostkey_validate(w_text(r,"text"))};if !w_bool(status,"missing"){return .Invalid{error:w_text(status,"error")}};let .Some(pem)=ssh_hostkey_generate() else{return .Invalid{error:"host key generation failed"}};let written=fixture_key_io("write",path,pem,false);let err=w_text(written,"error");if written is .Null||err!=""{return .Invalid{error:if err==""{"host key write failed"}else{err}}};ssh_hostkey_validate(pem)}
+pub fn SSHHostStore.get(s:SSHHostStore,dir:str)->SSHHostKeyResult needs {KeyFixtureIO,SSHHostKeyDependency}{let path=if BLOODCAT_RELEASE_MODE{"ssh_host_ed25519_key"}else if dir.ends_with("/")||dir.ends_with("\\"){"${dir}ssh_host_ed25519_key"}else{"$dir/ssh_host_ed25519_key"};s.lock.with(|mut _guard:bool|->SSHHostKeyResult{ssh_hostkey_file(path)})}
+test "SSH host key generation uses valid private key without exposing it"{provide {SSHHostKeyDependency}{let .Some(key)=ssh_hostkey_generate() else{assert false;return};assert ssh_hostkey_validate(key) is .Ready{..};assert ssh_hostkey_validate("invalid") is .Invalid{..}}}

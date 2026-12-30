@@ -1,0 +1,35 @@
+// Typed DERP JSON dependency adapter. A full canonical map remains available
+// for region selection, and is not silently reduced to the wire representation.
+namespace bloodcat
+extern service DerpJSONDependency {
+ fn decode(@ptr input:[u8],n:u64,@ptr mut out:[u8],cap:u64)->i64="bc_derp_decode_json";
+ fn region_json(@ptr input:[u8],n:u64,@ptr mut out:[u8],cap:u64)->i64="bc_derp_region_json";
+}
+pub fn decode_derp_map(raw:str)->Option<str> needs {DerpJSONDependency}{decode_derp_bytes(wire_request(raw))}
+pub fn decode_derp_bytes(req:Vec<u8>)->Option<str> needs {DerpJSONDependency}{
+ if req.len()==0{return .None}
+ let probe:[u8;1]=[0;1]
+ let n=DerpJSONDependency.decode(req.view_of(),req.len(),mut probe,0)
+ if n<0{return .None}
+ let cap=n.to_u64()
+ let out:Vec<u8>=Vec.filled(cap,0u8)
+ let written=DerpJSONDependency.decode(req.view_of(),req.len(),mut out.view_of_mut(),cap)
+ if written!=n{return .None}
+ let text=std.text.from_utf8(out)??"";if text==""{.None}else{.Some(text)}
+}
+pub fn derp_json_case(v:std.json.Value)->str needs {DerpJSONDependency}{
+ if decode_derp_map(v.as_str()??"") is .Some(t){t.clone()}else{"null"}
+}
+
+
+
+
+
+pub fn canonical_derp_region(raw:str)->Option<str> needs {DerpJSONDependency}{
+ let req=wire_request(raw);let probe:[u8;1]=[0;1];let n=DerpJSONDependency.region_json(req.view_of(),req.len(),mut probe,0)
+ if n<0{return .None}
+ let out:Vec<u8>=Vec.filled(n.to_u64(),0u8)
+ if DerpJSONDependency.region_json(req.view_of(),req.len(),mut out.view_of_mut(),n.to_u64())!=n{return .None}
+ let text=std.text.from_utf8(out)??"";if text==""{.None}else{.Some(text)}
+}
+

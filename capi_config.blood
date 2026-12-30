@@ -1,0 +1,50 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Strict, redacted C API config validation. No startup, file read, or networking.
+namespace bloodcat
+pub struct CapiDecodedConfig{pub data:std.json.Value,pub error:str}
+priv fn capi_config_allowed(kind:str,k:str)->bool{
+ if kind=="client"{return k=="address"||k=="key"||k=="derp_map_url"}
+ k=="key"||k=="preshared_key"||k=="region"||k=="region_id"||k=="derp_map_url"||k=="allowed_clients"||k=="udp_idle_timeout"
+}
+priv fn capi_invalid_config()->str{"invalid argument: invalid configuration"}
+pub fn capi_decode_config(config:str,kind:str)->CapiDecodedConfig needs {NetParseDependency}{
+ let raw=net_parse("json_first","",config,"","");if !w_bool(raw,"valid"){return CapiDecodedConfig{data:.Null,error:capi_invalid_config()}}
+ let v=std.json.decode<std.json.Value>(w_text(raw,"raw"))??.Null;let fields:Map<str,std.json.Value>=Map.new()
+ if !v.is_null()&&!v.is_object(){return CapiDecodedConfig{data:.Null,error:capi_invalid_config()}}
+ if v is .Object{keys,values}{for i in 0..keys.len(){let original=keys.get(i);let k=std.text.lower(original);let q=values.get(i)
+  if !capi_config_allowed(kind,k){let quoted=w_text(net_parse("quote","",original,"",""),"quote");return CapiDecodedConfig{data:.Null,error:"invalid argument: json: unknown field $quoted"}}
+  if q.is_null(){continue}
+  if k=="region"{let region_value=net_parse("derp_region_check","",std.json.encode(q),"","");if !w_bool(region_value,"valid"){let u=w_text(region_value,"unknown");return CapiDecodedConfig{data:.Null,error:if u!=""{"invalid argument: $u"}else{capi_invalid_config()}}}}
+  else if k=="allowed_clients"{if q is .List{items}{for j in 0..items.len(){let a=items.get(j);if !a.is_str()&&!a.is_null(){return CapiDecodedConfig{data:.Null,error:capi_invalid_config()}}}}else{return CapiDecodedConfig{data:.Null,error:capi_invalid_config()}}}
+  else if k=="region_id"{if !q.is_number(){return CapiDecodedConfig{data:.Null,error:capi_invalid_config()}};try{let _=std.num.parse_i64(std.json.encode(q))?}catch{_=>{return CapiDecodedConfig{data:.Null,error:capi_invalid_config()}}}}
+  else if k=="udp_idle_timeout"{if !q.is_number(){return CapiDecodedConfig{data:.Null,error:capi_invalid_config()}};try{let n=std.num.parse_f64(std.json.encode(q))?;if !std.f64.is_finite(n){return CapiDecodedConfig{data:.Null,error:capi_invalid_config()}}}catch{_=>{return CapiDecodedConfig{data:.Null,error:capi_invalid_config()}}}}
+  else if !q.is_str(){return CapiDecodedConfig{data:.Null,error:capi_invalid_config()}}
+  fields.insert(k.clone(),q.clone())
+ }}
+ if w_bool(raw,"trailing"){return CapiDecodedConfig{data:.Null,error:"invalid argument: trailing configuration data"}}
+ let o=std.json.object();for k in fields.keys(){o.push(k.clone(),fields.get(k)??.Null)};CapiDecodedConfig{data:o.finish(),error:""}
+}
+pub fn capi_validate_config(config:str,kind:str)->str needs {NetParseDependency,CborBridge,CryptoDependency}{
+ let d=capi_decode_config(config,kind);if d.error!=""{return d.error.clone()};capi_validate_value(d.data,kind)
+}
+pub fn capi_validate_value(v:std.json.Value,kind:str)->str needs {CborBridge,CryptoDependency}{
+ if kind=="client"{let a=parse_addr(w_text(v,"address"));if a is .Ok{conn}{if conn.server_disco_public.is_zero(){return "invalid argument: invalid or unsupported tailcat address"}}else{return "invalid argument: invalid or unsupported tailcat address"}}
+ let key=w_text(v,"key");if key!=""{if node_private_parse(key) is .Some(k){if k.is_zero(){return "invalid argument: invalid private key"}}else{return "invalid argument: invalid private key"}}
+ if kind=="server"{
+  let p=w_text(v,"preshared_key");if p!=""{if PresharedKey.from_text(p) is .Some(k){if k.is_zero(){return "invalid argument: invalid pre-shared key"}}else{return "invalid argument: invalid pre-shared key"}}
+  let timeout=std.num.parse_f64(std.json.encode(v.get("udp_idle_timeout")??.Null))??0.0;if timeout<0.0||timeout>=9223372036854775808.0/1000000000.0{return "invalid argument: invalid UDP idle timeout"}
+  if (v.get("allowed_clients")??.Null) is .List{items}{for i in 0..items.len(){if capi_public_key(items.get(i).as_str()??"") is .Some(k){if node_public_zero(k){return "invalid argument: invalid allowed client key"}}else{return "invalid argument: invalid allowed client key"}}}
+ }; ""
+}
+pub fn capi_config_case(v:std.json.Value)->str needs {NetParseDependency,CborBridge,CryptoDependency}{
+ let err=capi_validate_config(w_text(v,"config"),w_text(v,"kind"));let o=std.json.object();o.push("code",std.json.Value.from_i64(if err!=""{CAPI_INVALID_ARGUMENT}else{CAPI_OK}));o.push("error",.Str{value:err});std.json.encode(o.finish())
+}
+
+test "C API invalid configurations redact synthetic secrets and reject idle timeout overflow"{
+ provide {NetParseDependency,CborBridge,CryptoDependency}{
+  let a=capi_validate_config("{\"address\":\"fixture-secret\"}","client");assert a=="invalid argument: invalid or unsupported tailcat address"&&!a.contains("fixture-secret")
+  let b=capi_validate_config("{\"key\":\"fixture-secret\"}","server");assert b=="invalid argument: invalid private key"&&!b.contains("fixture-secret")
+  let c=capi_validate_config("{\"udp_idle_timeout\":9223372036.854776}","server");assert c=="invalid argument: invalid UDP idle timeout"
+  let d=capi_validate_config("{\"unknown\":\"fixture-secret\"}","server");assert d=="invalid argument: json: unknown field \"unknown\""&&!d.contains("fixture-secret")
+ }
+}

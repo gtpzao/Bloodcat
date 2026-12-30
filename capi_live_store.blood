@@ -1,0 +1,131 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Ownership of created native client/server resources by the C API registry.
+namespace bloodcat
+priv struct CapiLiveClient{priv runtime:NativeClientRuntime,priv diagnostics:CapiClientDiagnostics}
+priv struct CapiLiveClients{priv rows:std.SlotMap<std.sync.Shared<CapiLiveClient>>,priv ids:Map<u64,std.SlotMap.Key<std.sync.Shared<CapiLiveClient>>>}
+priv struct CapiLiveServer{priv runtime:ServerRuntime,priv definition:std.sync.Mutex<CapiServerDefinition>,priv gate:CapiGate}
+priv struct CapiLiveServers{priv rows:std.SlotMap<std.sync.Shared<CapiLiveServer>>,priv ids:Map<u64,std.SlotMap.Key<std.sync.Shared<CapiLiveServer>>>}
+pub struct CapiLiveStore{pub registry:CapiRegistry,priv clients:std.sync.Mutex<CapiLiveClients>,priv servers:std.sync.Mutex<CapiLiveServers>,priv conns:std.sync.Mutex<CapiLiveConnections>,priv listeners:std.sync.Mutex<Map<u64,CapiLiveListener>>,priv hosted:std.sync.Mutex<CapiHostedServers>}
+pub fn CapiLiveStore.new()->CapiLiveStore{CapiLiveStore{registry:CapiRegistry.new(),clients:std.sync.Mutex.new(CapiLiveClients{rows:std.SlotMap.new(),ids:Map.new()}),servers:std.sync.Mutex.new(CapiLiveServers{rows:std.SlotMap.new(),ids:Map.new()}),conns:std.sync.Mutex.new(CapiLiveConnections.new()),listeners:std.sync.Mutex.new(Map.new()),hosted:std.sync.Mutex.new(CapiHostedServers.new())}}
+pub fn CapiLiveStore.new_client(s:CapiLiveStore,raw:str)->CapiHandleResult needs {NetParseDependency,CborBridge,CryptoDependency,IdentityDependency,DERPQueueDependency,EngineLifecycleDependency,SystemDependency,BroadcastLatchDependency}{
+ let .Ready{config}=capi_define_client(raw) else{return CapiHandleResult{handle:0,code:CAPI_INVALID_ARGUMENT}}
+ let c=NativeClientRuntime.new(config);s.clients.with(|mut m:CapiLiveClients|->CapiHandleResult{let h=s.registry.register("client",0,CAPI_OK);if h.code!=0{NativeClientRuntime.dispose(move c);return h};let shared=std.sync.Shared.new(CapiLiveClient{runtime:move c,diagnostics:CapiClientDiagnostics.new()});let key=m.rows.insert(move shared);m.ids.insert(h.handle,key);h})
+}
+pub fn CapiLiveStore.new_server(s:CapiLiveStore,raw:str)->CapiHandleResult needs {NetParseDependency,CborBridge,CryptoDependency,IdentityDependency,DerpJSONDependency,RendezvousDependency,ServerEngine}{
+ let .Ready{definition}=capi_define_server(raw) else{return CapiHandleResult{handle:0,code:CAPI_INVALID_ARGUMENT}}
+ let c=ServerRuntime.new();s.servers.with(|mut m:CapiLiveServers|->CapiHandleResult{let h=s.registry.register("server",0,CAPI_OK);if h.code!=0{ServerRuntime.dispose(move c);return h};let shared=std.sync.Shared.new(CapiLiveServer{runtime:move c,definition:std.sync.Mutex.new(definition),gate:CapiGate.new()});let key=m.rows.insert(move shared);m.ids.insert(h.handle,key);h})
+}
+pub fn CapiLiveStore.client_count(s:CapiLiveStore)->u64{s.clients.with(|mut m:CapiLiveClients|->u64{m.rows.len()})}
+pub fn CapiLiveStore.server_count(s:CapiLiveStore)->u64{s.servers.with(|mut m:CapiLiveServers|->u64{m.rows.len()})}
+priv layer CapiResourceHooks.LiveStore(s:CapiLiveStore):CapiResourceHooks needs {DERPQueueDependency,EngineLifecycleDependency,SystemDependency,BroadcastLatchDependency,RendezvousDependency,ServerEngine,ConnectionDependency,FlowQueueDependency}{
+ fn cancel_entry(e:CapiEntry)->(){()} fn cancel_token(e:CapiEntry)->(){()}
+ fn close_connection(e:CapiEntry)->(){if e.native_id!=0{let _=ConnectionDependency.close(e.native_id)}} fn close_listener(e:CapiEntry)->(){s.listener_retire(e.id)} fn wait_connection(e:CapiEntry)->(){s.retire_conn(e.id)}
+ fn close_client(e:CapiEntry)->i64{let v=s.clients.with(|mut m:CapiLiveClients|->Option<std.sync.Shared<CapiLiveClient>>{if m.ids.remove(e.id) is .Some(key){m.rows.remove(key)}else{.None}});match move v{.Some(c)=>{capi_release_client(move c);CAPI_OK},.None=>CAPI_FAILURE}}
+ fn close_server(e:CapiEntry)->i64{s.hosted_retire(e.id);let v=s.servers.with(|mut m:CapiLiveServers|->Option<std.sync.Shared<CapiLiveServer>>{if m.ids.remove(e.id) is .Some(key){m.rows.remove(key)}else{.None}});match move v{.Some(c)=>{capi_release_server(move c);CAPI_OK},.None=>CAPI_FAILURE}}
+}
+pub fn CapiLiveStore.close(s:CapiLiveStore,h:u64)->i64 needs {DERPQueueDependency,EngineLifecycleDependency,SystemDependency,BroadcastLatchDependency,RendezvousDependency,ServerEngine,TimerDependency,ConnectionDependency,FlowQueueDependency}{provide {CapiResourceHooks.LiveStore(s),CapiRetireHooks.Typed}{s.registry.retire_and_wait(h)}}
+pub fn CapiLiveStore.dispose(move s:CapiLiveStore) needs {DERPQueueDependency,EngineLifecycleDependency,SystemDependency,BroadcastLatchDependency,RendezvousDependency,ServerEngine,TimerDependency,ConnectionDependency,FlowQueueDependency}{
+ let clients=s.clients.with(|mut m:CapiLiveClients|->Vec<u64>{m.ids.keys()});for h in clients{let _=s.close(h)};let servers=s.servers.with(|mut m:CapiLiveServers|->Vec<u64>{m.ids.keys()});for h in servers{let _=s.close(h)};let c=std.sync.Mutex.into_inner(move s.clients);for v in move c.rows.into_values(){capi_release_client(move v)};let t=std.sync.Mutex.into_inner(move s.servers);for v in move t.rows.into_values(){capi_release_server(move v)};let _=std.sync.Mutex.into_inner(move s.listeners);let cc=std.sync.Mutex.into_inner(move s.conns);for v in move cc.rows.into_values(){capi_conn_release(move v)};let hosts=std.sync.Mutex.into_inner(move s.hosted);for v in move hosts.rows.into_values(){capi_hosted_release(move v)};CapiRegistry.dispose(move s.registry)
+}
+
+pub fn CapiLiveStore.client_public(s:CapiLiveStore,h:u64,token:u64)->CapiDiagnosticResult needs {IdentityDependency,CryptoDependency,TimerDependency}{
+ let entered=s.registry.begin_lease_at(h,token,"client",TimerDependency.now_ns());if entered is .Invalid{code}{return capi_diagnostic_error(code)};let .Ready{lease}=entered else{return capi_diagnostic_error(CAPI_FAILURE)}
+ let key=s.clients.with(|mut m:CapiLiveClients|->Option<NodePublic>{if m.ids.get_cloned(h) is .Some(key){if m.rows.get_view(key) is .Some(c){c.with(|v:CapiLiveClient|->Option<NodePublic>{v.runtime.public_key()})}else{.None}}else{.None}})
+ let result=if key is .Some(k){let o=std.json.object();o.push("public_key",.Str{value:k.text()});CapiDiagnosticResult{code:0,ping_ms:0,text:std.json.encode(o.finish())}}else{capi_diagnostic_error(CAPI_FAILURE)}
+ let code=s.registry.end_lease(lease,result.code);CapiDiagnosticResult{code:code,ping_ms:0,text:if code==0{result.text.clone()}else{""}}
+}
+pub fn CapiLiveStore.allow_before_start(s:CapiLiveStore,h:u64,token:u64,text:str)->i64 needs {TimerDependency,RendezvousDependency,ServerEngine}{
+ let .Some(k)=capi_public_key(text) else{return CAPI_INVALID_ARGUMENT};let entered=s.registry.begin_lease_at(h,token,"server",TimerDependency.now_ns());if entered is .Invalid{code}{return code};let .Ready{lease}=entered else{return CAPI_FAILURE};let .Some(ref)=s.server_ref(h) else{return s.registry.end_lease(lease,CAPI_CLOSED)}
+ ref.with(|c:CapiLiveServer|{c.definition.with(|mut d:CapiServerDefinition|{for v in d.allowed{if v.equal(k){return}};d.allowed.push(k.clone())})});capi_release_server(move ref);s.registry.end_lease(lease,CAPI_OK)
+}
+pub fn CapiLiveStore.admits_before_start(s:CapiLiveStore,h:u64,peer:NodePublic)->bool needs {RendezvousDependency,ServerEngine}{let .Some(ref)=s.server_ref(h) else{return false};let yes=ref.with(|c:CapiLiveServer|->bool{capi_live_server_admits(c,peer)});capi_release_server(move ref);yes}
+priv fn capi_release_client(move v:std.sync.Shared<CapiLiveClient>) needs {DERPQueueDependency,EngineLifecycleDependency,SystemDependency,BroadcastLatchDependency}{
+ std.sync.Shared.release_with(move v,|move c:CapiLiveClient|{let CapiLiveClient{runtime,diagnostics}=move c;NativeClientRuntime.dispose(move runtime);CapiClientDiagnostics.dispose(move diagnostics)})
+}
+priv fn CapiLiveStore.client_ref(s:CapiLiveStore,h:u64)->Option<std.sync.Shared<CapiLiveClient>>{
+ s.clients.with(|mut m:CapiLiveClients|->Option<std.sync.Shared<CapiLiveClient>>{let .Some(key)=m.ids.get_cloned(h) else{return .None};let .Some(c)=m.rows.get_view(key) else{return .None};.Some(c.share())})
+}
+pub fn CapiLiveStore.client_drain(s:CapiLiveStore,h:u64,token:u64)->i64 needs {TimerDependency,BoundedIO,std.tasks.Tasks,EngineDrainDependency,DERPQueueDependency,EngineLifecycleDependency,SystemDependency,BroadcastLatchDependency}{
+ let entered=s.registry.begin_lease_at(h,token,"client",TimerDependency.now_ns());if entered is .Invalid{code}{return code};let .Ready{lease}=entered else{return CAPI_FAILURE}
+ let .Some(ref)=s.client_ref(h) else{return s.registry.end_lease(lease,CAPI_CLOSED)}
+ let result=ref.with(|v:CapiLiveClient|->i64{capi_live_client_drain(v,s.registry,lease)});capi_release_client(move ref);s.registry.end_lease(lease,result)
+}
+priv fn capi_live_client_drain(c:CapiLiveClient,r:CapiRegistry,lease:CapiLease)->i64 needs {TimerDependency,BoundedIO,std.tasks.Tasks,EngineDrainDependency}{provide {CapiContextCall.ClientDrain(c.runtime,c.diagnostics)}{capi_context_call(r,lease)}}
+priv fn capi_live_client_diag(c:CapiLiveClient,r:CapiRegistry,lease:CapiLease,disco:bool,out:std.sync.Mutex<CapiDiagnosticResult>)->i64 needs {IdentityDependency,CryptoDependency,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,EngineTransportDependency,DERPQueueDependency,BroadcastLatchDependency,CborBridge,HTTPBytesDependency,DerpJSONDependency,BoundedIO,NetcheckDependency,DerpStore,PeerCallbacksDependency,NetworkMapDependency,TimerDependency,ContextStatusDependency,EngineDiscoDependency,std.tasks.Tasks}{
+ provide {CapiContextCall.ClientDiagnostic(c.runtime,c.diagnostics,disco,out)}{capi_context_call(r,lease)}
+}
+pub fn CapiLiveStore.client_diag(s:CapiLiveStore,h:u64,token:u64,disco:bool)->CapiDiagnosticResult needs {IdentityDependency,CryptoDependency,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,EngineTransportDependency,DERPQueueDependency,BroadcastLatchDependency,CborBridge,HTTPBytesDependency,DerpJSONDependency,BoundedIO,NetcheckDependency,DerpStore,PeerCallbacksDependency,NetworkMapDependency,TimerDependency,ContextStatusDependency,EngineDiscoDependency,std.tasks.Tasks}{
+ let entered=s.registry.begin_lease_at(h,token,"client",TimerDependency.now_ns());if entered is .Invalid{code}{return capi_diagnostic_error(code)};let .Ready{lease}=entered else{return capi_diagnostic_error(CAPI_FAILURE)}
+ let .Some(ref)=s.client_ref(h) else{return capi_diagnostic_error(s.registry.end_lease(lease,CAPI_CLOSED))};let result=std.sync.Mutex.new(capi_diagnostic_error(CAPI_FAILURE))
+ let code=ref.with(|c:CapiLiveClient|->i64{capi_live_client_diag(c,s.registry,lease,disco,result)});capi_release_client(move ref);let done=s.registry.end_lease(lease,code);let v=std.sync.Mutex.into_inner(move result);if done!=0{capi_diagnostic_error(done)}else{v}
+}
+
+priv layer CapiContextCall.ClientDial(c:NativeClientRuntime,ready:CapiClientDiagnostics,port:u16,network:i64,out:std.sync.Mutex<u64>):CapiContextCall needs {IdentityDependency,CryptoDependency,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,EngineTransportDependency,DERPQueueDependency,BroadcastLatchDependency,CborBridge,HTTPBytesDependency,DerpJSONDependency,BoundedIO,NetcheckDependency,DerpStore,PeerCallbacksDependency,NetworkMapDependency,TimerDependency,ContextStatusDependency,EngineContextDial}{
+ fn run(ctx:u64)->i64{let p=c.dial_port(ctx,network==CAPI_UDP,port);if p is .Opened{handle}{ready.mark_ready();out.with(|mut h:u64|{h=handle;()});CAPI_OK}else if p is .Invalid{error}{capi_diagnostic_code(error)}else{CAPI_FAILURE}}
+}
+priv fn capi_live_dial_call(c:CapiLiveClient,r:CapiRegistry,lease:CapiLease,port:u16,network:i64,out:std.sync.Mutex<u64>)->i64 needs {IdentityDependency,CryptoDependency,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,EngineTransportDependency,DERPQueueDependency,BroadcastLatchDependency,CborBridge,HTTPBytesDependency,DerpJSONDependency,BoundedIO,NetcheckDependency,DerpStore,PeerCallbacksDependency,NetworkMapDependency,TimerDependency,ContextStatusDependency,EngineContextDial,std.tasks.Tasks}{provide {CapiContextCall.ClientDial(c.runtime,c.diagnostics,port,network,out)}{capi_context_call(r,lease)}}
+pub fn CapiLiveStore.client_dial(s:CapiLiveStore,h:u64,token:u64,port:u16,network:i64)->CapiHandleResult needs {IdentityDependency,CryptoDependency,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,EngineTransportDependency,DERPQueueDependency,BroadcastLatchDependency,CborBridge,HTTPBytesDependency,DerpJSONDependency,BoundedIO,NetcheckDependency,DerpStore,PeerCallbacksDependency,NetworkMapDependency,TimerDependency,ContextStatusDependency,EngineContextDial,ConnectionDependency,NativeConnIO,std.tasks.Tasks}{
+ if port==0||!capi_network_ok(network){return capi_invalid_handle(CAPI_INVALID_ARGUMENT)}
+ let entered=s.registry.begin_lease_at(h,token,"client",TimerDependency.now_ns());if entered is .Invalid{code}{return capi_invalid_handle(code)};let .Ready{lease}=entered else{return capi_invalid_handle(CAPI_FAILURE)}
+ let .Some(ref)=s.client_ref(h) else{return capi_invalid_handle(s.registry.end_lease(lease,CAPI_CLOSED))};let out=std.sync.Mutex.new(0u64)
+ let code=ref.with(|c:CapiLiveClient|->i64{capi_live_dial_call(c,s.registry,lease,port,network,out)});capi_release_client(move ref);let native=std.sync.Mutex.into_inner(move out)
+ let status=s.registry.lease_status_at(lease,TimerDependency.now_ns());let published=if code!=0||status!=0||native==0{capi_invalid_handle(if code!=0{code}else if status!=0{status}else{CAPI_FAILURE})}else{s.publish_conn(h,native,network)}
+ if published.code!=0&&native!=0{let _=ConnectionDependency.close(native)};capi_finish_call(s.registry,lease,published)
+}
+// Native split teardown: cancel and pre-close on the owner, wait for active
+// leases on a dedicated thread, then finalize foreign resources on the owner.
+
+pub struct KitRetireJob{pub store:std.sync.Shared<CapiLiveStore>,pub entries:Vec<CapiEntry>}
+priv fn kit_wait_retired(move j:KitRetireJob)->KitRetireJob needs {TimerDependency}{
+ let KitRetireJob{store,entries}=move j
+ store.with(|s:CapiLiveStore|{for e in entries{while !s.registry.finalize_retired(e.id){let t=TimerDependency.new(1000000);let _=TimerDependency.wait(t);let _=TimerDependency.stop(t)}}})
+ KitRetireJob{store:move store,entries:move entries}
+}
+priv fn kit_retire_owner(store:std.sync.Shared<CapiLiveStore>,s:CapiLiveStore,h:u64)->i64 needs {std.sys.Threads,DERPQueueDependency,EngineLifecycleDependency,SystemDependency,BroadcastLatchDependency,RendezvousDependency,ServerEngine,TimerDependency,ConnectionDependency,FlowQueueDependency}{
+ provide {CapiResourceHooks.LiveStore(s),CapiRetireHooks.Typed}{
+  let entries=s.registry.retire_tree(h);if entries.len()==0{return CAPI_CLOSED}
+  for e in entries{CapiRetireHooks.cancel(e);CapiRetireHooks.preclose(e)}
+  let job=KitRetireJob{store:store.share(),entries:move entries}
+  let task=std.sys.Thread.spawn(move job,std.sys.Thread.Options{name:.Some("bloodcat-kit-teardown")},kit_wait_retired)
+  let finished=match move task{.Ok(thread)=>std.sys.Thread.join(move thread),.Err(e)=>{let std.sys.Thread.SpawnError{arg,error}=move e;kit_wait_retired(move arg)}}
+  let KitRetireJob{store:worker,entries:retired}=move finished;let code=CAPI_OK
+  for e in retired{let rc=CapiRetireHooks.finish(e);code=capi_join_error_codes(code,rc)}
+  std.sync.Shared.release_with(move worker,|move v:CapiLiveStore|{CapiLiveStore.dispose(move v)});code
+ }
+}
+priv fn kit_retire_hosted(store:std.sync.Shared<CapiLiveStore>,s:CapiLiveStore,owner:NativeServerOwner,h:u64)->i64 needs {std.sys.Threads,IdentityDependency,CryptoDependency,CborBridge,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,NetworkMapDependency,EngineTransportDependency,PeerCallbacksDependency,DERPQueueDependency,FlowQueueDependency,EngineEndpointStatusDependency,TimerDependency,RendezvousDependency,ConnectionDependency,BroadcastLatchDependency}{
+ provide {ServerEngine.NativeIsolated(owner)}{kit_retire_owner(store,s,h)}
+}
+pub fn kit_close_owned(h:KitOwnedHandle,store:std.sync.Shared<CapiLiveStore>)->i64 needs {std.sys.Threads,IdentityDependency,CryptoDependency,CborBridge,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,NetworkMapDependency,EngineTransportDependency,PeerCallbacksDependency,DERPQueueDependency,FlowQueueDependency,EngineEndpointStatusDependency,TimerDependency,RendezvousDependency,ConnectionDependency,BroadcastLatchDependency,ServerEngine}{
+ let claim=h.claim();if claim is .Done{return 0}
+ if claim is .Wait{while !(h.claim() is .Done){let t=TimerDependency.new(1000000);let _=TimerDependency.wait(t);let _=TimerDependency.stop(t)};return 0}
+ let .Owner{raw}=claim else{return CAPI_FAILURE}
+ let code=store.with(|s:CapiLiveStore|->i64{
+  let .Some(e)=s.registry.resource_entry(raw) else{return CAPI_CLOSED}
+  let parent=if e.kind=="server"{raw}else if e.kind=="listener"{e.parent}else{0}
+  if parent==0{return kit_retire_owner(store,s,raw)}
+  let ref=s.hosted_ref(parent);match move ref{.None=>kit_retire_owner(store,s,raw),.Some(v)=>{let rc=v.with(|c:CapiHostedServer|->i64{kit_retire_hosted(store,s,c.owner,raw)});capi_hosted_release(move v);rc}}
+ });h.finish_close();if code==CAPI_CLOSED{0}else{code}
+}
+test "Kit dedicated retirement waits on native thread and repeated close is harmless"{
+ provide {std.sys.Host,std.sys.Threads.Live,IdentityDependency,CryptoDependency,CborBridge,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,NetworkMapDependency,EngineTransportDependency,PeerCallbacksDependency,DERPQueueDependency,FlowQueueDependency,EngineEndpointStatusDependency,TimerDependency,RendezvousDependency,ConnectionDependency,BroadcastLatchDependency,ServerEngine.HostedFallback}{
+  let store=std.sync.Shared.new(CapiLiveStore.new());let q=store.with(|s:CapiLiveStore|->CapiHandleResult{s.registry.new_token_at(-1,TimerDependency.now_ns())})
+  let h=KitOwnedHandle.new(q.handle);assert kit_close_owned(h,store)==0;assert h.value() is .None;assert kit_close_owned(h,store)==0;KitOwnedHandle.dispose(move h)
+  std.sync.Shared.release_with(move store,|move s:CapiLiveStore|{CapiLiveStore.dispose(move s)})
+ }
+}
+
+
+test "Kit dedicated teardown waits for active lease without blocking release"{
+ provide {std.sys.Host,std.sys.Threads.Live,std.tasks.Tasks=std.tasks.PoolTasks,IdentityDependency,CryptoDependency,CborBridge,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,NetworkMapDependency,EngineTransportDependency,PeerCallbacksDependency,DERPQueueDependency,FlowQueueDependency,EngineEndpointStatusDependency,TimerDependency,RendezvousDependency,ConnectionDependency,BroadcastLatchDependency,ServerEngine.HostedFallback}{
+  let store=std.sync.Shared.new(CapiLiveStore.new());let q=store.with(|s:CapiLiveStore|->CapiHandleResult{s.registry.new_token_at(-1,TimerDependency.now_ns())})
+  let leased=store.with(|s:CapiLiveStore|->bool{s.registry.borrow(q.handle) is .Some(_)})
+  assert leased;let h=KitOwnedHandle.new(q.handle)
+  let code=scope(max_concurrency=2){let done=fork{let t=TimerDependency.new(25000000);let _=TimerDependency.wait(t);let _=TimerDependency.stop(t);store.with(|s:CapiLiveStore|->bool{s.registry.release(q.handle)})};let result=kit_close_owned(h,store);assert std.tasks.Task.join_ok(move done);result}
+  assert code==0&&h.value() is .None;KitOwnedHandle.dispose(move h)
+  std.sync.Shared.release_with(move store,|move s:CapiLiveStore|{CapiLiveStore.dispose(move s)})
+ }
+}
+
+
+pub fn CapiLiveStore.test_client_native_handle(s:CapiLiveStore,h:u64)->u64 needs {IdentityDependency,CryptoDependency,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,EngineTransportDependency,DERPQueueDependency,BroadcastLatchDependency,CborBridge,HTTPBytesDependency,DerpJSONDependency,BoundedIO,NetcheckDependency,DerpStore,PeerCallbacksDependency,NetworkMapDependency}{let ref=s.client_ref(h);match move ref{.None=>0u64,.Some(x)=>{let result=x.with(|c:CapiLiveClient|->u64{if c.runtime.ensure_started(0)!=""{0u64}else{c.runtime.handle()}});capi_release_client(move x);result}}}

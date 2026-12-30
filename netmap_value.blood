@@ -1,0 +1,55 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Generic adapter to original Tailscale typed NetworkMap value. The handle
+// stores immutable views only; no engine/netstack is started or modified.
+namespace bloodcat
+shareable extern service NetworkMapDependency{
+ fn set(h:u64,@ptr raw:[u8],n:u64)->i32="bc_netmap_set";
+ fn get(h:u64,@ptr mut out:[u8],cap:u64)->i64="bc_netmap_get";
+}
+pub fn native_network_map_set(h:u64,m:PeerNetworkMap)->bool needs {NetworkMapDependency}{
+ let raw=wire_request(network_map_json(m))
+ NetworkMapDependency.set(h,raw.view_of(),raw.len())==0
+}
+pub fn native_network_map_get(h:u64)->Option<str> needs {NetworkMapDependency}{
+ let probe:[u8;1]=[0];let n=NetworkMapDependency.get(h,mut probe,0)
+ if n<0{return .None}
+ let out:Vec<u8>=Vec.filled(n.to_u64(),0u8)
+ if NetworkMapDependency.get(h,mut out.view_of_mut(),n.to_u64())!=n{return .None}
+ let text=std.text.from_utf8(out)??"";if text==""{.None}else{.Some(text)}
+}
+// Original initial client map: self has no AllowedIPs; only the server peer
+// receives the default IPv6 route. Server zero-key case is handled by caller.
+pub fn client_network_map(k:NodePublic,d:DiscoPublic,server:NodePublic,server_disco:DiscoPublic,region_id:i64)->PeerNetworkMap{
+ let own=peer_prefix(k);let other=peer_prefix(server)
+ let own_node=PeerNode {id:2,stable_id:"2",name:"client.tailcat.",user_id:100,key:k.clone(),disco:d.clone(),addresses:[own],allowed_ips:[],home_derp:region_id}
+ let server_node=PeerNode {id:1,stable_id:"1",name:"server.tailcat.",user_id:100,key:server.clone(),disco:server_disco.clone(),addresses:[other.clone()],allowed_ips:[other,all_ipv6_prefix()],home_derp:region_id}
+ PeerNetworkMap {node_key:k.clone(),self_node:own_node,peers:[server_node]}
+}
+pub struct BackendStartPlan {pub map:PeerNetworkMap,pub wg_addresses:Vec<PeerPrefix>,pub router_local:Vec<PeerPrefix>,pub server_mode:bool}
+pub fn backend_start_plan(k:NodePublic,d:DiscoPublic,server:Option<NodePublic>,server_d:DiscoPublic,region_id:i64)->BackendStartPlan{
+ let own=peer_prefix(k)
+ if server is .Some(s){
+  if !node_public_zero(s){return BackendStartPlan {map:client_network_map(k,d,s,server_d,region_id),wg_addresses:[own.clone()],router_local:[own],server_mode:false}}
+ }
+ BackendStartPlan {map:server_network_map(k,d,region_id,[]),wg_addresses:[own.clone(),all_ipv6_prefix()],router_local:[own],server_mode:true}
+}
+pub fn native_netmap_case(v:std.json.Value)->str needs {SystemDependency,NetworkMapDependency}{
+ let .Some(k)=NodePublic.parse(w_text(v,"self")) else{return "null"}
+ let .Some(d)=DiscoPublic.from_raw32(disco_json_bytes(v.get("self_disco")??.Null)) else{return "null"}
+ let .Some(sd)=DiscoPublic.from_raw32(disco_json_bytes(v.get("server_disco")??.Null)) else{return "null"}
+ let plan=backend_start_plan(k,d,NodePublic.parse(w_text(v,"server")),sd,w_int(v,"region"))
+ let .Ready {handle}=system_prepare_static() else{return "null"}
+ let ok=native_network_map_set(handle,plan.map)
+ let native=native_network_map_get(handle)??"null"
+ let bad=wire_request("{\"node_key\":\"invalid\"}")
+ let rejected=NetworkMapDependency.set(handle,bad.view_of(),bad.len())!=0
+ let unchanged=(native_network_map_get(handle)??"") == native
+ system_close(handle)
+ let o=std.json.object()
+ o.push("ok",.Bool {value:ok});o.push("rejected",.Bool {value:rejected});o.push("unchanged",.Bool {value:unchanged})
+ o.push("map",std.json.decode<std.json.Value>(native)??.Null)
+ o.push("wg",prefixes_json(plan.wg_addresses));o.push("router",prefixes_json(plan.router_local));o.push("server_mode",.Bool {value:plan.server_mode})
+ std.json.encode(o.finish())
+}
+
+

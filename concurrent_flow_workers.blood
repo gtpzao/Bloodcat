@@ -1,0 +1,48 @@
+// TCP dispatcher proof: DERP, route decisions and two connection deliveries
+// independently execute. UDP ownership remains separate until shared wrapper registry.
+namespace bloodcat
+pub struct FlowWorkerStats {pub acks:i64,pub events:i64,pub routes:i64,pub delivered:i64,pub tcp_echo:i64,pub udp_echo:i64}
+priv layer PeerApproval.ConcurrentFixture(allowed:NodePublic):PeerApproval{
+ fn allow(key:NodePublic)->bool{key.equal(allowed)}
+}
+priv fn worker_derp(q:u64,handle:u64,allowed:NodePublic,k:NodePublic,d:DiscoPublic,p:NativeServerPlan,peers:PeerRegistry,deadline:i64)->FlowWorkerStats needs {DERPQueueDependency,TimerDependency,PeerCallbacksDependency}{
+ let acks=0i64;let events=0i64
+ provide {PeerApproval.ConcurrentFixture(allowed),PeerMapPublish.Native(handle,k,d,p.region_id,p.psk,p.hybrid,true)}{
+  while TimerDependency.now_ns()<deadline{
+   if derp_queue_next(q,20) is .Some(ev){events=events+1;if derp_accept_event(q,ev,peers,handle){acks=acks+1}}
+  }
+ }
+ FlowWorkerStats {acks:acks,events:events,routes:0,delivered:0,tcp_echo:0,udp_echo:0}
+}
+pub fn run_concurrent_flow_workers(runtime:ServerRuntime,peers:PeerRegistry,q:u64,flow:u64,handle:u64,allowed:NodePublic,k:NodePublic,d:DiscoPublic,p:NativeServerPlan,host:str,tcp:u16,udp_port:u16,payload:Vec<u8>,udp_payload:Vec<u8>,timeout_ns:i64,packet_mode:bool,idles:IdleRegistry,deadline:i64)->FlowWorkerStats needs {DERPQueueDependency,TimerDependency,PeerCallbacksDependency,FlowQueueDependency,NetParseDependency,RendezvousDependency,BoundedIO,ConnectionDependency,PipeFixture,NativeConnIO,std.tasks.Tasks}{
+ let jobs:Vec<u64>=[0,1,2,3]
+ let rows:Vec<FlowWorkerStats>=provide {Arena,std.tasks.Tasks=std.tasks.PoolTasks}{std.tasks.par_map(jobs.view_of()){i=>
+  if i==0{worker_derp(q,handle,allowed,k,d,p,peers,deadline)}
+  else if i==1{
+   let routes=0i64
+   while TimerDependency.now_ns()<deadline{
+    if flow_queue_next_kind(flow,1,20) is .Some(ev){
+     if ev is .Route {id,udp,destination,..}{routes=routes+1;let route=runtime.flow(udp,host,destination,FlowPolicy {local_callback:false,forward_callback:false});let token=if route is .Listener {binding}{binding.generation}else{0u64};let _=FlowQueueDependency.respond(flow,id,token)}
+    }
+   }
+   FlowWorkerStats {acks:0,events:0,routes:routes,delivered:0,tcp_echo:0,udp_echo:0}
+  }else{
+   let delivered=0i64;let echo=0i64;let udp_echo=0i64
+   while TimerDependency.now_ns()<deadline{
+    if flow_queue_next_kind(flow,2,20) is .Some(ev){
+     if ev is .Delivery {token,udp,conn}{
+      delivered=delivered+1;let handled=false
+      if !udp{if runtime.lookup("tcp",tcp) is .Some(b){if b.generation==token{handled=true;if fixture_accept_echo(b,conn,payload){echo=echo+1}}}}
+      if udp&&udp_port!=0{if runtime.lookup("udp",udp_port) is .Some(b){if b.generation==token{handled=true;if fixture_accept_udp_registry_echo(idles,b,conn,udp_payload,timeout_ns,packet_mode){udp_echo=udp_echo+1}}}}
+      if !handled{let _=ConnectionDependency.close(conn)}
+     }
+    }
+   }
+   FlowWorkerStats {acks:0,events:0,routes:0,delivered:delivered,tcp_echo:echo,udp_echo:udp_echo}
+  }
+ }}
+ let result=FlowWorkerStats {acks:0,events:0,routes:0,delivered:0,tcp_echo:0,udp_echo:0}
+ for row in rows{result.acks=result.acks+row.acks;result.events=result.events+row.events;result.routes=result.routes+row.routes;result.delivered=result.delivered+row.delivered;result.tcp_echo=result.tcp_echo+row.tcp_echo;result.udp_echo=result.udp_echo+row.udp_echo}
+ result
+}
+

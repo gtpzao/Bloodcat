@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Native ABI lifetime: checked opaque hot handle holds one Shared store root.
+// A call borrows only to clone Shared; no global lock held across operations.
+namespace bloodcat
+pub fn capi_hot_store_new()->Result<u64,std.sync.Shared<CapiLiveStore>>{std.hot.try_box_new_shared(std.sync.Shared.new(CapiLiveStore.new()))}
+pub fn capi_hot_store_ref(h:u64)->Option<std.sync.Shared<CapiLiveStore>>{std.hot.try_with_box<std.sync.Shared<CapiLiveStore>,std.sync.Shared<CapiLiveStore>>(h,|v:std.sync.Shared<CapiLiveStore>|->std.sync.Shared<CapiLiveStore>{v.share()})}
+pub fn capi_hot_store_release(move v:std.sync.Shared<CapiLiveStore>) needs {DERPQueueDependency,EngineLifecycleDependency,SystemDependency,BroadcastLatchDependency,RendezvousDependency,ServerEngine,TimerDependency,ConnectionDependency,FlowQueueDependency}{std.sync.Shared.release_with(move v,|move s:CapiLiveStore|{CapiLiveStore.dispose(move s)})}
+pub fn capi_hot_store_drop(h:u64)->bool needs {DERPQueueDependency,EngineLifecycleDependency,SystemDependency,BroadcastLatchDependency,RendezvousDependency,ServerEngine,TimerDependency,ConnectionDependency,FlowQueueDependency}{let v=std.hot.try_box_into_inner<std.sync.Shared<CapiLiveStore>>(h);match move v{.Some(s)=>{capi_hot_store_release(move s);true},.None=>false}}

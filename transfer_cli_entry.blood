@@ -1,0 +1,102 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Guarded root server/client transfer modes; full CLI services added separately.
+namespace bloodcat
+extern service StdoutCloseDependency{fn close()->i32="bc_stdout_close";}
+pub struct OneShotOptions{pub json:bool,pub psk:bool,pub psk_set:bool,pub hybrid:bool,pub qr:bool,pub allow:ServeAllow}
+pub fn oneshot_defaults()->OneShotOptions{OneShotOptions{json:false,psk:true,psk_set:false,hybrid:false,qr:false,allow:ServeAllow{unrestricted:true,keys:[]}}}
+pub struct TransferCLIConfig{pub server:bool,pub address:str,pub destination:ClientDestination,pub derp_url:str,pub key:str,pub full_address:bool,pub debug_relay:bool,pub region_json:Option<str>,pub options:OneShotOptions}
+pub enum TransferCLIParse{Ready{config:TransferCLIConfig},Invalid{error:str}}
+pub fn is_transfer_cli(args:Vec<str>)->bool{
+ if args.len()==0{return true};let next=false;let root_flag=false;for arg in args{if next{next=false;continue};if arg=="--key"||arg=="--derpmap-url"{next=true;root_flag=true;continue};if arg.starts_with("--key=")||arg.starts_with("--derpmap-url=")||arg=="--full-address"||arg=="--json"||arg=="--verbose"{root_flag=true;continue};if arg.starts_with("-"){return false};if arg.starts_with("tc"){return true};if arg.contains(".")&&!arg.contains("/")&&!arg.contains("\\")&&!arg.ends_with(".jsonl"){return true};return false};root_flag
+}
+pub fn parse_transfer_cli(args:Vec<str>,debug:bool)->TransferCLIParse needs {NetParseDependency}{
+ let url="";let key="";let next="";let full=false;let options=oneshot_defaults();let positional:Vec<str>=[]
+ for arg in args{
+  if next!=""{if next=="key"{key=arg.clone()}else{url=arg.clone()};next="";continue};if arg=="--key"{next="key";continue};if arg.starts_with("--key="){key=arg[6..arg.len()].clone();continue};if arg=="--derpmap-url"{next="derp";continue}
+  if arg.starts_with("--derpmap-url="){url=arg[14..arg.len()].clone();continue}
+  if arg=="--full-address"{full=true;continue};if arg=="--json"||arg=="--json=true"{options.json=true;continue};if arg=="--json=false"{options.json=false;continue};if arg=="--verbose"{continue}
+  if arg=="--"{return .Invalid{error:"a command after -- is only valid in server mode"}};if arg.starts_with("-"){return .Invalid{error:"unsupported transfer argument $arg"}}
+  positional.push(arg.clone())
+ }
+ if next!=""{return .Invalid{error:"missing flag value"}};if positional.len()>2{return .Invalid{error:"too many arguments; client mode takes <tc-addr> [<port>]"}}
+ if positional.len()==0{
+  if !debug&&!runtime_map_allowed(url){return .Invalid{error:"isolated DERP map required"}}
+  return .Ready{config:TransferCLIConfig{server:true,address:"",destination:.Port{port:1},derp_url:url,key:key,full_address:full,debug_relay:debug,region_json:.None,options:options}}
+ }
+ let addr=positional.get(0)??""
+ let dst=client_destination(positional.get(1)??"")
+ if dst is .Invalid{error}{return .Invalid{error:error.clone()}}
+ .Ready{config:TransferCLIConfig{server:false,address:addr.clone(),destination:dst,derp_url:url,key:key,full_address:full,debug_relay:debug,region_json:.None,options:options}}
+}
+pub fn execute_transfer_cli(args:Vec<str>)->str needs {std.sys.Stdio,std.sys.Fs,std.sys.Env,IdentityDependency,CryptoDependency,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,EngineTransportDependency,DERPQueueDependency,BroadcastLatchDependency,CborBridge,HTTPBytesDependency,DerpJSONDependency,BoundedIO,NetcheckDependency,PeerCallbacksDependency,NetworkMapDependency,TimerDependency,ContextStatusDependency,EngineEndpointStatusDependency,DiscoSealDependency,NetParseDependency,std.tasks.Tasks,EngineContextDial,EngineLocalDialDependency,NativeConnIO,ConnectionDependency,ProxyShutdownDependency,EngineDrainDependency,RendezvousDependency,FlowQueueDependency,StdoutCloseDependency,DebugRelayDependency,KeyFixtureIO,CLITXTDependency,QRStderrDependency}{
+ let env=std.os.env("TS_DEBUG_TAILCAT_LOCAL_DERP")??"";let debug=env=="1"||env=="true"||env=="TRUE"||env=="True"||env=="t"||env=="T";let parsed=parse_transfer_cli(args,debug)
+ if parsed is .Invalid{error}{return error.clone()}
+ let .Ready{config:initial}=parsed else{return "invalid transfer arguments"};let config=if initial.server{initial.clone()}else{let a=resolve_cli_address(initial.address);if a is .Invalid{error}{return error.clone()};let .Address{value}=a else{return "invalid address"};TransferCLIConfig{server:false,address:value.clone(),destination:initial.destination.clone(),derp_url:initial.derp_url.clone(),key:initial.key.clone(),full_address:initial.full_address,debug_relay:initial.debug_relay,region_json:initial.region_json.clone(),options:initial.options.clone()}}
+ let cache=DerpCache.new()
+ let result=if config.server&&config.debug_relay{if debug_relay_start() is .Some(relay){let local=TransferCLIConfig{server:true,address:"",destination:.Port{port:1},derp_url:config.derp_url.clone(),key:config.key.clone(),full_address:true,debug_relay:true,region_json:.Some(relay.region_json.clone()),options:config.options.clone()};let out=server_stdio_cli(local,cache);let _=DebugRelayDependency.close(relay.handle);out}else{"local DERP start failed"}}else if config.server{server_stdio_cli(config,cache)}else{client_stdio_cli(config,cache)}
+ DerpCache.close(move cache);result
+}
+priv fn client_stdio_cli(cfg:TransferCLIConfig,cache:DerpCache)->str needs {std.sys.Stdio,IdentityDependency,CryptoDependency,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,EngineTransportDependency,DERPQueueDependency,BroadcastLatchDependency,CborBridge,HTTPBytesDependency,DerpJSONDependency,BoundedIO,NetcheckDependency,PeerCallbacksDependency,NetworkMapDependency,TimerDependency,ContextStatusDependency,EngineEndpointStatusDependency,DiscoSealDependency,NetParseDependency,std.tasks.Tasks,EngineContextDial,EngineLocalDialDependency,NativeConnIO,ConnectionDependency,ProxyShutdownDependency,EngineDrainDependency,KeyFixtureIO}{
+ let k=forward_client_key(ForwardConfig{address:cfg.address.clone(),derp_url:cfg.derp_url.clone(),key:cfg.key.clone(),verbose:false,mappings:[],open_browser:false});if k is .Invalid{error}{return error.clone()};let .Ready{key}=k else{return "invalid client key"};provide {DerpStore.Runtime(cache),ClientSessionRunner.StdioTransfer(cfg.destination)}{
+  let c=NativeClientRuntime.new(NativeClientConfig{server:cfg.address.clone(),configured_key:.Some(key.clone()),derp_url:cfg.derp_url.clone(),provided_map:.None})
+  let e=c.run_session(0);NativeClientRuntime.dispose(move c);e
+ }
+}
+priv layer PeerApproval.OneShot(allowlist:ServeAllow):PeerApproval{fn allow(k:NodePublic)->bool{allowlist.contains(k)}}
+priv layer FlowHandlers.OneShot:FlowHandlers{
+ fn local(udp:bool,port:u16)->Option<u64>{if udp{.None}else{.Some(100000001u64)}}
+ fn forward(udp:bool,destination:str)->Option<u64>{.None}
+}
+priv fn server_stdio_cli(cfg:TransferCLIConfig,cache:DerpCache)->str needs {std.sys.Stdio,std.sys.Fs,std.sys.Env,IdentityDependency,CryptoDependency,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,EngineTransportDependency,DERPQueueDependency,CborBridge,HTTPBytesDependency,DerpJSONDependency,BoundedIO,NetcheckDependency,PeerCallbacksDependency,NetworkMapDependency,TimerDependency,EngineEndpointStatusDependency,DiscoSealDependency,NetParseDependency,std.tasks.Tasks,NativeConnIO,ConnectionDependency,EngineDrainDependency,RendezvousDependency,FlowQueueDependency,StdoutCloseDependency,KeyFixtureIO,QRStderrDependency}{
+ let q=derp_queue_new();let flow=FlowQueueDependency.new()
+ if q==0||flow==0{if q!=0{let _=DERPQueueDependency.close(q)};if flow!=0{let _=FlowQueueDependency.close(flow)};return "queue initialization failed"}
+ let owner=NativeServerOwner.new(q,flow)
+ let result=server_stdio_owner(cfg,cache,owner,q,flow)
+ NativeServerOwner.dispose(move owner)
+ let _=DERPQueueDependency.close(q);let _=FlowQueueDependency.close(flow)
+ result
+}
+priv fn server_stdio_owner(cfg:TransferCLIConfig,cache:DerpCache,owner:NativeServerOwner,q:u64,flow:u64)->str needs {std.sys.Stdio,std.sys.Fs,std.sys.Env,IdentityDependency,CryptoDependency,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,EngineTransportDependency,DERPQueueDependency,CborBridge,HTTPBytesDependency,DerpJSONDependency,BoundedIO,NetcheckDependency,PeerCallbacksDependency,NetworkMapDependency,TimerDependency,EngineEndpointStatusDependency,DiscoSealDependency,NetParseDependency,std.tasks.Tasks,NativeConnIO,ConnectionDependency,EngineDrainDependency,RendezvousDependency,FlowQueueDependency,StdoutCloseDependency,KeyFixtureIO,QRStderrDependency}{
+ provide {DerpStore.Runtime(cache),ServerEngine.NativeIsolated(owner),PeerApproval.OneShot(cfg.options.allow),FlowHandlers.OneShot}{
+  let runtime=ServerRuntime.new();let result=server_stdio_loop(cfg,owner,runtime,q,flow);ServerRuntime.dispose(move runtime);result
+ }
+}
+priv fn server_stdio_loop(cfg:TransferCLIConfig,owner:NativeServerOwner,runtime:ServerRuntime,q:u64,flow:u64)->str needs {std.sys.Stdio,std.sys.Fs,std.sys.Env,IdentityDependency,CryptoDependency,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,EngineTransportDependency,DERPQueueDependency,CborBridge,HTTPBytesDependency,DerpJSONDependency,BoundedIO,NetcheckDependency,PeerCallbacksDependency,NetworkMapDependency,TimerDependency,EngineEndpointStatusDependency,DiscoSealDependency,NetParseDependency,std.tasks.Tasks,NativeConnIO,ConnectionDependency,EngineDrainDependency,RendezvousDependency,FlowQueueDependency,StdoutCloseDependency,DerpStore,ServerEngine,PeerApproval,FlowHandlers,KeyFixtureIO,QRStderrDependency}{
+  let saved:Option<PrivateKey>=.None
+  if cfg.key!="new"{let kn=if cfg.key==""{"default"}else{cfg.key.clone()};let r=read_fixture_key(key_fixture_path(kn));if r is .Ready{key}{saved=.Some(key.clone())}else if cfg.key!=""{if r is .Invalid{error}{return error.clone()}}}
+  let key:Option<NodePrivate>=.None;let psk=PresharedKey.zero();let disabled=!cfg.options.psk;let id= -1i64;let reg=cfg.region_json.clone()
+  if saved is .Some(k){key=.Some(k.private_key.clone());psk=PresharedKey.from_binary(k.connection.psk)??PresharedKey.zero();if psk.is_zero()&&!cfg.options.psk_set{disabled=true};if psk.is_zero()&&!disabled{return "key file has no WireGuard pre-shared key"};id=k.connection.region_id;if k.connection.regions.len()>0{let r=k.connection.regions.get(0)??WireRegion{region_id:0,region_code:"",region_name:"",nodes:[]};reg=.Some(std.json.encode(derp_region(r)))}}
+  let config=ServerStartConfig{started:false,udp_idle_ns:0,key:key,psk:psk,disable_psk:disabled,hybrid:cfg.options.hybrid,region_json:reg.clone(),region_id:id,derp_url:cfg.derp_url.clone()}
+  let f=ServerFilterConfig{addr_prefix:"",tcp_ports:.None,udp_ports:.Some([]),tcp_listeners:[],udp_listeners:[],on_udp:false,tcp_forward:false,udp_forward:false}
+  let error=runtime.start(0,config,f,true);if error!=""{return error}
+  let .Some(plan)=owner.plan() else{return "missing server plan"}
+  let .Some(k)=plan.node.public() else{return "missing server identity"}
+  let .Some(d)=disco_public_for_node(plan.node) else{return "missing disco identity"}
+  let .Some(host)=runtime.addr() else{return "missing server address"}
+  let .Some(addr)=if cfg.full_address||reg is .Some(_){runtime.tailcat_addr()}else{conn_info_addr(ConnInfo{server_public:k.clone(),server_disco_public:d.clone(),psk:plan.psk.marshal_binary(),hybrid:plan.hybrid,regions:[],region_id:plan.region_id})} else{return "missing connection descriptor"}
+  std.sys.Stdio.write_err_bytes(wire_request("# Server listening with new address: $addr\n").view_of())??();if cfg.options.json{let o=std.json.object();o.push("listenAddr",.Str{value:addr.clone()});let line=std.json.encode(o.finish());std.sys.Stdio.write_out("$line\n")??()};if cfg.options.qr{let error=render_cli_qr(addr);if error!=""{return error}}
+  let file=std.os.env("TAILCAT_ADDR_FILE")??""
+  if file!=""{
+   // The current guarded local CLI supports the original file destination.
+   let wrote=try{std.sys.Fs.write(file,wire_request(addr))?;true}catch{std.sys.IoError{..}=>false}
+   if !wrote{return "writing TAILCAT_ADDR_FILE failed"}
+  }
+  let peers=PeerRegistry.new(plan.region_id,false);let handle=owner.handle()
+  let conn=0u64
+  provide {PeerMapPublish.Native(handle,k,d,plan.region_id,plan.psk,plan.hybrid,true)}{
+   while conn==0{
+    if derp_queue_next(q,20) is .Some(ev){let _=derp_accept_event(q,ev,peers,handle)}
+    if flow_queue_next(flow,20) is .Some(ev){
+     if ev is .Route{id,udp,destination,..}{let t=runtime.dispatch_flow(udp,destination,FlowPolicy{local_callback:!udp,forward_callback:false});let _=FlowQueueDependency.respond(flow,id,t)}
+     else if ev is .Delivery{token,udp,conn:h}{if !udp&&token==100000001u64{conn=h}else{let _=ConnectionDependency.close(h)}}
+    }
+   }
+  }
+  // For one-shot stdout, no other handler is admitted after this point.
+  let error=cli_conn_to_stdout(conn)
+  let _=StdoutCloseDependency.close();let _=ConnectionDependency.close(conn)
+  let wait=BoundedIO.context_timeout(0,5000);let _=runtime.drain_tcp(wait);let _=BoundedIO.context_close(wait)
+  PeerRegistry.dispose(move peers)
+  error
+}
+

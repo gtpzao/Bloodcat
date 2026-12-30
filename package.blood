@@ -1,0 +1,39 @@
+Package {
+ name: "bloodcat"
+ version: "0.0.1"
+ entry: "bloodcat.main"
+ ffi: Ffi { symbols: ["bc_capitest_http","bc_derp_received_health","bc_cbor_encode","bc_cbor_decode_typed","bc_ssh_parse_key","bc_sftp_request","bc_scp_probe","bc_cli_lookup_txt","bc_ssh_binary","bc_ssh_none_auth","bc_root_sftp_start","bc_root_sftp_next","bc_root_sftp_respond","bc_root_sftp_close","bc_full_sftp_session","bc_root_sftp_start_session","bc_root_sftp_validate_path","bc_ssh_server_start","bc_ssh_server_next","bc_ssh_session_exit","bc_ssh_server_close","bc_ssh_proc_start","bc_ssh_proc_read","bc_ssh_proc_write","bc_ssh_proc_stdin_close","bc_ssh_proc_wait","bc_ssh_proc_close","bc_ssh_session_read","bc_ssh_session_write","bc_ssh_pty_info","bc_ssh_pty_start","bc_ssh_pty_read","bc_ssh_pty_write","bc_ssh_pty_wait","bc_ssh_pty_close","bc_ssh_pty_resize","bc_ssh_pty_window_next","bc_ssh_pty_fixture_start","bc_ssh_shell_info","bc_ssh_platform_fixture_info","bc_ssh_hostkey_generate","bc_ssh_hostkey_validate","bc_random","bc_ct_equal","bc_read_limited","bc_http_get_limited","bc_io_context_new","bc_io_context_cancel","bc_io_context_close","bc_node_new","bc_node_public","bc_disco_public","bc_hmac_sha256","bc_derp_decode_json","bc_http_get_bytes","bc_user_cache_io","bc_clock_monotonic_ns","bc_netcheck_report","bc_io_context_timeout","bc_rand_intn","bc_feature_registry","bc_filter_eval","bc_net_parse","bc_rendezvous_new","bc_rendezvous_close","bc_rendezvous_send","bc_rendezvous_recv","bc_conn_close","bc_pipe_fixture","bc_conn_read_fixture","bc_conn_write_fixture","bc_derp_region_json","bc_system_new","bc_system_step","bc_timer_new","bc_timer_reset","bc_timer_wait","bc_timer_stop","bc_netmap_set","bc_netmap_get","bc_engine_config","bc_engine_config_check","bc_engine_step","bc_engine_filter_set","bc_engine_transport","bc_engine_reconfig","bc_peer_callbacks_set","bc_peer_callbacks_query","bc_derp_queue_new","bc_derp_queue_close","bc_derp_queue_next","bc_derp_queue_respond","bc_derp_queue_fixture","bc_engine_derp_bind","bc_engine_derp_send","bc_engine_derp_send_detail","bc_engine_dial_tcp","bc_engine_dial_udp","bc_flow_queue_new","bc_flow_queue_bind","bc_flow_queue_close","bc_flow_queue_next","bc_flow_queue_respond","bc_conn_address","bc_conn_shutdown_write","bc_conn_halfclose","bc_conn_readiness","bc_conn_drain_subscribe","bc_conn_drain_pending","bc_conn_drain_wait","bc_conn_drain_unsubscribe","bc_fin_fixture_new","bc_fin_fixture_check","bc_packet_pair_fixture","bc_engine_ep_snapshot","bc_engine_ep_count","bc_engine_ep_wait","bc_engine_ep_close","bc_engine_ep_states","bc_context_delay","bc_engine_local_dial","bc_process_argv_context","bc_path_regular","bc_spawn_inherit","bc_process_exit_full","bc_debug_relay_start","bc_debug_relay_close","bc_stdout_close","bc_local_listener_open","bc_local_listener_accept","bc_local_listener_close","bc_cli_signal_context","bc_local_browser_open","bc_local_service_dial","bc_local_service_socket_check","bc_fixture_key_io","bc_fixture_qr_stderr","bc_socks_dns_lookup","bc_socks_child_start","bc_socks_child_status","bc_socks_child_close","bc_socks_open","bc_socks_next","bc_socks_respond","bc_socks_close","bc_runtime_verbose","bc_cli_log_line","bc_web_transport","bc_engine_timewait_fixture","bc_nar_workspace","bc_codec_display","bc_proc_pipe_start","bc_proc_pipe_read","bc_proc_pipe_write","bc_proc_pipe_stdin_close","bc_proc_pipe_wait","bc_proc_pipe_close","bc_proc_pipe_validate","bc_proc_pipe_count","bc_reset_conn_fixture","bc_dns_fixture_start","bc_dns_fixture_pop","bc_dns_fixture_finish","bc_conn_io","bc_conn_deadline","bc_conn_readfrom","bc_conn_writeto_peer","bc_flow_queue_next_kind","bc_io_context_status","bc_engine_client_deny_inbound","bc_engine_dial_context","bc_disco_call_me_maybe","bc_engine_endpoint_bind","bc_engine_endpoint_next","bc_engine_endpoint_close","bc_engine_status_json","bc_engine_tsmp_probe","bc_engine_disco_probe","bc_latch_new","bc_latch_signal","bc_latch_wait","bc_latch_close"]
+ windows: Link { libs: ["bloodcat-cbor"] }
+ }
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

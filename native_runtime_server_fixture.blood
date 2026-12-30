@@ -1,0 +1,94 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Live API fixture: original Listen implicitly starts engine, then filter
+// installs under the same registry lock. No forwarding; one authenticated peer.
+namespace bloodcat
+priv layer PeerApproval.RuntimeFixture(allowed:NodePublic):PeerApproval{
+ fn allow(key:NodePublic)->bool{key.equal(allowed)}
+}
+pub fn run_native_runtime_server(data:str) needs {std.sys.Stdio,std.sys.Env,IdentityDependency,CryptoDependency,CborBridge,EngineEndpointStatusDependency,DerpJSONDependency,HTTPBytesDependency,BoundedIO,NetcheckDependency,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,NetworkMapDependency,EngineTransportDependency,PeerCallbacksDependency,DERPQueueDependency,FlowQueueDependency,TimerDependency,NetParseDependency,RendezvousDependency,ConnectionDependency,PipeFixture,std.tasks.Tasks,NativeConnIO}{
+ let v=std.json.decode<std.json.Value>(data)??.Null
+ let .Some(node)=NodePrivate.from_raw32(disco_json_bytes(v.get("key")??.Null)) else{std.sys.Stdio.write_out("error key\n")??();return}
+ let .Some(allowed)=NodePublic.parse(w_text(v,"allowed")) else{std.sys.Stdio.write_out("error allowlist\n")??();return}
+ let .Some(psk)=PresharedKey.from_binary(disco_json_bytes(v.get("psk")??.Null)) else{std.sys.Stdio.write_out("error psk\n")??();return}
+ let rid=w_int(v,"region")
+ let dm=v.get("derp")??.Null;let regs=dm.get("Regions")??.Null;let region_json=std.json.encode(regs.get("$rid")??.Null)
+ let tcp=w_int(v,"tcp_port").to_u16();let udp=w_int(v,"udp_port").to_u16()
+ let payload=disco_json_bytes(v.get("tcp_payload")??.Null);let udp_payload=disco_json_bytes(v.get("udp_payload")??.Null)
+ if tcp==0&&udp==0{std.sys.Stdio.write_out("error test port\n")??();return}
+ if (tcp!=0&&(payload.len()==0||payload.len()>1232))||(udp!=0&&(udp_payload.len()==0||udp_payload.len()>1232)){std.sys.Stdio.write_out("error payload\n")??();return}
+ let q=derp_queue_new();let flow=FlowQueueDependency.new()
+ if q==0||flow==0{if q!=0{let _=DERPQueueDependency.close(q)};if flow!=0{let _=FlowQueueDependency.close(flow)};std.sys.Stdio.write_out("error queues\n")??();return}
+ let owner=NativeServerOwner.new(q,flow);let cache=DerpCache.new()
+ run_native_runtime_server_inner(v,node,allowed,psk,rid,region_json,tcp,udp,payload,udp_payload,q,flow,owner,cache)
+ DerpCache.close(move cache);NativeServerOwner.dispose(move owner)
+ // Failure before initialization may not have given the runtime queue ownership.
+ let _=FlowQueueDependency.close(flow);let _=DERPQueueDependency.close(q)
+}
+
+priv fn run_native_runtime_server_inner(v:std.json.Value,node:NodePrivate,allowed:NodePublic,psk:PresharedKey,rid:i64,region_json:str,tcp:u16,udp:u16,payload:Vec<u8>,udp_payload:Vec<u8>,q:u64,flow:u64,owner:NativeServerOwner,cache:DerpCache) needs {std.sys.Stdio,std.sys.Env,IdentityDependency,CryptoDependency,CborBridge,EngineEndpointStatusDependency,DerpJSONDependency,HTTPBytesDependency,BoundedIO,NetcheckDependency,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,NetworkMapDependency,EngineTransportDependency,PeerCallbacksDependency,DERPQueueDependency,FlowQueueDependency,TimerDependency,NetParseDependency,RendezvousDependency,ConnectionDependency,PipeFixture,std.tasks.Tasks,NativeConnIO}{
+ provide {ServerEngine.NativeIsolated(owner),DerpStore.Memory(cache)}{
+  let runtime=ServerRuntime.new()
+  let cfg=ServerStartConfig {started:false,udp_idle_ns:700000000,key:.Some(node.clone()),psk:psk.clone(),disable_psk:false,hybrid:w_bool(v,"hybrid"),region_json:.Some(region_json.clone()),region_id:rid,derp_url:""}
+  let f=ServerFilterConfig {addr_prefix:"",tcp_ports:.Some([]),udp_ports:.Some([]),tcp_listeners:[],udp_listeners:[],on_udp:false,tcp_forward:false,udp_forward:false}
+  let tcp_open:RegistryOpen=if tcp!=0{runtime.listen(0,cfg,f,"tcp",":$tcp",true)}else{.Invalid {error:"not requested"}}
+  let udp_open:RegistryOpen=if udp!=0{runtime.listen(0,cfg,f,"udp6","[::]:$udp",true)}else{.Invalid {error:"not requested"}}
+  let ready=(tcp==0||tcp_open is .Opened{..})&&(udp==0||udp_open is .Opened{..})&&owner.error()==""
+  if !ready{let err=owner.error();std.sys.Stdio.write_out("error startup $err\n")??()}
+  else if owner.plan() is .Some(p){
+   let handle=owner.handle()
+   if p.node.public() is .Some(k){if disco_public_for_node(p.node) is .Some(d){
+    let prefix=ula_text(k);let host=prefix[0..prefix.len()-4].clone()
+    let peers=PeerRegistry.new(rid,true)
+    let events=0i64;let acks=0i64;let routes=0i64;let delivered=0i64;let tcp_echo=0i64;let udp_echo=0i64;let filter_closed=0i64
+    std.sys.Stdio.write_out("ready\n")??()
+    let deadline=TimerDependency.now_ns()+10000000000
+    if w_bool(v,"concurrent")&&(tcp!=0||udp!=0){
+     let idles=IdleRegistry.new()
+     let stats=run_concurrent_flow_workers(runtime,peers,q,flow,handle,allowed,k,d,p,host,tcp,udp,payload,udp_payload,p.udp_idle_ns,w_bool(v,"packet_mode"),idles,deadline)
+     events=stats.events;acks=stats.acks;routes=stats.routes;delivered=stats.delivered;tcp_echo=stats.tcp_echo;udp_echo=stats.udp_echo
+     if tcp!=0{if runtime.lookup("tcp",tcp) is .Some(b){if runtime.close_listener(b,f)==""&&owner.error()==""{filter_closed=filter_closed+1}}}
+     if udp!=0{if runtime.lookup("udp",udp) is .Some(b){if runtime.close_listener(b,f)==""&&owner.error()==""{filter_closed=filter_closed+1}}}
+     IdleRegistry.dispose(move idles)
+    }else{provide {PeerApproval.RuntimeFixture(allowed),PeerMapPublish.Native(handle,k,d,rid,p.psk,p.hybrid,true)}{
+     while TimerDependency.now_ns()<deadline{
+      if derp_queue_next(q,20) is .Some(ev){events=events+1;if derp_accept_event(q,ev,peers,handle){acks=acks+1}}
+      if flow_queue_next(flow,20) is .Some(ev){
+       if ev is .Route {id,udp:u,destination,..}{
+        routes=routes+1;let route=runtime.flow(u,host,destination,FlowPolicy {local_callback:false,forward_callback:false})
+        let token=if route is .Listener {binding}{binding.generation}else{0u64}
+        let _=FlowQueueDependency.respond(flow,id,token)
+       }else if ev is .Delivery {token,udp:u,conn}{
+        delivered=delivered+1;let handled=false
+        if runtime.lookup(if u{"udp"}else{"tcp"},if u{udp}else{tcp}) is .Some(b){
+         if b.generation==token{
+          handled=true
+          if u{if fixture_accept_udp_echo_mode(b,conn,udp_payload,w_bool(v,"packet_mode")){udp_echo=udp_echo+1}}
+          else{if w_bool(v,"close_before_echo"){let accepted=fixture_accept_handle(b,conn);if accepted!=0{if runtime.close_listener(b,f)==""&&owner.error()==""{filter_closed=filter_closed+1};if fixture_echo_connected(accepted,payload){tcp_echo=tcp_echo+1}}}else{if fixture_accept_echo(b,conn,payload){tcp_echo=tcp_echo+1}}}
+          if runtime.close_listener(b,f)==""&&owner.error()==""{filter_closed=filter_closed+1}
+         }
+        }
+        if !handled{let _=ConnectionDependency.close(conn)}
+       }
+      }
+     }
+    }
+    }
+    let known=peers.known(allowed);let count=peers.snapshot().len();let status=runtime.status();let status_peers=if (status.get("Peer")??.Null) is .Object {keys,..}{keys.len().to_i64()}else{0i64};let addr_ok=(runtime.addr()??"")==host
+    PeerRegistry.dispose(move peers);runtime.close()
+    let o=std.json.object();o.push("events",w_json_int(events));o.push("acks",w_json_int(acks));o.push("peers",w_json_int(count.to_i64()));o.push("allowed_known",.Bool {value:known});o.push("closed",.Bool {value:SystemDependency.step(handle,10)== -1});o.push("routes",w_json_int(routes));o.push("delivered",w_json_int(delivered));o.push("tcp_echo",w_json_int(tcp_echo));o.push("udp_echo",w_json_int(udp_echo));o.push("filter_closed",w_json_int(filter_closed));o.push("status_peers",w_json_int(status_peers));o.push("addr_ok",.Bool {value:addr_ok})
+    let out=std.json.encode(o.finish());std.sys.Stdio.write_out("$out\n")??()
+   }}
+  }
+  ServerRuntime.dispose(move runtime)
+ }
+}
+
+
+
+
+
+
+
+
+
+

@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Native web distribution policy; transport and filesystem remain platform adapters.
+namespace bloodcat
+pub struct WebDistSizes{pub index:i64,pub app:i64,pub runtime:i64,pub wasm:i64,pub zstd:i64,pub gzip:i64}
+pub fn web_dist_sizes(v:std.json.Value)->Option<WebDistSizes>{
+ let files=["index.html","app.js","wasm_exec.js","main.wasm"];for name in files{let value=v.get(name)??.Null;if value.is_null()||!value.is_number(){return .None};if w_int(v,name)<0{return .None}}
+ .Some(WebDistSizes{index:w_int(v,"index.html"),app:w_int(v,"app.js"),runtime:w_int(v,"wasm_exec.js"),wasm:w_int(v,"main.wasm"),zstd:w_int(v,"main.wasm.zst"),gzip:w_int(v,"main.wasm.gz")})
+}
+pub struct WebAssetPlan{pub status:i64,pub file:str,pub headers:std.json.Value}
+pub fn web_asset_plan(s:WebDistSizes,method:str,path:str,accept_encoding:str)->WebAssetPlan{
+ let header=std.json.object();let extra=path=="/core.wasm"||path=="/core_host.mjs"||path=="/browser_transport.mjs"||path=="/host_adapter.mjs";if extra{if method!="GET"&&method!="HEAD"{header.push("Allow",.Str{value:"GET, HEAD"});return WebAssetPlan{status:405,file:"",headers:header.finish()}};if path=="/core.wasm"{header.push("Content-Type",.Str{value:"application/wasm"})}else{header.push("Content-Type",.Str{value:"text/javascript"})};return WebAssetPlan{status:200,file:path[1..path.len()].clone(),headers:header.finish()}};if method!="GET"&&method!="HEAD"{if path=="/"||path=="/app.js"||path=="/wasm_exec.js"||path=="/main.wasm"{header.push("Allow",.Str{value:"GET, HEAD"});return WebAssetPlan{status:405,file:"",headers:header.finish()}};return WebAssetPlan{status:404,file:"",headers:header.finish()}}
+ if path=="/"{return WebAssetPlan{status:200,file:"index.html",headers:header.finish()}}
+ if path=="/app.js"{return WebAssetPlan{status:200,file:"app.js",headers:header.finish()}}
+ if path=="/wasm_exec.js"{return WebAssetPlan{status:200,file:"wasm_exec.js",headers:header.finish()}}
+ if path!="/main.wasm"{return WebAssetPlan{status:404,file:"",headers:header.finish()}}
+ header.push("Content-Type",.Str{value:"application/wasm"});header.push("Vary",.Str{value:"Accept-Encoding"});header.push("X-Uncompressed-Size",.Str{value:"${s.wasm}"})
+ let file="main.wasm";let n=s.wasm
+ if accept_encoding.contains("zstd")&&s.zstd>0{header.push("Content-Encoding",.Str{value:"zstd"});file="main.wasm.zst";n=s.zstd}
+ else if accept_encoding.contains("gzip")&&s.gzip>0{header.push("Content-Encoding",.Str{value:"gzip"});file="main.wasm.gz";n=s.gzip}
+ header.push("X-Compressed-Size",.Str{value:"$n"});WebAssetPlan{status:200,file,headers:header.finish()}
+}
+pub fn web_asset_case(v:std.json.Value)->str{
+ let out=std.json.object();let .Some(s)=web_dist_sizes(v.get("sizes")??.Null) else{out.push("status",w_json_int(0));return std.json.encode(out.finish())}
+ let plan=web_asset_plan(s,w_text(v,"method"),w_text(v,"path"),w_text(v,"accept_encoding"));out.push("status",w_json_int(plan.status));out.push("file",.Str{value:plan.file});out.push("headers",plan.headers);std.json.encode(out.finish())
+}
+test "Web demo original asset policy preserves encoded sizes and hides compressed paths"{
+ let s=WebDistSizes{index:17,app:6,runtime:7,wasm:17,zstd:8,gzip:10}
+ for path in ["/","/app.js","/wasm_exec.js"]{assert web_asset_plan(s,"GET",path,"").status==200}
+ let z=web_asset_plan(s,"GET","/main.wasm","zstd, gzip");assert z.file=="main.wasm.zst"&&w_text(z.headers,"Content-Encoding")=="zstd"&&w_text(z.headers,"X-Uncompressed-Size")=="17"&&w_text(z.headers,"X-Compressed-Size")=="8"
+ let g=web_asset_plan(s,"GET","/main.wasm","gzip");assert g.file=="main.wasm.gz"&&w_text(g.headers,"X-Compressed-Size")=="10"
+ let plain=web_asset_plan(s,"GET","/main.wasm","identity");assert plain.file=="main.wasm"&&w_text(plain.headers,"X-Compressed-Size")=="17"
+ assert web_asset_plan(s,"GET","/nope","").status==404&&web_asset_plan(s,"GET","/main.wasm.zst","").status==404
+ assert web_asset_plan(s,"POST","/main.wasm","").status==405&&web_asset_plan(s,"HEAD","/main.wasm","").status==200
+ assert web_dist_sizes(std.json.decode<std.json.Value>("{\"index.html\":17,\"app.js\":6,\"wasm_exec.js\":7}")??.Null) is .None
+}
+

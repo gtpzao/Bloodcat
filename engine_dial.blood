@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Real isolated TCP data path, using generic conn handles. No external dial.
+namespace bloodcat
+extern service EngineDialDependency{
+ fn tcp(h:u64,@ptr addr:[u8],n:u64,port:u16)->u64="bc_engine_dial_tcp";
+ fn udp(h:u64,@ptr addr:[u8],n:u64,port:u16)->u64="bc_engine_dial_udp";
+}
+pub fn isolated_tcp_echo(h:u64,server:NodePublic,port:u16,payload:Vec<u8>)->bool needs {EngineDialDependency,PipeFixture,ConnectionDependency}{
+ if payload.len()==0||payload.len()>65536{return false}
+ let prefix=ula_text(server);let host=wire_request(prefix[0..prefix.len()-4])
+ let conn=EngineDialDependency.tcp(h,host.view_of(),host.len(),port)
+ if conn==0{return false}
+ let wrote=PipeFixture.write(conn,payload.view_of(),payload.len())
+ let got:Vec<u8>=[];let read_ok=true
+ while got.len()<payload.len(){
+  let buf:Vec<u8>=Vec.filled(payload.len()-got.len(),0u8);let cap=buf.len()
+  let n=PipeFixture.read(conn,mut buf.view_of_mut(),cap)
+  if n<=0{read_ok=false;break}
+  for i in 0..n.to_u64(){got.push(buf.get(i)??0)}
+ }
+ let _=ConnectionDependency.close(conn)
+ if wrote!=payload.len().to_i64()||!read_ok||got.len()!=payload.len(){return false}
+ for i in 0..got.len(){if (got.get(i)??0)!=(payload.get(i)??0){return false}}
+ true
+}
+
+
+// One datagram must arrive with its boundary intact.
+pub fn isolated_udp_echo(h:u64,server:NodePublic,port:u16,payload:Vec<u8>)->bool needs {EngineDialDependency,PipeFixture,ConnectionDependency}{
+ if payload.len()==0||payload.len()>1232{return false}
+ let prefix=ula_text(server);let host=wire_request(prefix[0..prefix.len()-4])
+ let conn=EngineDialDependency.udp(h,host.view_of(),host.len(),port)
+ if conn==0{return false}
+ let sent=PipeFixture.write(conn,payload.view_of(),payload.len())
+ let buf:Vec<u8>=Vec.filled(1232,0u8)
+ let n=PipeFixture.read(conn,mut buf.view_of_mut(),1232)
+ let _=ConnectionDependency.close(conn)
+ if sent!=payload.len().to_i64()||n!=payload.len().to_i64(){return false}
+ for i in 0..payload.len(){if (buf.get(i)??0)!=(payload.get(i)??0){return false}}
+ true
+}
+
+
+

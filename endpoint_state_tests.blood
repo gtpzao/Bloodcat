@@ -1,0 +1,15 @@
+namespace bloodcat
+test "Endpoint state ignores errors and advertises only changes with nonempty values"{
+ provide {NetParseDependency}{
+  let s=EndpointState.new()
+  assert !s.update(true,[])
+  assert s.update(true,["[::1]:5","127.0.0.1:2","127.0.0.1:1","127.0.0.1:1"])
+  assert std.json.encode(s.snapshot())=="[\"127.0.0.1:1\",\"127.0.0.1:2\",\"[::1]:5\"]"
+  assert !s.update(true,["127.0.0.1:2","[::1]:5","127.0.0.1:1"])
+  assert !s.update(false,[])
+  assert s.snapshot().len()==3
+  assert !s.update(true,[])
+  assert s.snapshot().len()==0
+  EndpointState.dispose(move s)
+ }
+}

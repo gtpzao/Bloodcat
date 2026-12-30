@@ -1,0 +1,37 @@
+namespace bloodcat
+priv fn disco_test_key(v:u8)->NodePublic{NodePublic.from_raw32(Vec.filled(32,v))??test_key(17)}
+priv fn disco_test_d(v:u8)->DiscoPublic{DiscoPublic.from_raw32(Vec.filled(32,v))??DiscoPublic {key:test_key(18)}}
+priv fn disco_test_slice(v:Vec<u8>,n:u64)->Vec<u8>{let o:Vec<u8>=[];for i in 0..n{if i<v.len(){o.push(v.get(i)??0)}};o}
+test "disco original ping roundtrip"{
+ let n=disco_test_key(71);let d=disco_test_d(89)
+ let pkt=encode_meow_ping(n,d);assert is_meow_packet(pkt);assert !is_meowed_packet(pkt)
+ if parse_meow_ping(pkt) is .Some(x){assert x.node.raw_bytes()==n.raw_bytes();assert x.disco.raw_bytes()==d.raw_bytes()}else{assert false}
+}
+test "disco original pong roundtrip"{
+ let p=encode_meowed();assert is_meow_packet(p);assert is_meowed_packet(p);assert parse_meow_ping(p) is .None
+}
+test "disco original magic classification"{
+ let empty:Vec<u8>=[];assert !is_meow_packet(empty);assert !is_meow_packet([109,101,111])
+ assert is_meow_packet([109,101,111,119]);assert !is_meow_packet([119,111,101,109,1]);assert !is_meow_packet([1,0,0,0])
+ assert !is_meow_packet([84,83,240,159,146,172]);assert is_meow_packet(encode_meow_ping(disco_test_key(1),disco_test_d(2)));assert is_meow_packet(encode_meowed())
+}
+test "disco original meowed classification and trailer"{
+ let empty:Vec<u8>=[];assert !is_meowed_packet(empty);assert !is_meowed_packet([109,101,111,119]);assert is_meowed_packet(encode_meowed())
+ assert !is_meowed_packet([109,101,111,119,1]);assert !is_meowed_packet([109,101,111,119,3]);assert !is_meowed_packet([119,111,101,109,2])
+ let p=encode_meowed();p.push(255);assert is_meowed_packet(p)
+}
+test "disco original malformed truncations and zero disco"{
+ let full=encode_meow_ping(disco_test_key(7),disco_test_d(8));let zero=encode_meow_ping(disco_test_key(7),disco_test_d(0));assert zero.len()==69;assert parse_meow_ping(zero) is .None
+ for n in 0..full.len(){assert parse_meow_ping(disco_test_slice(full,n)) is .None}
+ let wrong=full.clone();wrong.set(4,127)?;assert parse_meow_ping(wrong) is .None
+ assert parse_meow_ping(encode_meowed()) is .None
+}
+test "disco original trailing bytes ignored"{
+ let n=disco_test_key(3);let d=disco_test_d(4);let p=encode_meow_ping(n,d);p.push(120);p.push(121);p.push(122)
+ if parse_meow_ping(p) is .Some(x){assert x.node.raw_bytes()==n.raw_bytes();assert x.disco.raw_bytes()==d.raw_bytes()}else{assert false}
+}
+test "disco original magic distinct from WireGuard and disco"{
+ let magic=disco_test_slice(encode_meowed(),4)
+ for t in [1u8,2u8,3u8,4u8]{assert magic!=[t,0,0,0]}
+ assert magic!=[84,83,240,159]
+}

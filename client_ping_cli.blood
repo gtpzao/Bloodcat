@@ -1,0 +1,56 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Ping CLI policy from Tailcat: one pong, or repeated until direct.
+namespace bloodcat
+priv fn duration_fraction(value:u64,width:u64)->str{
+ if value==0{return ""}
+ let s="$value";while s.len()<width{s="0$s"}
+ while s.ends_with("0"){s=s[0..s.len()-1]}
+ ".$s"
+}
+pub fn ping_duration(ns:u64)->str{
+ if ns==0{return "0s"}
+ if ns<1000{return "${ns}ns"}
+ if ns<1000000{let whole=ns/1000;return "$whole${duration_fraction(ns%1000,3)}µs"}
+ if ns<1000000000{let whole=ns/1000000;return "$whole${duration_fraction(ns%1000000,6)}ms"}
+ let sec=ns/1000000000;let prefix=""
+ if sec>=3600{prefix="${sec/3600}h";prefix="$prefix${(sec%3600)/60}m"}else if sec>=60{prefix="${sec/60}m"}
+ "$prefix${sec%60}${duration_fraction(ns%1000000000,9)}s"
+}
+pub fn ping_pong_line(value:std.json.Value)->Option<str>{
+ let result=value.get("result")??.Null
+ if !(result is .Object{..})||w_text(value,"error")!=""{return .None}
+ let latency=(result.get("LatencySeconds")??.Null).as_f64()??0.0
+ let ns=(latency*1000000000.0).to_u64()
+ let rounded=((ns+5000)/10000)*10000
+ let endpoint=w_text(result,"Endpoint");let code=w_text(result,"DERPRegionCode");let rid=w_int(result,"DERPRegionID")
+ let via=if endpoint!=""{endpoint.clone()}else if code!=""{"DERP($code)"}else{"DERP($rid)"}
+ .Some("pong in ${ping_duration(rounded)} via $via")
+}
+test "Ping duration output rounds exactly and formats direct/DERP results"{
+ provide {NetParseDependency}{assert w_int(net_parse("duration","","1.001s","",""),"ns")==1001000000}
+ assert ping_duration(0)=="0s";assert ping_duration(10000)=="10µs";assert ping_duration(2310000)=="2.31ms";assert ping_duration(1001000000)=="1.001s";assert ping_duration(60000000000)=="1m0s"
+ let r=std.json.decode<std.json.Value>("{\"error\":\"\",\"result\":{\"LatencySeconds\":0.002314,\"DERPRegionCode\":\"test\",\"DERPRegionID\":1}}")??.Null
+ assert ping_pong_line(r)==.Some("pong in 2.31ms via DERP(test)")
+}
+pub layer ClientSessionRunner.PingCLI(until_direct:bool,timeout_ms:u64):ClientSessionRunner needs {std.sys.Stdio,IdentityDependency,CryptoDependency,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,EngineTransportDependency,DERPQueueDependency,BroadcastLatchDependency,CborBridge,HTTPBytesDependency,DerpJSONDependency,BoundedIO,NetcheckDependency,DerpStore,PeerCallbacksDependency,NetworkMapDependency,TimerDependency,ContextStatusDependency,EngineDiscoDependency,EngineDrainDependency}{
+ fn run(c:NativeClientRuntime,ctx:u64)->str{
+  let deadline=TimerDependency.now_ns()+timeout_ms.to_i64()*1000000
+  let timeout=ping_duration(timeout_ms*1000000)
+  while true{
+   let t0=TimerDependency.now_ns()
+   let res=c.disco_ping(ctx);let error=w_text(res,"error")
+   if error!=""||res is .Null{
+    if until_direct&&((ContextStatusDependency.status(ctx)==2)||error=="context deadline exceeded"){return "no direct path to the server after $timeout"}
+    return if error!=""{"ping: $error"}else{"ping: probe failed"}
+   }
+   let .Some(line)=ping_pong_line(res) else{return "ping: probe failed"}
+   std.sys.Stdio.write_out("$line\n")??()
+   let direct=w_text(res.get("result")??.Null,"Endpoint")!=""
+   if direct||!until_direct{return ""}
+   if deadline-TimerDependency.now_ns()<500000000i64{return "no direct path to the server after $timeout"}
+   let remaining=1000000000i64-(TimerDependency.now_ns()-t0)
+   if remaining>0{let _=EngineDrainDependency.delay(ctx,(remaining/1000000).to_u32())}
+  }
+  ""
+ }
+}

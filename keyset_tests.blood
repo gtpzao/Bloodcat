@@ -1,0 +1,29 @@
+namespace bloodcat
+priv fn test_key(n:u64)->NodePublic{
+ let hex:str="";for _ in 0..3{std.text.push_hex_u64(mut hex,0u64,16u64)};std.text.push_hex_u64(mut hex,n,16u64);NodePublic {hex:move hex}
+}
+test "keyset empty denies, add remove idempotent and canonical hex"{
+ let s=KeySet.new();let k=test_key(1);let other=test_key(2)
+ assert !s.contains(k);s.add(k);s.add(k);assert s.contains(k);assert !s.contains(other)
+ s.remove(k);s.remove(k);assert !s.contains(k)
+ let lower=NodePublic.parse("nodekey:abcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcd")??test_key(111)
+ let upper=NodePublic.parse("ABCDEFABCDEFABCDEFABCDEFABCDEFABCDEFABCDEFABCDEFABCDEFABCDEFABCD")??test_key(222)
+ s.add(lower);assert s.contains(upper)
+ KeySet.close(move s)
+}
+test "keyset malformed keys never become valid node keys" {
+ assert NodePublic.parse("bad") is .None
+ assert NodePublic.parse("nodekey:") is .None
+ assert NodePublic.parse("gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg") is .None
+}
+test "keyset concurrent distinct keys, no lost writes or removals" {
+ let s=KeySet.new();let jobs:Vec<u64>=[];for i in 0..128{jobs.push(i)}
+ let added:Vec<u64>=provide {Arena,std.tasks.Tasks=std.tasks.PoolTasks}{std.tasks.par_map(jobs.view_of()){i=>s.add(test_key(i));i}}
+ assert added.len()==128
+ for i in 0..128{assert s.contains(test_key(i))}
+ let removed:Vec<u64>=provide {Arena,std.tasks.Tasks=std.tasks.PoolTasks}{std.tasks.par_map(jobs.view_of()){i=>s.remove(test_key(i));i}}
+ assert removed.len()==128
+ for i in 0..128{assert !s.contains(test_key(i))}
+ KeySet.close(move s)
+}
+

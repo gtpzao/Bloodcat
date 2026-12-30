@@ -1,0 +1,49 @@
+// Tailcat v0.8.0 PresharedKey contract (partial tailcat.go).
+// Secret comparisons and randomness use the original Go crypto packages.
+namespace bloodcat_web
+shareable extern service CryptoDependency{
+ fn random(@ptr mut out:[u8],n:u64)->i32="bc_random";
+ fn ct_equal(@ptr a:[u8],@ptr b:[u8],n:u64)->i32="bc_ct_equal";
+}
+pub struct PresharedKey {priv bytes:Vec<u8>}
+pub fn PresharedKey.from_binary(v:Vec<u8>)->Option<PresharedKey>{
+ if v.len()!=32{return .None};.Some(PresharedKey {bytes:v.clone()})
+}
+pub fn PresharedKey.zero()->PresharedKey{PresharedKey {bytes:Vec.filled(32,0u8)}}
+pub fn PresharedKey.is_zero(p:PresharedKey)->bool needs {CryptoDependency}{
+ let zero:[u8;32]=[0;32];CryptoDependency.ct_equal(p.bytes.view_of(),zero,32)==1
+}
+pub fn PresharedKey.equal(p:PresharedKey,q:PresharedKey)->bool needs {CryptoDependency}{
+ CryptoDependency.ct_equal(p.bytes.view_of(),q.bytes.view_of(),32)==1
+}
+pub fn PresharedKey.for_hybrid(p:PresharedKey)->PresharedKey{
+ PresharedKey {bytes:psk_prefix(psk_prefix(p.bytes,16),32)}
+}
+pub fn PresharedKey.marshal_binary(p:PresharedKey)->Vec<u8>{p.bytes.clone()}
+pub fn PresharedKey.marshal_text(p:PresharedKey)->str{wire_psk_text(p.bytes)}
+pub fn PresharedKey.from_text(s:str)->Option<PresharedKey>{
+ if s.len()!=68||!s.starts_with("psk:"){return .None}
+ let b=std.text.from_hex(s[4..s.len()])??[];PresharedKey.from_binary(b)
+}
+pub fn new_preshared_key()->Option<PresharedKey> needs {CryptoDependency}{
+ loop{
+  let out:[u8;32]=[0;32]
+  if CryptoDependency.random(mut out,32)!=0{return .None}
+  let v:Vec<u8>=[];for i in 0..32{v.push(out[i])}
+  let .Some(p)=PresharedKey.from_binary(v) else{return .None}
+  if !p.is_zero(){return .Some(p)}
+ }
+}
+pub fn psk_vec_is_zero(v:Vec<u8>)->bool needs {CryptoDependency}{
+ if PresharedKey.from_binary(v) is .Some(p){p.is_zero()}else{false}
+}
+// Harness accepts synthetic test fixtures; never emits newly generated key bytes.
+pub fn psk_case(v:std.json.Value)->str needs {CryptoDependency}{
+ let op=w_text(v,"op")
+ if op=="new"{if new_preshared_key() is .Some(k){return std.json.encode(!k.is_zero())};return "false"}
+ let p=if op=="text"{PresharedKey.from_text(w_text(v,"text"))}else{PresharedKey.from_binary(disco_json_bytes(v.get("a")??.Null))}
+ let .Some(k)=p else{return "null"}
+ let o=std.json.object();o.push("zero",.Bool {value:k.is_zero()});o.push("text",.Str {value:k.marshal_text()});o.push("hybrid",.Str {value:k.for_hybrid().marshal_text()})
+ if PresharedKey.from_binary(disco_json_bytes(v.get("b")??.Null)) is .Some(q){o.push("equal",.Bool {value:k.equal(q)})}
+ std.json.encode(o.finish())
+}

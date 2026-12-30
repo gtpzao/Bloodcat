@@ -1,0 +1,11 @@
+// All current test binaries keep this false. Release builder copies source into
+// a separate workspace and enables it there, never in the working checkout.
+namespace bloodcat
+pub const BLOODCAT_RELEASE_MODE:bool=false
+pub fn runtime_map_allowed(url:str)->bool{BLOODCAT_RELEASE_MODE||url.starts_with("http://127.0.0.1:")}
+test "Default native runtime retains the isolated DERP guard"{
+ if !BLOODCAT_RELEASE_MODE{assert runtime_map_allowed("http://127.0.0.1:1234");assert !runtime_map_allowed("https://example.invalid/derpmap");assert !runtime_map_allowed("")}
+}
+
+pub fn runtime_endpoint_allowed(ep:str)->bool{BLOODCAT_RELEASE_MODE||ep.starts_with("127.0.0.1:")||ep.starts_with("[::1]:")}
+test "Runtime endpoint policy separates development loopback and release"{assert runtime_endpoint_allowed("127.0.0.1:1234");assert runtime_endpoint_allowed("[::1]:1234");assert runtime_endpoint_allowed("192.0.2.1:1234")==BLOODCAT_RELEASE_MODE}

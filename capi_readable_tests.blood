@@ -1,0 +1,18 @@
+namespace bloodcat
+test "C API readiness typed handles nonconsuming and half close errors"{
+ provide {PipeFixture,NativeConnIO,ConnectionDependency,TimerDependency,std.tasks.Tasks=std.tasks.PoolTasks}{
+  let ids:[u64;2]=[0,0];assert PipeFixture.pair(mut ids,2)==0
+  let r=CapiRegistry.new();let t=r.register_native("connection",0,CAPI_OK,ids[0],CAPI_TCP);let u=r.register_native("connection",0,CAPI_OK,ids[0],CAPI_UDP);let dummy=r.register("dummy",0,CAPI_OK);let c=CapiPipe.new(ids[0]);let token=r.new_token_at(0,TimerDependency.now_ns())
+  let invalid=c.readable_handle(r,999);assert invalid.ready&&invalid.code==CAPI_CLOSED
+  let udp=c.readable_handle(r,u.handle);assert !udp.ready&&udp.code==CAPI_INVALID_ARGUMENT
+  let wrong=c.readable_handle(r,dummy.handle);assert !wrong.ready&&wrong.code==CAPI_INVALID_ARGUMENT
+  assert c.close_write(r,t.handle,token.handle)==CAPI_TIMEOUT;assert c.close_write(r,t.handle,0)==CAPI_INVALID_ARGUMENT;assert c.close_write(r,999,0)==CAPI_CLOSED
+  scope(max_concurrency=2){
+   let pump=fork{c.pump()};let start=c.readable_handle(r,t.handle);assert !start.ready&&start.code==0
+   let w=native_conn_write(ids[1],[7u8]);assert w.count==1&&w.status==0
+   let until=TimerDependency.now_ns()+1000000000i64;while !c.readable_handle(r,t.handle).ready&&TimerDependency.now_ns()<until{capi_pause()};assert c.readable_handle(r,t.handle).ready;assert c.readable_handle(r,t.handle).ready
+   let .Ready{lease}=r.begin_lease_at(t.handle,0,"connection",TimerDependency.now_ns()) else{assert false;return};let a=c.read_lease(r,lease,1);assert a.code==0&&(a.bytes.get(0)??0)==7u8;let _=r.end_lease(lease,a.code)
+   let _=ConnectionDependency.close(ids[1]);let until=TimerDependency.now_ns()+1000000000i64;while !c.readable_handle(r,t.handle).ready&&TimerDependency.now_ns()<until{capi_pause()};assert c.readable_handle(r,t.handle).ready;c.stop();std.tasks.Task.join_ok(move pump)
+  };CapiPipe.dispose(move c);CapiRegistry.dispose(move r)
+ }
+}

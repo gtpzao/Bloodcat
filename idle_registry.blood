@@ -1,0 +1,67 @@
+// UDP idle control indexed by accepted connection ID, not delivery worker.
+// This is needed when two concurrent Accept calls may cross-deliver handles.
+namespace bloodcat
+priv struct IdleEntry {priv state:IdleState,priv timer:u64}
+pub struct IdleRegistry {priv entries:std.sync.Mutex<Map<u64,IdleEntry>>}
+pub fn IdleRegistry.new()->IdleRegistry{
+ let entries:Map<u64,IdleEntry>=Map.new();IdleRegistry {entries:std.sync.Mutex.new(move entries)}
+}
+pub fn IdleRegistry.register(r:IdleRegistry,conn:u64,timeout_ns:i64)->bool needs {TimerDependency}{
+ if conn==0||timeout_ns<=0{return false}
+ let timer=TimerDependency.new(timeout_ns);if timer==0{return false}
+ let now=TimerDependency.now_ns()
+ let inserted=r.entries.with(|mut m:Map<u64,IdleEntry>|->bool{
+  if m.contains(conn){return false}
+  m.insert(conn,IdleEntry {state:idle_state_new(now,timeout_ns),timer:timer});true
+ })
+ if !inserted{let _=TimerDependency.stop(timer)}
+ inserted
+}
+pub fn IdleRegistry.touch(r:IdleRegistry,conn:u64,success:bool) needs {TimerDependency}{
+ r.entries.with(|mut m:Map<u64,IdleEntry>|{
+  if m.remove(conn) is .Some(e){
+   let a=idle_touch(mut e.state,TimerDependency.now_ns(),success)
+   if a is .Reset {delay_ns}{let _=TimerDependency.reset(e.timer,delay_ns)}
+   m.insert(conn,e)
+  };()
+ })
+}
+pub fn IdleRegistry.check(r:IdleRegistry,conn:u64) needs {TimerDependency,ConnectionDependency}{
+ let close=r.entries.with(|mut m:Map<u64,IdleEntry>|->bool{
+  let .Some(e)=m.remove(conn) else{return false}
+  let a=idle_check(mut e.state,TimerDependency.now_ns())
+  if a is .Reset {delay_ns}{let _=TimerDependency.reset(e.timer,delay_ns)}
+  let close=a is .Close;if close{let _=TimerDependency.stop(e.timer)}
+  m.insert(conn,e);close
+ })
+ if close{let _=ConnectionDependency.close(conn)}
+}
+pub fn IdleRegistry.close(r:IdleRegistry,conn:u64)->bool needs {TimerDependency,ConnectionDependency}{
+ let close=r.entries.with(|mut m:Map<u64,IdleEntry>|->bool{
+  let .Some(e)=m.remove(conn) else{return false}
+  let a=idle_close(mut e.state);let close=a is .Close
+  if close{let _=TimerDependency.stop(e.timer)}
+  m.insert(conn,e);close
+ })
+ if close{return ConnectionDependency.close(conn)==0}
+ false
+}
+pub fn IdleRegistry.closed(r:IdleRegistry,conn:u64)->bool{
+ r.entries.with(|mut m:Map<u64,IdleEntry>|->bool{
+  if m.lookup(conn) is .Some(e){e.state.closed}else{true}
+ })
+}
+pub fn IdleRegistry.run(r:IdleRegistry,conn:u64) needs {TimerDependency,ConnectionDependency}{
+ let timer=r.entries.with(|mut m:Map<u64,IdleEntry>|->u64{if m.lookup(conn) is .Some(e){e.timer}else{0u64}})
+ if timer==0{return}
+ while TimerDependency.wait(timer)==0{r.check(conn)}
+}
+pub fn IdleRegistry.retire(r:IdleRegistry,conn:u64) needs {TimerDependency,ConnectionDependency}{
+ let _=r.close(conn);r.entries.with(|mut m:Map<u64,IdleEntry>|{let _=m.remove(conn);()})
+}
+pub fn IdleRegistry.count(r:IdleRegistry)->u64{r.entries.with(|mut m:Map<u64,IdleEntry>|->u64{m.len()})}
+pub fn IdleRegistry.dispose(move r:IdleRegistry) needs {TimerDependency,ConnectionDependency}{
+ let keys=r.entries.with(|mut m:Map<u64,IdleEntry>|->Vec<u64>{m.keys()})
+ for conn in keys{r.retire(conn)}
+ let _=std.sync.Mutex.into_inner(move r.entries)
+}

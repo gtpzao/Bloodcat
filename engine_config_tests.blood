@@ -1,0 +1,14 @@
+namespace bloodcat
+test "Engine config uses expected pinned subsystems and deterministic disco key"{
+ provide {IdentityDependency,SystemDependency,EngineConfigDependency}{
+  let .Some(k)=NodePrivate.from_raw32(Vec.filled(32,17u8)) else{assert false;return}
+  let .Ready {handle}=system_prepare_static() else{assert false;return}
+  assert prepare_engine_config(handle,k,true)
+  assert check_engine_config(handle,k,true)&&!check_engine_config(handle,k,false)
+  assert prepare_engine_config(handle,k,false)
+  assert check_engine_config(handle,k,false)&&!check_engine_config(handle,k,true)
+  system_close(handle)
+  assert !check_engine_config(handle,k,false)
+ }
+}
+

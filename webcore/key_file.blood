@@ -1,0 +1,11 @@
+namespace bloodcat_web
+pub fn node_private_text(k:NodePrivate)->str{let hex=std.text.to_hex(k.bytes);"privkey:$hex"}
+pub fn node_private_parse(s:str)->Option<NodePrivate>{if !s.starts_with("privkey:")||s.len()!=72{return .None};NodePrivate.from_raw32(std.text.from_hex(s[8..s.len()])??[])}
+pub fn key_file_json(p:PrivateKey)->str{
+ let o=std.json.object();o.push("Private",.Str{value:node_private_text(p.private_key)});o.push("Public",conn_json(p.connection));std.json.encode(o.finish())
+}
+pub fn key_file_parse(text:str)->Option<PrivateKey>{
+ let v=std.json.decode<std.json.Value>(text)??.Null;let .Some(k)=node_private_parse(w_text(v,"Private")) else{return .None};let p=v.get("Public")??.Null
+ let .Some(n)=NodePublic.parse(w_text(p,"ServerPublic")) else{return .None};let dt=w_text(p,"ServerDiscoPublic");let d=if dt.starts_with("discokey:"){DiscoPublic.from_raw32(std.text.from_hex(dt[9..dt.len()])??[])??zero_disco()}else{zero_disco()};let ps=(PresharedKey.from_text(w_text(p,"PresharedKey"))??PresharedKey.zero()).marshal_binary();let regions:Vec<WireRegion>=[];if (p.get("Region")??.Null) is .List{items}{for i in 0..items.len(){regions.push(wire_region_of(items.get(i)))}}
+ .Some(PrivateKey{private_key:k,connection:ConnInfo{server_public:n,server_disco_public:d,psk:ps,hybrid:w_bool(p,"Hybrid"),regions:regions,region_id:w_int(p,"RegionID")}})
+}

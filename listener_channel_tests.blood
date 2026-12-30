@@ -1,0 +1,46 @@
+namespace bloodcat
+test "Listener rendezvous transfers a token without buffering"{
+ provide {RendezvousDependency,BoundedIO}{
+  let h=listener_channel_new();let ctx=BoundedIO.context_timeout(0,2000);assert h!=0&&ctx!=0
+  let jobs:Vec<u64>=[0,1]
+  let results:Vec<u64>=provide {Arena,std.tasks.Tasks=std.tasks.PoolTasks}{std.tasks.par_map(jobs.view_of()){i=>
+   if i==0{
+    let r=listener_accept_context(h,ctx)
+    if r is .Accepted {token}{token}else{let _=listener_channel_close(h);0u64}
+   }else{let d=listener_deliver(h,123);if d is .Delivered{123u64}else{0u64}}
+  }}
+  assert (results.get(0)??0)==123&&(results.get(1)??0)==123
+  assert listener_channel_close(h)==""
+  assert listener_channel_close(h)=="use of closed network connection"
+  let _=BoundedIO.context_close(ctx)
+ }
+}
+test "Listener rendezvous close releases sender and accept, cancellation wins when already cancelled"{
+ provide {RendezvousDependency,BoundedIO}{
+  let h=listener_channel_new();let jobs:Vec<u64>=[0,1]
+  let results:Vec<u64>=provide {Arena,std.tasks.Tasks=std.tasks.PoolTasks}{std.tasks.par_map(jobs.view_of()){i=>
+   if i==0{let r=listener_deliver(h,71);if r is .CloseConnection {token}{token}else{0u64}}
+   else{if listener_channel_close(h)==""{71u64}else{0u64}}
+  }}
+  assert (results.get(0)??0)==71&&(results.get(1)??0)==71
+  let ctx=BoundedIO.context_new();let _=BoundedIO.context_cancel(ctx)
+  let a=listener_accept_context(h,ctx);assert a is .Invalid {error:"context canceled"}
+  let b=listener_accept(h);assert b is .Invalid {error:"use of closed network connection"}
+  let _=BoundedIO.context_close(ctx)
+ }
+}
+test "Listener rendezvous cancelled Accept does not close or consume next offer"{
+ provide {RendezvousDependency,BoundedIO}{
+  let h=listener_channel_new();let ctx=BoundedIO.context_timeout(0,2)
+  let a=listener_accept_context(h,ctx);assert a is .Invalid {error:"context deadline exceeded"}
+  let _=BoundedIO.context_close(ctx)
+  let ctx2=BoundedIO.context_timeout(0,2000);let jobs:Vec<u64>=[0,1]
+  let results:Vec<u64>=provide {Arena,std.tasks.Tasks=std.tasks.PoolTasks}{std.tasks.par_map(jobs.view_of()){i=>
+   if i==0{let a=listener_accept_context(h,ctx2);if a is .Accepted {token}{token}else{let _=listener_channel_close(h);0u64}}
+   else{let d=listener_deliver(h,99);if d is .Delivered{99u64}else{0u64}}
+  }}
+  assert (results.get(0)??0)==99&&(results.get(1)??0)==99
+  let _=listener_channel_close(h);let _=BoundedIO.context_close(ctx2)
+ }
+}
+

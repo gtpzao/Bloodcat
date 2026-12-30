@@ -1,0 +1,12 @@
+namespace bloodcat
+test "file service permission mode numeric ABI"{
+ assert file_serve_ro().value==0;assert file_serve_rw().value==1;assert file_serve_wo().value==2;assert file_serve_wo_plus().value==3
+}
+test "ssh option null versus empty and mode range"{
+ let .Some(z)=ssh_options_from_json(std.json.decode<std.json.Value>("{}")?) else{assert false;return}
+ assert !z.shell;assert z.exec is .None;assert z.authorized_keys is .None;assert z.files is .None
+ let .Some(v)=ssh_options_from_json(std.json.decode<std.json.Value>("{\"Exec\":[],\"Files\":{\"Dir\":\"fixture\",\"Mode\":3}}")?) else{assert false;return}
+ let .Some(a)=v.exec else{assert false;return};assert a.len()==0
+ let .Some(f)=v.files else{assert false;return};assert f.mode.value==3
+ assert ssh_options_from_json(std.json.decode<std.json.Value>("{\"Files\":{\"Mode\":256}}")?) is .None
+}

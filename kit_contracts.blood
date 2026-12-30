@@ -1,0 +1,162 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Native value-level TailcatKit contracts; no foreign allocation or Swift runtime.
+namespace bloodcat
+pub enum KitError{InvalidArgument{message:str},InvalidAddress{message:str},InvalidKey{message:str},Closed,Timeout,InvalidPort,Cancelled,Internal{message:str}}
+pub fn kit_error_description(e:KitError)->str{
+ if e is .InvalidArgument{message}{return "invalid argument: $message"}
+ if e is .InvalidAddress{message}{return "invalid tailcat address: $message"}
+ if e is .InvalidKey{message}{return "invalid identity: $message"}
+ if e is .Closed{return "closed"};if e is .Timeout{return "timed out"};if e is .InvalidPort{return "invalid port"};if e is .Cancelled{return "cancelled"}
+ if e is .Internal{message}{return message.clone()};""
+}
+pub fn kit_status_error(status:i64,message:Option<str>)->Option<KitError>{
+ if status==0{return .None};if status==1{return .Some(.InvalidArgument{message:(message??"invalid argument").clone()})}
+ if status==2{return .Some(.Closed)};if status==3{return .Some(.Timeout)};if status==4{return .Some(.Cancelled)}
+ .Some(.Internal{message:(message??"C API status $status").clone()})
+}
+pub struct KitPartialWrite{pub bytes_written:u64,pub underlying:KitError}
+pub struct KitResourceInfo{pub address:Option<str>,pub public_key:Option<str>,pub local_address:Option<str>,pub remote_address:Option<str>}
+pub fn kit_resource_info(v:std.json.Value)->KitResourceInfo{
+ KitResourceInfo{address:(v.get("address")??.Null).as_str(),public_key:(v.get("public_key")??.Null).as_str(),local_address:(v.get("local_address")??.Null).as_str(),remote_address:(v.get("remote_address")??.Null).as_str()}
+}
+pub fn kit_local_port(info:KitResourceInfo)->Option<u16>{
+ let .Some(s)=info.local_address else{return .None};let last="";for v in std.text.split(s,":"){if v!=""{last=v.clone()}}
+ if last==""{return .None};for i in 0..last.len(){let b=last.byte(i);if b<48u8||b>57u8{return .None}}
+ let n=std.num.parse_u64(last)??65536;if n>65535{return .None};.Some(n.to_u16())
+}
+pub struct KitNodePublicKey{pub raw:str}
+pub fn kit_node_key(raw:str)->Option<KitNodePublicKey>{
+ if !raw.starts_with("nodekey:")||raw.len()!=72{return .None}
+ for i in 8..72{let c=raw.byte(i);if !((c>=48u8&&c<=57u8)||(c>=65u8&&c<=70u8)||(c>=97u8&&c<=102u8)){return .None}}
+ .Some(KitNodePublicKey{raw:raw.clone()})
+}
+pub struct KitIdentity{pub json:str,pub public_key:KitNodePublicKey,priv private_key:str,priv preshared_key:str}
+pub enum KitIdentityResult{Ready{identity:KitIdentity},Invalid{error:KitError}}
+priv fn kit_invalid_identity()->KitIdentityResult{.Invalid{error:.InvalidKey{message:"invalid C API key bundle"}}}
+pub fn kit_identity(json:str)->KitIdentityResult needs {NetParseDependency,CborBridge,CryptoDependency,IdentityDependency,DerpJSONDependency}{
+ let data=std.json.decode<std.json.Value>(json)??.Null
+ let pri=w_text(data,"private_key");let psk=w_text(data,"preshared_key");let pub_raw=w_text(data,"public_key")
+ let .Some(public_key)=kit_node_key(pub_raw) else{return kit_invalid_identity()}
+ if pri==""||psk==""{return kit_invalid_identity()}
+ let cfg=std.json.object();cfg.push("key",.Str{value:pri.clone()});cfg.push("preshared_key",.Str{value:psk.clone()})
+ if capi_define_server(std.json.encode(cfg.finish())) is .Invalid{..}{return kit_invalid_identity()}
+ let .Some(k)=node_private_parse(pri) else{return kit_invalid_identity()}
+ let .Some(derived)=k.public() else{return kit_invalid_identity()}
+ if derived.text()!=std.text.lower(pub_raw){return kit_invalid_identity()}
+ .Ready{identity:KitIdentity{json:json.clone(),public_key,private_key:pri,preshared_key:psk}}
+}
+pub fn kit_generate_identity()->KitIdentityResult needs {NetParseDependency,CborBridge,CryptoDependency,IdentityDependency,DerpJSONDependency}{
+ let .Some(v)=capi_generate_key() else{return kit_invalid_identity()};kit_identity(std.json.encode(v))
+}
+pub enum KitRelay{Automatic,Region{id:i64},Custom{json:str}}
+pub struct KitServerConfiguration{pub identity:Option<KitIdentity>,pub relay:KitRelay,pub derp_map_url:Option<str>,pub allowed_clients:Vec<KitNodePublicKey>}
+pub enum KitConfigResult{Ready{json:str},Invalid{error:KitError}}
+pub fn kit_server_config(c:KitServerConfiguration,id:KitIdentity)->KitConfigResult{
+ let o=std.json.object();o.push("key",.Str{value:id.private_key.clone()});o.push("preshared_key",.Str{value:id.preshared_key.clone()})
+ let xs:Vec<str>=[];for k in c.allowed_clients{xs.push(std.json.encode(std.json.Value.Str{value:k.raw.clone()}))}
+ let ary="[${std.text.join(xs,",")}]";o.push("allowed_clients",std.json.decode<std.json.Value>(ary)??.Null)
+ if c.derp_map_url is .Some(url){o.push("derp_map_url",.Str{value:url.clone()})}
+ if c.relay is .Region{id}{if id<=0||id>2147483647{return .Invalid{error:.InvalidArgument{message:"DERP region ID must be positive and fit in Int32"}}};o.push("region_id",w_json_int(id))}
+ else if c.relay is .Custom{json}{let v=std.json.decode<std.json.Value>(json)??.Null;if !v.is_object(){return .Invalid{error:.InvalidArgument{message:"relay must be a DERPRegion JSON object"}}};o.push("region",v)}
+ .Ready{json:std.json.encode(o.finish())}
+}
+pub struct KitAddress{pub raw:str}
+pub struct KitAddressInfo{pub server_public_key:KitNodePublicKey,pub region_id:Option<i64>,pub relay_hosts:Vec<str>,pub json:str}
+pub enum KitAddressResult{Ready{info:KitAddressInfo},Invalid{error:KitError}}
+pub fn kit_address(raw:str)->Option<KitAddress>{
+ if !raw.starts_with("tc")||raw.len()<=2{return .None};for i in 0..raw.len(){if raw.byte(i)==0u8{return .None}};.Some(KitAddress{raw:raw.clone()})
+}
+pub fn kit_parse_address(a:KitAddress)->KitAddressResult needs {CborBridge,CryptoDependency}{
+ let v=capi_parse_address(a.raw);if w_int(v,"code")!=CAPI_OK{return .Invalid{error:.InvalidAddress{message:w_text(v,"error")}}}
+ let meta=v.get("meta")??.Null;let key=w_text(meta,"public_key");let .Some(server_public_key)=kit_node_key(key) else{return .Invalid{error:.InvalidAddress{message:"unexpected server public key $key"}}}
+ let hosts:Vec<str>=[];if (meta.get("regions")??.Null) is .List{items}{for i in 0..items.len(){let r=items.get(i);if (r.get("Nodes")??.Null) is .List{items:nodes}{for j in 0..nodes.len(){let h=w_text(nodes.get(j),"HostName");if h!=""{hosts.push(h)}}}}}
+ let region_num=w_int(meta,"region_id");let region_id:Option<i64>=if hosts.len()==0&&region_num>0{.Some(region_num)}else{.None}
+ .Ready{info:KitAddressInfo{server_public_key,region_id,relay_hosts:hosts,json:std.json.encode(meta)}}
+}
+test "Kit error and optional resource port contracts"{
+ assert (kit_status_error(0,.None) is .None);assert kit_error_description(kit_status_error(3,.None)??.Closed)=="timed out"
+ let r=kit_resource_info(std.json.decode<std.json.Value>("{\"local_address\":\"[::1]:65535\"}")??.Null);assert kit_local_port(r)==.Some(65535u16)
+ assert kit_local_port(kit_resource_info(.Null)) is .None
+}
+test "Kit identities and relay config preserve validated native key bundles"{
+ provide {NetParseDependency,CborBridge,CryptoDependency,IdentityDependency,DerpJSONDependency}{
+  let .Ready{identity}=kit_generate_identity() else{assert false;return}
+  assert kit_identity(identity.json.clone()) is .Ready{..}
+  assert kit_identity("{\"private_key\":\"fixture-secret\"}") is .Invalid{..}
+  let c=KitServerConfiguration{identity:.None,relay:.Region{id:302},derp_map_url:.None,allowed_clients:[identity.public_key.clone()]}
+  let .Ready{json}=kit_server_config(c,identity) else{assert false;return}
+  assert w_int(std.json.decode<std.json.Value>(json)??.Null,"region_id")==302
+ }
+}
+test "Kit addresses parse original public metadata locally"{
+ provide {CborBridge,CryptoDependency}{
+  let .Some(a)=kit_address("tcomFwWCCcjS5nKNqAod034nWoJZW0LZqDhhC8U_dKdnDRYQ8uNGFpGQEu") else{assert false;return}
+  let .Ready{info}=kit_parse_address(a) else{assert false;return}
+  assert info.region_id==.Some(302i64)&&info.server_public_key.raw=="nodekey:9c8d2e6728da80a1dd37e275a82595b42d9a838610bc53f74a7670d1610f2e34"
+  assert info.relay_hosts.len()==0&&((std.json.decode<std.json.Value>(info.json)??.Null).get("preshared_key")??.Null).is_null()
+ }
+}
+
+
+
+
+
+
+
+
+pub fn kit_node_key_encode(k:KitNodePublicKey)->str{std.json.encode(std.json.Value.Str{value:k.raw.clone()})}
+pub fn kit_node_key_decode(s:str)->Option<KitNodePublicKey>{let v=std.json.decode<std.json.Value>(s)??.Null;kit_node_key(v.as_str()??"")}
+pub fn kit_address_encode(a:KitAddress)->str{std.json.encode(std.json.Value.Str{value:a.raw.clone()})}
+pub fn kit_address_decode(s:str)->Option<KitAddress>{let v=std.json.decode<std.json.Value>(s)??.Null;kit_address(v.as_str()??"")}
+pub fn kit_identity_encode(id:KitIdentity)->str{std.json.encode(std.json.Value.Str{value:id.json.clone()})}
+pub fn kit_identity_decode(s:str)->KitIdentityResult needs {NetParseDependency,CborBridge,CryptoDependency,IdentityDependency,DerpJSONDependency}{let v=std.json.decode<std.json.Value>(s)??.Null;kit_identity(v.as_str()??"")}
+pub enum KitResolveResult{Ready{address:KitAddress},Invalid{error:KitError}}
+pub fn kit_resolve_address(r:CapiRegistry,token:u64,a:KitAddress,url:str,provided:Option<str>,cache:DerpCache)->KitResolveResult needs {CborBridge,CryptoDependency,HTTPBytesDependency,DerpJSONDependency,BoundedIO,NetcheckDependency,TimerDependency,std.tasks.Tasks}{
+ if kit_parse_address(a) is .Invalid{error}{return .Invalid{error:error.clone()}}
+ let q=capi_resolve_live(r,token,a.raw,url,provided,cache)
+ if q.code!=0{return .Invalid{error:kit_status_error(q.code,.Some(q.error.clone()))??.Internal{message:"C API status"}}}
+ let .Some(address)=kit_address(q.text) else{return .Invalid{error:.Internal{message:"C API returned an invalid address"}}};.Ready{address}
+}
+test "Kit original identity round trip and redacted mismatch cases"{
+ provide {NetParseDependency,CborBridge,CryptoDependency,IdentityDependency,DerpJSONDependency}{
+  let .Ready{identity}=kit_generate_identity() else{assert false;return}
+  let .Ready{identity:next}=kit_generate_identity() else{assert false;return}
+  assert identity.public_key.raw!=next.public_key.raw
+  let .Ready{identity:roundtrip}=kit_identity_decode(kit_identity_encode(identity)) else{assert false;return}
+  assert roundtrip.json==identity.json&&roundtrip.public_key.raw==identity.public_key.raw
+  for bad in ["{}","not json","{\"Private\":\"old CLI format\"}"]{assert kit_identity(bad) is .Invalid{..}}
+  let o=std.json.object();o.push("private_key",.Str{value:identity.private_key.clone()});o.push("preshared_key",.Str{value:identity.preshared_key.clone()});o.push("public_key",.Str{value:next.public_key.raw.clone()})
+  assert kit_identity(std.json.encode(o.finish())) is .Invalid{..}
+  let o=std.json.object();o.push("private_key",.Str{value:"invalid-secret-value"});o.push("preshared_key",.Str{value:identity.preshared_key.clone()});o.push("public_key",.Str{value:identity.public_key.raw.clone()})
+  let .Invalid{error}=kit_identity(std.json.encode(o.finish())) else{assert false;return};assert !kit_error_description(error).contains("invalid-secret-value")
+ }
+}
+test "Kit original resolved addresses and codable key values"{
+ provide {CborBridge,CryptoDependency}{
+  let .Some(a)=kit_address("tcomFwWCCcjS5nKNqAod034nWoJZW0LZqDhhC8U_dKdnDRYQ8uNGFygaFhToGjYWhudGMzMDJhLmlwbi5kZXZhNG0yMDguMTExLjM5LjM4YTZzMjYwNzpmNzQwOjA6M2Y6OjcyMA") else{assert false;return}
+  let .Ready{info}=kit_parse_address(a) else{assert false;return};assert info.region_id is .None;assert info.relay_hosts.len()==1&&(info.relay_hosts.get(0)??"")=="tc302a.ipn.dev"
+  let .Some(decoded)=kit_address_decode(kit_address_encode(a)) else{assert false;return};assert decoded.raw==a.raw
+  let .Some(k)=kit_node_key_decode(kit_node_key_encode(info.server_public_key)) else{assert false;return};assert k.raw==info.server_public_key.raw
+  assert kit_address("tc") is .None;assert kit_address("nope") is .None;assert kit_address("tcx") is .Some(_)
+  let .Some(bad)=kit_address("tcgarbage") else{assert false;return};assert kit_parse_address(bad) is .Invalid{..}
+  assert kit_node_key("nodekey:9c8d2e67") is .None;assert kit_node_key("nodekey:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA") is .Some(_)
+  assert kit_node_key("nodekey:gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg") is .None
+ }
+}
+
+
+
+test "Kit resolve uses native cancellation and supplied isolated relay map"{
+ provide {CborBridge,CryptoDependency,HTTPBytesDependency,DerpJSONDependency,BoundedIO,NetcheckDependency,TimerDependency,std.tasks.Tasks=std.tasks.PoolTasks}{
+  let .Some(a)=kit_address("tcomFwWCCcjS5nKNqAod034nWoJZW0LZqDhhC8U_dKdnDRYQ8uNGFpGQEu") else{assert false;return}
+  let cache=DerpCache.new();let r=CapiRegistry.new();let t=r.new_token_at(-1,TimerDependency.now_ns())
+  let map="{\"Regions\":{\"302\":{\"RegionID\":302,\"RegionCode\":\"fixture\",\"Nodes\":[{\"Name\":\"x\",\"RegionID\":302,\"HostName\":\"127.0.0.1\",\"DERPPort\":443}]}}}"
+  let q=kit_resolve_address(r,t.handle,a,"",.Some(map),cache);assert q is .Ready{..}
+  let .Ready{address}=q else{CapiRegistry.dispose(move r);DerpCache.close(move cache);return}
+  let .Ready{info}=kit_parse_address(address) else{assert false;CapiRegistry.dispose(move r);DerpCache.close(move cache);return}
+  assert info.region_id is .None;assert info.relay_hosts.len()==1&&(info.relay_hosts.get(0)??"")=="127.0.0.1"
+  let _=r.cancel_at(t.handle,TimerDependency.now_ns());assert kit_resolve_address(r,t.handle,address,"",.None,cache) is .Ready{..}
+  CapiRegistry.dispose(move r);DerpCache.close(move cache)
+ }
+}
+

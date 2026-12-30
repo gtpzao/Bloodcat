@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Dedicated stream threads only when stream count exceeds the CPU worker width.
+// The owner retains a Shared reference until every thread is joined.
+namespace bloodcat
+priv struct PerfThreadArg{pub owner:std.sync.Shared<PerfRuntimeTest>,pub index:i64,pub start:i64,pub send:bool}
+priv struct PerfThreadResult{pub owner:std.sync.Shared<PerfRuntimeTest>,pub measure:PerfStreamMeasure}
+pub fn perf_test_release(move owner:std.sync.Shared<PerfRuntimeTest>){std.sync.Shared.release_with(move owner,|move t:PerfRuntimeTest|{PerfRuntimeTest.dispose(move t)})}
+priv fn perf_thread_entry(move a:PerfThreadArg)->PerfThreadResult needs {NativeConnIO,TimerDependency,std.sys.Clock,ConnectionDependency,std.tasks.Tasks}{
+ let PerfThreadArg{owner,index,start,send}=move a
+ let measure=owner.with(|t:PerfRuntimeTest|->PerfStreamMeasure{if send{perf_stream_send(t,index,start);PerfStreamMeasure{first:0,last:0,reordered:0,jitter:0.0}}else{perf_stream_receive(t,index)}})
+ PerfThreadResult{owner:move owner,measure:measure}
+}
+priv fn perf_threads(owner:std.sync.Shared<PerfRuntimeTest>,t:PerfRuntimeTest,start:i64,send:bool)->Vec<PerfStreamMeasure> needs {NativeConnIO,TimerDependency,std.sys.Clock,ConnectionDependency,std.tasks.Tasks,std.sys.Threads}{
+ let jobs:Vec<std.sys.Thread<PerfThreadResult>>=Vec.new_linear();let results:Vec<PerfStreamMeasure>=[]
+ for i in 0..t.params.streams.to_u64(){
+  let arg=PerfThreadArg{owner:owner.share(),index:i.to_i64(),start:start,send:send}
+  let task=std.sys.Thread.spawn(move arg,std.sys.Thread.Options{name:.Some("bloodcat-perf"),stack_bytes:.Some(1048576)},perf_thread_entry)
+  match move task{.Ok(thread)=>{jobs.push_linear(move thread)},.Err(e)=>{let std.sys.Thread.SpawnError{arg,error}=move e;let PerfThreadArg{owner,index,start,send}=move arg;perf_test_release(move owner);t.finish("unable to allocate stream worker");break}}
+ }
+ for job in move jobs{let result=std.sys.Thread.join(move job);let PerfThreadResult{owner,measure}=move result;results.push(measure);perf_test_release(move owner)}
+ results
+}
+priv fn perf_threaded_senders(owner:std.sync.Shared<PerfRuntimeTest>,t:PerfRuntimeTest,start:i64)->Option<PerfStats> needs {NativeConnIO,TimerDependency,std.sys.Clock,ConnectionDependency,std.tasks.Tasks,std.sys.Threads}{
+ let _=perf_threads(owner,t,start,true);let q=t.snapshot();if q.ended{return .None}
+ let stats=PerfStats{bytes:q.send_bytes,datagrams:q.send_datagrams,duration:TimerDependency.now_ns()-start,intervals:t.intervals(true),reordered:0,jitter:0}
+ for i in 0..t.params.streams.to_u64(){if !perf_stream_end(t,i.to_i64()){t.finish("stream $i: ending failed");return .None}}
+ let msg=perf_simple_message("done");msg.stats=.Some(perf_strip_intervals(stats));let e=t.control.send(msg);if e!=""{t.finish("sending done: $e");return .None};.Some(stats)
+}
+priv fn perf_threaded_receivers(owner:std.sync.Shared<PerfRuntimeTest>,t:PerfRuntimeTest)->Option<PerfStats> needs {NativeConnIO,TimerDependency,std.sys.Clock,ConnectionDependency,std.tasks.Tasks,std.sys.Threads}{
+ let values=perf_threads(owner,t,0,false);let q=t.snapshot();if q.ended{return .None}
+ let first=0i64;let last=0i64;let reordered=0i64;let jitter=0.0
+ for m in values{if m.first!=0&&(first==0||m.first<first){first=m.first};if m.last>last{last=m.last};reordered+=m.reordered;jitter+=m.jitter}
+ let stats=PerfStats{bytes:q.recv_bytes,datagrams:q.recv_datagrams,duration:if first==0{0}else{last-first},intervals:t.intervals(false),reordered:reordered,jitter:if t.params.proto=="udp"{(jitter/t.params.streams.to_f64()).to_i64()}else{0}}
+ let msg=perf_simple_message("result");msg.stats=.Some(perf_strip_intervals(stats));let e=t.control.send(msg);if e!=""{t.finish("sending result: $e");return .None};.Some(stats)
+}
+pub fn perf_runtime_run_owned(owner:std.sync.Shared<PerfRuntimeTest>)->PerfRuntimeResult needs {NativeConnIO,NetParseDependency,TimerDependency,std.sys.Clock,ConnectionDependency,std.tasks.Tasks,std.sys.Stdio,std.sys.Threads}{
+ owner.with(|t:PerfRuntimeTest|->PerfRuntimeResult{
+  if t.params.streams.to_u64()<=std.tasks.Tasks.width(){return perf_runtime_run(t)}
+  scope(max_concurrency=8){
+   let reader=fork{t.read_control()};let grace=fork{perf_runtime_grace(t)}
+   let ready=perf_runtime_ready(t);let sent:Option<PerfStats>=.None;let received:Option<PerfStats>=.None
+   if ready!=""{t.finish(ready)}else if !t.snapshot().ended{
+    let start=TimerDependency.now_ns();t.set_measuring(true);let sampler=fork{perf_runtime_sample(t,start)}
+    if perf_sends(t.params.direction,t.server)&&perf_receives(t.params.direction,t.server){let sender=fork{perf_threaded_senders(owner,t,start)};received=perf_threaded_receivers(owner,t);sent=std.tasks.Task.join_ok(move sender)}
+    else if perf_sends(t.params.direction,t.server){sent=perf_threaded_senders(owner,t,start)}else if perf_receives(t.params.direction,t.server){received=perf_threaded_receivers(owner,t)}
+    t.set_measuring(false);std.tasks.Task.join_ok(move sampler);perf_runtime_reports(t);t.finish("")
+   }
+   std.tasks.Task.join_ok(move reader);std.tasks.Task.join_ok(move grace)
+   PerfRuntimeResult{params:t.params.clone(),sent:move sent,received:move received,peer:t.peer_reports(),error:t.snapshot().error}
+  }
+ })
+}

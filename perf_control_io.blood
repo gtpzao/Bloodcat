@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// JSON-lines control transport. The Blood reader owns framing and read-ahead;
+// the existing connection service supplies only native stream I/O.
+namespace bloodcat
+priv struct PerfControlReader{pub pending:Vec<u8>,pub terminal:i32}
+pub struct PerfControlConn{pub handle:u64,priv rx:std.sync.Mutex<PerfControlReader>,priv tx:CapiGate}
+pub fn PerfControlConn.new(h:u64)->PerfControlConn{
+ PerfControlConn{handle:h,rx:std.sync.Mutex.new(PerfControlReader{pending:[],terminal:0}),tx:CapiGate.new()}
+}
+priv fn perf_control_fault(status:i32)->str{if status==1{"EOF"}else if status==3{"i/o timeout"}else{"control connection read failed"}}
+pub fn PerfControlConn.recv(c:PerfControlConn)->PerfReadResult needs {NativeConnIO,NetParseDependency}{
+ c.rx.with(|mut r:PerfControlReader|->PerfReadResult{
+  let scanned=0u64
+  while true{
+   while scanned<r.pending.len(){
+    if (r.pending.get(scanned)??0)==10u8{
+     let line:Vec<u8>=[];let rest:Vec<u8>=[]
+     for i in 0..(scanned+1){line.push(r.pending.get(i)??0)}
+     for i in (scanned+1)..r.pending.len(){rest.push(r.pending.get(i)??0)}
+     r.pending=move rest
+     return perf_read_frame(std.text.from_utf8(line)??"",PERF_CTRL_BUF_SIZE)
+    };scanned+=1
+   }
+   if r.pending.len()>=PERF_CTRL_BUF_SIZE{r.pending=[];return PerfReadResult{message:.Null,error:"bufio: buffer full"}}
+   if r.terminal!=0{r.pending=[];return PerfReadResult{message:.Null,error:perf_control_fault(r.terminal)}}
+   let remaining=PERF_CTRL_BUF_SIZE-r.pending.len();let size=if remaining<4096{remaining}else{4096}
+   let chunk:Vec<u8>=Vec.filled(size,0u8);let res=native_conn_read(c.handle,mut chunk)
+   if res.count>0&&res.count.to_u64()<=size{for i in 0..res.count.to_u64(){r.pending.push(chunk.get(i)??0)}}
+   if res.status!=0{r.terminal=res.status}else if res.count<=0||res.count.to_u64()>size{r.terminal=4}
+  }
+  PerfReadResult{message:.Null,error:"EOF"}
+ })
+}
+pub fn PerfControlConn.take_pending(c:PerfControlConn)->Vec<u8>{
+ c.rx.with(|mut r:PerfControlReader|->Vec<u8>{let b=r.pending.clone();r.pending=[];b})
+}
+pub fn PerfControlConn.send(c:PerfControlConn,m:PerfMessage)->str needs {NativeConnIO,TimerDependency}{
+ while !c.tx.try_lock(){let timer=TimerDependency.new(1000000);if timer!=0{let _=TimerDependency.wait(timer);let _=TimerDependency.stop(timer)}}
+ let encoded=std.json.encode(perf_message_json(m));let bytes=wire_request(encoded);bytes.push(10u8)
+ let offset=0u64;let fault=""
+ while offset<bytes.len(){
+  let part:Vec<u8>=[];for i in offset..bytes.len(){part.push(bytes.get(i)??0)}
+  let result=native_conn_write(c.handle,part)
+  if result.count>0&&result.count.to_u64()<=bytes.len()-offset{offset+=result.count.to_u64()}else{fault="short control write";break}
+  if result.status!=0{fault="control connection write failed";break}
+ }
+ c.tx.unlock();fault
+}
+pub fn PerfControlConn.dispose(move c:PerfControlConn){
+ let _=std.sync.Mutex.into_inner(move c.rx);CapiGate.dispose(move c.tx)
+}
+

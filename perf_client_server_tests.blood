@@ -1,0 +1,19 @@
+namespace bloodcat
+priv layer PerfDialDependency.Fixture(control:u64,data:u64):PerfDialDependency{
+ fn dial(ctx:u64,udp:bool)->ClientConnectionResult{.Opened{handle:if udp{data}else{control}}}
+}
+test "Perf client and server handshake with actual UDP flow and report exchange"{
+ provide {std.sys.Host,std.sys.Threads.Live,ContextStatusDependency,PipeFixture,PacketPairFixtureDependency,NativeConnIO,NetParseDependency,ConnectionDependency,TimerDependency,CryptoDependency,std.tasks.Tasks=std.tasks.PoolTasks}{
+  let ctrl:[u64;2]=[0;2];let data:[u64;2]=[0;2];assert PipeFixture.pair(mut ctrl,2)==0;assert PacketPairFixtureDependency.new(mut data,2)==0
+  let registry=PerfServerRegistry.new();let p=PerfParams{proto:"udp",direction:"up",duration:0,bytes:16384,streams:1,length:1024,bitrate:0,interval:0}
+  let (client,server)=scope(max_concurrency=3){
+   let tcp=fork{perf_server_tcp(registry,ctrl[1],0,0)};let udp=fork{perf_server_udp(registry,data[1])}
+   let c=provide {PerfDialDependency.Fixture(ctrl[0],data[0])}{perf_client_run(0,p)}
+   let s=std.tasks.Task.join_ok(move tcp);std.tasks.Task.join_ok(move udp);(c,s)
+  }
+  assert client.error=="";let .Some(c)=client.run else{assert false;return};let .Some(s)=server else{assert false;return}
+  assert c.error==""&&s.error=="";let .Some(tx)=c.sent else{assert false;return};let .Some(rx)=s.received else{assert false;return};assert tx.bytes==16384&&rx.bytes==16384&&tx.datagrams==16&&rx.datagrams==16
+  PerfServerRegistry.dispose(move registry)
+ }
+}
+

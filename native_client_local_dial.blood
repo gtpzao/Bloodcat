@@ -1,0 +1,28 @@
+namespace bloodcat
+shareable extern service EngineLocalDialDependency{
+ fn dial(h:u64,ctx:u64,mode:i32,@ptr network:[u8],nn:u64,@ptr address:[u8],an:u64,@ptr mut out:[u8],cap:u64)->i64="bc_engine_local_dial";
+}
+priv fn local_dial_result(h:u64,ctx:u64,mode:i32,network:str,address:str)->ClientConnectionResult needs {EngineLocalDialDependency}{
+ let nt=wire_request(network);let addr=wire_request(address)
+ let out:Vec<u8>=Vec.filled(2048,0u8)
+ let n=EngineLocalDialDependency.dial(h,ctx,mode,nt.view_of(),nt.len(),addr.view_of(),addr.len(),mut out.view_of_mut(),2048)
+ if n<=0{return .Invalid{error:"native dial failed"}}
+ let raw:Vec<u8>=[];for i in 0..n.to_u64(){raw.push(out.get(i)??0)}
+ let v=std.json.decode<std.json.Value>(std.text.from_utf8(raw)??"null")??.Null
+ let handle=w_int(v,"handle").to_u64();if handle==0{return .Invalid{error:w_text(v,"error")}}
+ .Opened{handle:handle}
+}
+pub fn NativeClientRuntime.dial(c:NativeClientRuntime,ctx:u64,network:str,address:str)->ClientConnectionResult needs {IdentityDependency,CryptoDependency,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,EngineTransportDependency,DERPQueueDependency,BroadcastLatchDependency,CborBridge,HTTPBytesDependency,DerpJSONDependency,BoundedIO,NetcheckDependency,DerpStore,PeerCallbacksDependency,NetworkMapDependency,TimerDependency,ContextStatusDependency,EngineLocalDialDependency}{
+ let e=c.up(ctx);if e!=""{return .Invalid{error:e}}
+ local_dial_result(c.handle(),ctx,0,network,address)
+}
+pub fn NativeClientRuntime.dial_ip(c:NativeClientRuntime,ctx:u64,udp:bool,address:str)->ClientConnectionResult needs {IdentityDependency,CryptoDependency,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,EngineTransportDependency,DERPQueueDependency,BroadcastLatchDependency,CborBridge,HTTPBytesDependency,DerpJSONDependency,BoundedIO,NetcheckDependency,DerpStore,PeerCallbacksDependency,NetworkMapDependency,TimerDependency,ContextStatusDependency,EngineLocalDialDependency,NetParseDependency}{
+ let e=c.up(ctx);if e!=""{return .Invalid{error:e}}
+ c.dial_ready_ip(ctx,udp,address)
+}
+pub fn NativeClientRuntime.dial_ready_ip(c:NativeClientRuntime,ctx:u64,udp:bool,address:str)->ClientConnectionResult needs {EngineLocalDialDependency,NetParseDependency}{
+ let target=client_dial_target(address)
+ if target is .Ready{destination,..}{return local_dial_result(c.handle(),ctx,if udp{2}else{1},if udp{"udp"}else{"tcp"},destination)}
+ if target is .Invalid{error}{return .Invalid{error:error}}
+ .Invalid{error:"invalid destination"}
+}

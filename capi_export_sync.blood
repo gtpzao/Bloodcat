@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Port of internal/capi/exports_test.go's ABI synchronization contract.
+namespace bloodcat
+priv fn capi_export_word(s:str)->str{let n=0u64;for i in 0..s.len(){let b=s.byte(i);if (b>=48&&b<=57)||(b>=65&&b<=90)||(b>=97&&b<=122)||b==95{n+=1}else{break}};s[0..n].clone()}
+priv fn capi_export_sorted(v:Vec<str>)->Vec<str>{let a=v.clone();for i in 0..a.len(){let m=i;for j in (i+1)..a.len(){if tag_less(a.get(j)??"",a.get(m)??""){m=j}};let x=(a.get(i)??"").clone();let y=(a.get(m)??"").clone();let _=a.set(i,y)??();let _=a.set(m,x)??()};a}
+pub fn capi_export_sync(src:str,header:str,def:str)->bool{
+ let names:Vec<str>=[];let decls:Vec<str>=[];let listed:Vec<str>=[];let seen:Set<str>=Set.new();let section=false
+ for line in src.lines(){let s=ssh_trim_space(line);if s.starts_with("@export(\"tc_"){let n=capi_export_word(s[9..s.len()]);if n==""||seen.contains(n){return false};seen.insert(n.clone());names.push(n.clone())}}
+ if names.len()==0{return false};for line in header.lines(){let s=ssh_trim_space(line);let n=if s.starts_with("uint32_t tc_"){capi_export_word(s[9..s.len()])}else if s.starts_with("int32_t tc_"){capi_export_word(s[8..s.len()])}else if s.starts_with("void tc_"){capi_export_word(s[5..s.len()])}else{""};if n!=""{decls.push(n.clone())}}
+ for line in def.lines(){let s=ssh_trim_space(line);if !section{if s=="EXPORTS"{section=true};continue};if s!=""&&!s.starts_with(";"){listed.push(s.clone())}}
+ let want=capi_export_sorted(names);section&&want==capi_export_sorted(decls)&&want==listed
+}
+pub fn capi_export_sync_case(v:std.json.Value)->str{std.json.encode(std.json.Value.Bool{value:capi_export_sync(w_text(v,"source"),w_text(v,"header"),w_text(v,"definition"))})}
+test "C API export sync rejects duplicate missing and unsorted signatures"{
+ let src="@export(\"tc_b\") pub fn b()\n@export(\"tc_a\") pub fn a()";let header="void tc_a(void);\nint32_t tc_b(void);";let def="EXPORTS\ntc_a\ntc_b\n";assert capi_export_sync(src,header,def);assert !capi_export_sync("${src}\n@export(\"tc_a\")",header,def);assert !capi_export_sync(src,"void tc_a(void);",def);assert !capi_export_sync(src,header,"EXPORTS\ntc_b\ntc_a");assert !capi_export_sync(src,header,"tc_a\ntc_b")
+}

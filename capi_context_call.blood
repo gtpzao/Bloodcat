@@ -1,0 +1,26 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Bridge a validated resource/token lease into the pinned dependency context.
+namespace bloodcat
+pub service CapiContextCall{fn run(ctx:u64)->i64;}
+pub fn capi_context_call(r:CapiRegistry,lease:CapiLease)->i64 needs {CapiContextCall,BoundedIO,TimerDependency,std.tasks.Tasks}{
+ let now=TimerDependency.now_ns();let status=r.lease_status_at(lease,now);if status!=0{return status}
+ // Watch resource retirement even for token=0. Keep the dependency context
+ // alive until the watcher has joined, never cancel a recycled context ID.
+ let ctx=BoundedIO.context_new();if ctx==0{return CAPI_FAILURE};let done=std.sync.Atomic.new(false)
+ let result=scope(max_concurrency=2){
+  let watcher=fork{while !done.load(.Acquire){let code=r.lease_status_at(lease,TimerDependency.now_ns());if code!=0{let _=BoundedIO.context_cancel(ctx);break};capi_pause()}}
+  let code=CapiContextCall.run(ctx);done.store(true,.Release);std.tasks.Task.join_ok(move watcher);code
+ };let _=std.sync.Atomic.into_inner(move done);let _=BoundedIO.context_close(ctx)
+ let after=r.lease_status_at(lease,TimerDependency.now_ns());if result!=CAPI_OK&&after!=CAPI_OK{after}else{result}
+}
+priv layer CapiContextCall.Wait: CapiContextCall needs {ContextStatusDependency,TimerDependency}{
+ fn run(ctx:u64)->i64{let until=TimerDependency.now_ns()+1000000000i64;while ContextStatusDependency.status(ctx)==0&&TimerDependency.now_ns()<until{capi_pause()};if ContextStatusDependency.status(ctx)!=0{CAPI_CANCELLED}else{CAPI_FAILURE}}
+}
+priv layer CapiContextCall.OK: CapiContextCall{fn run(ctx:u64)->i64{if ctx!=0{CAPI_OK}else{CAPI_FAILURE}}}
+test "C API native context follows token deadline and resource lifetime"{
+ provide {BoundedIO,TimerDependency,ContextStatusDependency,std.tasks.Tasks=std.tasks.PoolTasks}{
+  let r=CapiRegistry.new();let h=r.register("client",0,CAPI_OK);let token=r.new_token_at(20000000,TimerDependency.now_ns());let .Ready{lease}=r.begin_lease_at(h.handle,token.handle,"client",TimerDependency.now_ns()) else{assert false;return};let timeout=provide {CapiContextCall.Wait}{capi_context_call(r,lease)};assert timeout==CAPI_TIMEOUT;assert r.end_lease(lease,timeout)==CAPI_TIMEOUT
+  let .Ready{lease:next}=r.begin_lease_at(h.handle,0,"client",TimerDependency.now_ns()) else{assert false;return};let code=provide {CapiContextCall.OK}{capi_context_call(r,next)};assert code==CAPI_OK;assert r.end_lease(next,code)==CAPI_OK
+  let .Ready{lease:last}=r.begin_lease_at(h.handle,0,"client",TimerDependency.now_ns()) else{assert false;return};let retired=scope(max_concurrency=2){let waiting=fork{provide {CapiContextCall.Wait}{capi_context_call(r,last)}};capi_pause();let _=r.retire_tree(h.handle);std.tasks.Task.join_ok(move waiting)};assert retired==CAPI_CLOSED;assert r.end_lease(last,retired)==CAPI_CLOSED;assert r.finalize_retired(h.handle);CapiRegistry.dispose(move r)
+ }
+}

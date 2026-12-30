@@ -1,0 +1,20 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Error-only command registry for the explicitly SSH-omitted profile.
+// Never selects this profile for the normal enabled build.
+namespace bloodcat
+pub const SSH_OMITTED_ENABLED:bool=false
+pub struct SSHOmittedCommand{pub name:str,pub usage:str,pub short_help:str}
+pub fn ssh_omitted_command(name:str)->Option<SSHOmittedCommand>{
+ if name!="ssh"&&name!="cp"&&name!="ls"{return .None};.Some(SSHOmittedCommand{name:name.clone(),usage:"tailcat $name",short_help:"(SSH support not included in this build)"})
+}
+pub fn ssh_omitted_exec(catalog:SSHOmittedCommand,args:Vec<str>)->str{"ssh support not compiled in"}
+pub fn ssh_omitted_authorized_keys(_source:str)->str{"SSH support not compiled in"}
+pub fn ssh_stub_case(v:std.json.Value)->str{
+ let o=std.json.object();o.push("enabled",.Bool{value:SSH_OMITTED_ENABLED});if w_text(v,"op")=="load"{o.push("keys",.Null);o.push("error",.Str{value:ssh_omitted_authorized_keys(w_text(v,"text"))});return std.json.encode(o.finish())}
+ if ssh_omitted_command(w_text(v,"name")) is .Some(c){let args:Vec<str>=[];if (v.get("args")??.Null) is .List{items}{for i in 0..items.len(){args.push(items.get(i).as_str()??"")}};o.push("name",.Str{value:c.name.clone()});o.push("usage",.Str{value:c.usage.clone()});o.push("help",.Str{value:c.short_help.clone()});o.push("error",.Str{value:ssh_omitted_exec(c,args)})};std.json.encode(o.finish())
+}
+test "SSH omitted profile never loads keys or executes commands" {
+ assert ssh_omitted_authorized_keys("fixture")=="SSH support not compiled in"
+ for name in ["ssh","cp","ls"]{let .Some(c)=ssh_omitted_command(name) else{assert false;return};assert c.usage=="tailcat $name"&&ssh_omitted_exec(c,["ignored"])=="ssh support not compiled in"}
+ assert ssh_omitted_command("serve") is .None
+}

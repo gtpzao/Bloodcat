@@ -1,0 +1,45 @@
+// Isolated stress fixture for original TIME-WAIT close semantics.
+namespace bloodcat
+extern service TimeWaitFixtureDependency{fn run(id:u64,op:i32)->i64="bc_engine_timewait_fixture";}
+pub fn run_kit_timewait_fixture(data:str) needs {std.sys.Stdio,IdentityDependency,CryptoDependency,CborBridge,EngineEndpointStatusDependency,DerpJSONDependency,HTTPBytesDependency,BoundedIO,NetcheckDependency,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,NetworkMapDependency,EngineTransportDependency,PeerCallbacksDependency,DERPQueueDependency,FlowQueueDependency,TimerDependency,NetParseDependency,RendezvousDependency,ConnectionDependency,NativeConnIO,ContextStatusDependency,BroadcastLatchDependency,std.tasks.Tasks,std.sys.Threads,CLILogDependency,TimeWaitFixtureDependency}{
+ provide {ServerEngine.HostedFallback}{
+  let v=std.json.decode<std.json.Value>(data)??.Null;let .Some(node)=NodePrivate.from_raw32(disco_json_bytes(v.get("key")??.Null)) else{return};let .Some(psk)=PresharedKey.from_binary(disco_json_bytes(v.get("psk")??.Null)) else{return};let .Some(pubkey)=node.public() else{return}
+  let k=std.json.object();k.push("private_key",.Str{value:node_private_text(node)});k.push("public_key",.Str{value:pubkey.text()});k.push("preshared_key",.Str{value:psk.marshal_text()})
+  let .Ready{identity}=kit_identity(std.json.encode(k.finish())) else{return};let .Some(allowed)=kit_node_key(w_text(v,"allowed")) else{return}
+  let region_value=((v.get("derp")??.Null).get("Regions")??.Null).get("1")??.Null
+  let cfg=KitServerConfiguration{identity:.Some(identity),relay:.Custom{json:std.json.encode(region_value)},derp_map_url:.None,allowed_clients:[allowed]}
+  let s=CapiLiveStore.new();let .Ready{server}=kit_server_new(s,cfg,.Blackhole) else{CapiLiveStore.dispose(move s);return}
+  let .Ready{address}=server.start(s,0) else{server.close(s);KitServer.dispose(move server);CapiLiveStore.dispose(move s);return}
+  let .Ready{listener}=server.listen(s,0,80) else{server.close(s);KitServer.dispose(move server);CapiLiveStore.dispose(move s);return}
+  if w_bool(v,"active_close"){
+   let text=address.raw;std.sys.Stdio.write_out("ready $text\n")??()
+   let r=listener.accept(s,0);let .Ready{connection}=r else{server.close(s);KitServer.dispose(move server);CapiLiveStore.dispose(move s);return}
+   let shared=std.sync.Shared.new(move s);let h=KitOwnedHandle.new(server.handle)
+   let started=TimerDependency.now_ns();let result=scope(max_concurrency=2){
+    let reader=fork{shared.with(|store:CapiLiveStore|->KitReadResult{connection.receive(store,0,1)})}
+    let timer=TimerDependency.new(50000000);let _=TimerDependency.wait(timer);let _=TimerDependency.stop(timer)
+    let rc=kit_close_owned(h,shared);let read=std.tasks.Task.join_ok(move reader)
+    let ended=if read is .Invalid{..}{true}else if read is .Ready{bytes}{bytes.len()==0}else{false}
+    rc==0&&ended
+   }
+   let elapsed=TimerDependency.now_ns()-started;KitConnection.dispose(move connection);KitOwnedHandle.dispose(move h);KitServer.dispose(move server);std.sync.Shared.release_with(move shared,|move store:CapiLiveStore|{CapiLiveStore.dispose(move store)})
+   let out=std.json.object();out.push("active_closed",.Bool{value:result});out.push("close_ns",w_json_int(elapsed));std.sys.Stdio.write_out("${std.json.encode(out.finish())}\n")??();return
+  }
+
+  let ref=s.hosted_ref(server.handle);let engine=0u64
+  match move ref{.Some(r)=>{engine=r.with(|c:CapiHostedServer|->u64{c.owner.handle()});capi_hosted_release(move r)},.None=>()}
+  let original_timeout=TimeWaitFixtureDependency.run(engine,1);let extended=TimeWaitFixtureDependency.run(engine,2)
+  if original_timeout<0||extended<0{listener.close(s,.Blackhole);server.close(s);KitServer.dispose(move server);CapiLiveStore.dispose(move s);return}
+  let text=address.raw;std.sys.Stdio.write_out("ready $text\n")??()
+  let limit=600i64;let completed=0i64;let t=s.registry.new_token_at(35000000000i64,TimerDependency.now_ns())
+  while completed<limit{
+   let r=listener.accept(s,t.handle);let ok=match move r{.Ready{connection}=>{let _=connection.close_write(s,t.handle);connection.close(s);KitConnection.dispose(move connection);true},.Invalid{error}=>false}
+   if !ok{break};completed+=1
+  }
+  let _=s.close(t.handle);let until=TimerDependency.now_ns()+5000000000i64;let tw=TimeWaitFixtureDependency.run(engine,3)
+  while tw<limit&&TimerDependency.now_ns()<until{let timer=TimerDependency.new(10000000);let _=TimerDependency.wait(timer);let _=TimerDependency.stop(timer);tw=TimeWaitFixtureDependency.run(engine,3)}
+  let started=TimerDependency.now_ns();let shared=std.sync.Shared.new(move s);let h=KitOwnedHandle.new(server.handle);let rc=kit_close_owned(h,shared);KitOwnedHandle.dispose(move h);let elapsed=TimerDependency.now_ns()-started;KitServer.dispose(move server);std.sync.Shared.release_with(move shared,|move store:CapiLiveStore|{CapiLiveStore.dispose(move store)})
+  let out=std.json.object();out.push("completed",w_json_int(completed));out.push("timewait",w_json_int(tw));out.push("timeout",w_json_int(original_timeout));out.push("extended",w_json_int(extended));out.push("close_ns",w_json_int(elapsed));out.push("close_code",w_json_int(rc));std.sys.Stdio.write_out("${std.json.encode(out.finish())}\n")??()
+ }
+}
+

@@ -1,0 +1,14 @@
+namespace bloodcat
+test "Perf dedicated stream workers preserve many timed UDP directions"{
+ provide {std.sys.Host,std.sys.Threads.Live,PipeFixture,PacketPairFixtureDependency,NativeConnIO,NetParseDependency,ConnectionDependency,TimerDependency,std.tasks.Tasks=std.tasks.PoolTasks}{
+  let ctrl:[u64;2]=[0;2];assert PipeFixture.pair(mut ctrl,2)==0
+  let streams=if std.tasks.Tasks.width()<8{8i64}else{std.tasks.Tasks.width().to_i64()+1}
+  let p=PerfParams{proto:"udp",direction:"both",duration:800000000,bytes:0,streams:streams,length:512,bitrate:128000,interval:100000000}
+  let id:Vec<u8>=[1u8,2,3,4,5,6,7,8];let a=std.sync.Shared.new(PerfRuntimeTest.new(p,id,false,PerfControlConn.new(ctrl[0])));let b=std.sync.Shared.new(PerfRuntimeTest.new(p,id,true,PerfControlConn.new(ctrl[1])))
+  for i in 0..streams.to_u64(){let pair:[u64;2]=[0;2];assert PacketPairFixtureDependency.new(mut pair,2)==0;assert a.with(|t:PerfRuntimeTest|->bool{t.attach(i.to_i64(),pair[0],[])})&&b.with(|t:PerfRuntimeTest|->bool{t.attach(i.to_i64(),pair[1],[])})}
+  let (client,server)=scope(max_concurrency=2){let job=fork{perf_runtime_run_owned(a)};let s=perf_runtime_run_owned(b);let c=std.tasks.Task.join_ok(move job);(c,s)}
+  assert client.error==""&&server.error=="";let .Some(ct)=client.sent else{assert false;return};let .Some(cr)=client.received else{assert false;return};let .Some(st)=server.sent else{assert false;return};let .Some(sr)=server.received else{assert false;return}
+  assert ct.datagrams>=streams*10&&st.datagrams>=streams*10&&ct.bytes==sr.bytes&&st.bytes==cr.bytes
+  perf_test_release(move a);perf_test_release(move b)
+ }
+}

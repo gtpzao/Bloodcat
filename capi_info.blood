@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Typed resource metadata snapshot. Pure state only; live engine adapters separate.
+namespace bloodcat
+pub struct CapiInfoSnapshot{pub public_key:str,pub address:str,pub local_address:str,pub remote_address:str,pub network:i64,pub started:bool}
+pub fn capi_info_result(code:i64,meta:std.json.Value)->std.json.Value{
+ let o=std.json.object();o.push("code",w_json_int(code));o.push("info",meta);o.finish()
+}
+pub fn capi_info(r:CapiRegistry,h:u64,token:u64,now:i64,snapshot:CapiInfoSnapshot)->std.json.Value{
+ let .Some(entry)=r.borrow(h) else{return capi_info_result(CAPI_CLOSED,.Null)}
+ let t=r.token_context_at(token,now);let code=if t.code!=0{t.code}else{t.context}
+ if code!=0{let _=r.release(h);return capi_info_result(code,.Null)}
+ let o=std.json.object();let status=CAPI_OK
+ if entry.kind=="client"{o.push("public_key",.Str{value:snapshot.public_key.clone()})}
+ else if entry.kind=="server"{if !snapshot.started{status=CAPI_INVALID_ARGUMENT}else{o.push("address",.Str{value:snapshot.address.clone()});o.push("local_address",.Str{value:snapshot.local_address.clone()});o.push("public_key",.Str{value:snapshot.public_key.clone()})}}
+ else if entry.kind=="listener"{o.push("local_address",.Str{value:snapshot.local_address.clone()});o.push("network",w_json_int(snapshot.network))}
+ else if entry.kind=="connection"{o.push("local_address",.Str{value:snapshot.local_address.clone()});o.push("remote_address",.Str{value:snapshot.remote_address.clone()});o.push("network",w_json_int(snapshot.network))}
+ else{status=CAPI_INVALID_ARGUMENT}
+ let _=r.release(h);capi_info_result(status,if status==CAPI_OK{o.finish()}else{.Null})
+}
+pub fn capi_info_case(v:std.json.Value)->str{
+ let r=CapiRegistry.new();let now=1000i64;let kind=w_text(v,"kind");let h=r.register(kind,0,CAPI_OK);let token_kind=w_text(v,"token")
+ let token=0u64
+ if token_kind=="cancelled"{let t=r.new_token_at(-1,now);let _=r.cancel_at(t.handle,now);token=t.handle}
+ else if token_kind=="expired"{token=r.new_token_at(0,now).handle}
+ else if token_kind=="wrong"{token=r.register("dummy",0,CAPI_OK).handle}
+ else if token_kind=="closed"{let t=r.new_token_at(-1,now);let _=r.close_idle_tree(t.handle);token=t.handle}
+ if w_bool(v,"closed"){let _=r.close_idle_tree(h.handle)}
+ let s=CapiInfoSnapshot{public_key:w_text(v,"public_key"),address:w_text(v,"address"),local_address:w_text(v,"local_address"),remote_address:w_text(v,"remote_address"),network:w_int(v,"network"),started:w_bool(v,"started")}
+ let res=capi_info(r,h.handle,token,now,s);CapiRegistry.dispose(move r);std.json.encode(res)
+}
+test "C API Info retains captured addresses and checks token before resource subtype"{
+ let r=CapiRegistry.new();let h=r.register("connection",0,CAPI_OK);let s=CapiInfoSnapshot{public_key:"",address:"",local_address:"fixture-local",remote_address:"fixture-remote",network:1,started:false}
+ let before=capi_info(r,h.handle,0,0,s.clone());let after=capi_info(r,h.handle,0,1,s.clone());assert std.json.encode(before)==std.json.encode(after)
+ let token=r.new_token_at(0,0);let wrong=r.register("dummy",0,CAPI_OK);assert w_int(capi_info(r,wrong.handle,token.handle,0,s.clone()),"code")==CAPI_TIMEOUT
+ let _=r.close_idle_tree(h.handle);assert w_int(capi_info(r,h.handle,0,0,s),"code")==CAPI_CLOSED;CapiRegistry.dispose(move r)
+}

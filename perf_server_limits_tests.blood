@@ -1,0 +1,15 @@
+namespace bloodcat
+test "Perf server validates custom stream and duration limits before registration"{
+ provide {std.sys.Host,std.sys.Threads.Live,PipeFixture,NativeConnIO,NetParseDependency,ConnectionDependency,TimerDependency,CryptoDependency,std.tasks.Tasks=std.tasks.PoolTasks}{
+  let r=PerfServerRegistry.new()
+  for i in 0..2{
+   let ids:[u64;2]=[0;2];assert PipeFixture.pair(mut ids,2)==0
+   let c=PerfControlConn.new(ids[0]);let p=PerfParams{proto:"tcp",direction:"up",duration:if i==0{1000000000}else{2000000000},bytes:0,streams:if i==0{3}else{1},length:4096,bitrate:0,interval:0}
+   let msg=perf_simple_message("hello");msg.params=.Some(p)
+   let reply=scope(max_concurrency=2){let worker=fork{perf_server_tcp(r,ids[1],2,1000000000)};let wrote=c.send(msg);let got=c.recv();let ignored=std.tasks.Task.join_ok(move worker);assert ignored is .None&&wrote=="";got}
+   assert reply.error==""&&w_text(reply.message,"type")=="error";let err=w_text(reply.message,"error");assert err.contains("exceeds the server's limit")
+   let _=ConnectionDependency.close(ids[0]);PerfControlConn.dispose(move c)
+  }
+  PerfServerRegistry.dispose(move r)
+ }
+}

@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// POSIX direct exec: argv includes argv[0], environment inherited verbatim.
+namespace bloodcat
+pub fn ssh_exec_unix(path:str,argv:Vec<str>)->Option<i32> needs {std.sys.ProcSys}{
+ if std.os.target() is .Windows||std.os.target() is .Wasm{return .Some(std.os.ENOSYS)}
+ try{let _=std.sys.ProcSys.execve(path,argv,std.sys.inherited_env())?;.None}catch{std.os.Errno{code}=>.Some(code)}
+}

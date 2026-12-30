@@ -1,0 +1,20 @@
+namespace bloodcat
+
+test "Kit iterator turns stream EOF and closed listener into completion"{
+ provide {NativeConnIO,TimerDependency,std.tasks.Tasks=std.tasks.PoolTasks,BoundedIO,RendezvousDependency,ConnectionDependency,DERPQueueDependency,EngineLifecycleDependency,SystemDependency,BroadcastLatchDependency,ServerEngine.HostedFallback,FlowQueueDependency}{
+  let s=CapiLiveStore.new();let c=KitConnection.new(77,kit_resource_info(.Null));let _=c.finish_read(CapiDeadlineIOResult{count:0,code:CAPI_EOF,bytes:[]})
+  assert c.incoming_next(s,0) is .End;KitConnection.dispose(move c)
+  let l=KitListener{handle:88,port:1};let r=l.connections_next(s,0)
+  match move r{.End=>(),.Connection{connection}=>{KitConnection.dispose(move connection);assert false},.Invalid{error}=>{assert false}}
+  CapiLiveStore.dispose(move s)
+ }
+}
+
+
+test "Kit client rejects malformed address with original address category"{
+ provide {NetParseDependency,CborBridge,CryptoDependency,IdentityDependency,DERPQueueDependency,EngineLifecycleDependency,SystemDependency,BroadcastLatchDependency,CLILogDependency,RendezvousDependency,ServerEngine.HostedFallback,TimerDependency,ConnectionDependency,FlowQueueDependency}{
+  let s=CapiLiveStore.new();let .Some(a)=kit_address("tcgarbage") else{assert false;return}
+  let r=kit_client_new(s,a,.None,.None,.Blackhole);let .Invalid{error}=r else{assert false;return};assert error is .InvalidAddress{..};CapiLiveStore.dispose(move s)
+ }
+}
+

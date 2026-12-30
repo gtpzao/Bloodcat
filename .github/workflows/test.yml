@@ -1,0 +1,42 @@
+name: Bridge and source checks
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  bridge:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: bridge/cbor
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        with:
+          go-version-file: bridge/cbor/go.mod
+          cache-dependency-path: bridge/cbor/go.sum
+      - name: Compile pinned bridge
+        run: go build -mod=readonly ./...
+      - name: Isolated deterministic bridge tests
+        run: go test -mod=readonly -count=1 -timeout=120s -run "^(TestBloodcatNetcheckLoopbackLifecycle|TestBloodcatPickRegionHarness|TestBloodcatAutoRegionLoopback|TestBloodcatRendezvousLifecycle|TestLoopbackDERPEncodedAddrGuard|TestOriginalFeatureImportsRegistered)$" .
+      - name: Queue lifecycle tests
+        run: go test -mod=readonly -count=1 -timeout=120s -run "^(TestDERPQueue|TestFlowQueue)" ./enginecore
+  wasm-bridge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        with:
+          go-version-file: bridge/cbor/go.mod
+          cache-dependency-path: bridge/cbor/go.sum
+      - name: Compile pinned WebAssembly dependency bridge
+        run: sh bridge/cbor/browserdeps/build.sh /tmp/bloodcat-bridge.wasm

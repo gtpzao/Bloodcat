@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// User-requested key output is returned to caller only, never logged by tests.
+namespace bloodcat
+pub fn capi_generate_key()->Option<std.json.Value> needs {IdentityDependency,CryptoDependency}{
+ let .Some(k)=new_node_private() else{return .None}
+ let .Some(p)=new_preshared_key() else{return .None}
+ let .Some(pubkey)=k.public() else{return .None}
+ let o=std.json.object();o.push("private_key",.Str{value:node_private_text(k)});o.push("public_key",.Str{value:pubkey.text()});o.push("preshared_key",.Str{value:p.marshal_text()});.Some(o.finish())
+}
+pub fn capi_keygen_checks(n:u64)->std.json.Value needs {IdentityDependency,CryptoDependency}{
+ let ok=0i64;let seen:Set<str>=Set.new()
+ for i in 0..n{
+  let .Some(v)=capi_generate_key() else{continue}
+  let pri=w_text(v,"private_key");let pubkey=w_text(v,"public_key");let psk=w_text(v,"preshared_key")
+  let .Some(k)=node_private_parse(pri) else{continue};let .Some(p)=PresharedKey.from_text(psk) else{continue};let .Some(pub)=k.public() else{continue}
+  if !k.is_zero()&&!p.is_zero()&&pub.text()==pubkey&&!seen.contains(pubkey){seen.insert(pubkey);ok+=1}
+ }
+ let o=std.json.object();o.push("checked",w_json_int(n.to_i64()));o.push("valid",w_json_int(ok));o.push("unique",w_json_int(seen.len().to_i64()));o.finish()
+}
+test "C API generated keys use pinned crypto and public keys match private keys"{
+ provide {IdentityDependency,CryptoDependency}{
+  let r=capi_keygen_checks(32);assert w_int(r,"valid")==32&&w_int(r,"unique")==32
+ }
+}

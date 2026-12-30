@@ -1,0 +1,16 @@
+namespace bloodcat
+shareable extern service FinFixtureDependency{
+ fn new(@ptr mut out:[u64],n:u64)->i32="bc_fin_fixture_new";
+ fn check(id:u64)->i32="bc_fin_fixture_check";
+}
+test "Proxy gVisor FIN drain waits for retransmission (synthetic in memory)"{
+ provide {FinFixtureDependency,ProxyShutdownDependency,ConnectionDependency,TimerDependency}{
+  let ids:[u64;2]=[0,0]
+  assert FinFixtureDependency.new(mut ids,2)==0
+  let begin=TimerDependency.now_ns()
+  proxy_close_timeout(ids[0],1000000000i64)
+  let elapsed=TimerDependency.now_ns()-begin
+  assert FinFixtureDependency.check(ids[1])==0
+  assert elapsed>=50000000i64
+ }
+}

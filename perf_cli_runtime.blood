@@ -1,0 +1,99 @@
+// SPDX-License-Identifier: BSD-3-Clause
+namespace bloodcat
+pub struct PerfCLIConfig{pub address:str,pub derp_url:str,pub key:str,pub params:PerfParams,pub timeout:i64,pub via_derp:bool,pub json:bool}
+pub enum PerfCLIParse{Ready{config:PerfCLIConfig},Invalid{error:str},Help}
+pub fn parse_perf_cli(args:Vec<str>)->PerfCLIParse needs {NetParseDependency}{
+ let seen=false;let udp=false;let reverse=false;let both=false;let via=false;let json=false;let key="new";let url="";let timeout=10000000000i64
+ let p=PerfParams{proto:"tcp",direction:"up",duration:10000000000i64,bytes:0,streams:1,length:0,bitrate:0,interval:1000000000i64}
+ let bytes_arg="";let rate_arg="";let pos:Vec<str>=[];let pending=""
+ for a in args{
+  if a=="perf"&&!seen{seen=true;continue}
+  if a=="--help"||a=="-h"{return .Help}
+  if a=="--verbose"{continue}
+  if a=="--json"||a=="--json=true"{json=true;continue};if a=="--json=false"{json=false;continue}
+  if a=="--udp"||a=="--udp=true"{udp=true;continue};if a=="--udp=false"{udp=false;continue};if a=="--reverse"||a=="--reverse=true"{reverse=true;continue};if a=="--reverse=false"{reverse=false;continue};if a=="--bidir"||a=="--bidir=true"{both=true;continue};if a=="--bidir=false"{both=false;continue};if a=="--via-derp"||a=="--via-derp=true"{via=true;continue};if a=="--via-derp=false"{via=false;continue}
+  let name="";let value=""
+  if pending!=""{name=pending;value=a.clone();pending=""}
+  else if a.starts_with("--"){let cut=serve_cut(a,61u8);if cut.2{name=cut.0;value=cut.1}else{if a=="--time"||a=="--bytes"||a=="--parallel"||a=="--length"||a=="--bitrate"||a=="--interval"||a=="--timeout"||a=="--key"||a=="--derpmap-url"{pending=a.clone();continue};return .Invalid{error:"unsupported perf argument $a"}}}
+  else if a.starts_with("-"){return .Invalid{error:"unsupported perf argument $a"}}else{pos.push(a.clone());continue}
+  if name=="--derpmap-url"{url=value.clone()}else if name=="--key"{key=value.clone()}else if name=="--bytes"{bytes_arg=value.clone()}else if name=="--bitrate"{rate_arg=value.clone()}
+  else if name=="--parallel"||name=="--length"{let n=std.num.parse_i64(value)?? -1;if n<0{return .Invalid{error:"invalid $name value"}};if name=="--parallel"{p.streams=n}else{p.length=n}}
+  else if name=="--time"||name=="--interval"||name=="--timeout"{let v=net_parse("duration","",value,"","");if w_text(v,"error")!=""{return .Invalid{error:"invalid $name value"}};let n=w_int(v,"ns");if name=="--time"{p.duration=n}else if name=="--interval"{p.interval=n}else{timeout=n}}
+  else{return .Invalid{error:"unsupported perf argument $a"}}
+ }
+ if pending!=""{return .Invalid{error:"missing flag value"}};if !seen||pos.len()!=1{return .Invalid{error:"perf requires one <tc-addr> argument"}};if reverse&&both{return .Invalid{error:"--reverse and --bidir are exclusive"}}
+ if udp{p.proto="udp";p.bitrate=1000000};if reverse{p.direction="down"};if both{p.direction="both"}
+ if bytes_arg!=""{let n=perf_parse_si(bytes_arg);if n.error!=""||n.value<=0{let q=serve_quote(bytes_arg);return .Invalid{error:"invalid --bytes value $q"}};p.bytes=n.value;p.duration=0}
+ if rate_arg!=""{let n=perf_parse_si(rate_arg);if n.error!=""||n.value<0{let q=serve_quote(rate_arg);return .Invalid{error:"invalid --bitrate value $q"}};p.bitrate=n.value}
+ if p.length==0{p.length=if udp{1232}else{131072}};if p.streams<1{return .Invalid{error:"--parallel must be at least 1"}};if p.bytes==0&&p.duration<=0{return .Invalid{error:"--time must be positive"}}
+ if timeout<=0{return .Invalid{error:"invalid --timeout value"}}
+ .Ready{config:PerfCLIConfig{address:pos.get(0)??"",derp_url:url,key:key,params:p,timeout:timeout,via_derp:via,json:json}}
+}
+pub fn perf_path_value(result:std.json.Value)->std.json.Value{
+ let r=result.get("result")??.Null;let endpoint=w_text(r,"Endpoint");let relay_region=w_text(r,"DERPRegionCode");if relay_region==""{let rid=w_int(r,"DERPRegionID");relay_region="$rid"}
+ let o=std.json.object();o.push("direct",.Bool{value:endpoint!=""});if endpoint!=""{o.push("endpoint",.Str{value:endpoint})}else{o.push("derpRegion",.Str{value:relay_region})}
+ let ns=((r.get("LatencySeconds")??.Null).as_f64()??0.0)*1000000000.0;o.push("rtt",std.json.Value.from_i64(ns.to_i64()));o.finish()
+}
+pub fn perf_report_json(r:PerfReportResult,before:std.json.Value,after:std.json.Value)->str{
+ let o=std.json.object();o.push("path",before.clone());if !after.is_null(){o.push("pathAfter",after.clone())};o.push("params",perf_params_json(r.params))
+ if r.client_sent is .Some(s){o.push("clientSent",perf_stats_json(s))};if r.client_received is .Some(s){o.push("clientReceived",perf_stats_json(s))};if r.server_sent is .Some(s){o.push("serverSent",perf_stats_json(s))};if r.server_received is .Some(s){o.push("serverReceived",perf_stats_json(s))};if r.rtt is .Some(v){o.push("rtt",v.clone())};std.json.encode(o.finish())
+}
+priv fn perf_cli_run(c:NativeClientRuntime,ctx:u64,cfg:PerfCLIConfig)->str needs {std.sys.Stdio,std.sys.Clock,BoundedIO,TimerDependency,ContextStatusDependency,EngineDiscoDependency,EngineDrainDependency,EngineContextDial,NetParseDependency,NativeConnIO,ConnectionDependency,std.tasks.Tasks,std.sys.Threads}{
+  let deadline=TimerDependency.now_ns()+cfg.timeout;let before:std.json.Value=.Null;let timeout_text=perf_duration(cfg.timeout)
+  while true{
+   let start=TimerDependency.now_ns();let remaining=deadline-start;if remaining<=0{break}
+   let probe=BoundedIO.context_timeout(ctx,((remaining+999999)/1000000).to_u64())
+   let result=c.disco_ping_started(probe);let _=BoundedIO.context_close(probe)
+   if result.is_null()||w_text(result,"error")!=""{if !before.is_null(){break};let er=w_text(result,"error");return "perf: $er"}
+   before=perf_path_value(result);if w_bool(before,"direct")||deadline-TimerDependency.now_ns()<500000000{break}
+   let delay=1000000000-(TimerDependency.now_ns()-start);if delay>0{let _=EngineDrainDependency.delay(ctx,(delay/1000000).to_u32())}
+  }
+  if before.is_null(){return "perf: no reply to pings after $timeout_text"}
+  let path=perf_path_text(w_bool(before,"direct"),w_text(before,"endpoint"),w_text(before,"derpRegion"),w_int(before,"rtt"));std.sys.Stdio.write_err_bytes(wire_request("# path: $path\n").view_of())??()
+  if !w_bool(before,"direct"){
+   if !cfg.via_derp{return "perf: no direct path to the server after $timeout_text; refusing to run a throughput test through a DERP relay (--via-derp allows it, for a relay you run yourself)"}
+   let hosts:Vec<str>=[];let raw=c.derp_region()??"";let relay_region=std.json.decode<std.json.Value>(raw)??.Null
+   if (relay_region.get("Nodes")??.Null) is .List{items}{for i in 0..items.len(){hosts.push(w_text(items.get(i),"HostName"))}}
+   if hosts.len()==0{return "perf: relay identity could not be confirmed"}
+   if perf_shared_relay(hosts) is .Some(host){return "perf: refusing to run a throughput test through Tailscale's shared DERP relay $host; --via-derp is only for relays you run yourself"}
+  }
+  if cfg.params.proto=="udp"&&cfg.params.length>1232{let len=cfg.params.length;std.sys.Stdio.write_err_bytes(wire_request("# WARNING: $len-byte datagrams exceed the tunnel MTU's 1232-byte payload and may not arrive\n").view_of())??()}
+  if !cfg.json{let describe=perf_describe(cfg.params);std.sys.Stdio.write_out("$describe\n")??()}
+  let prepared=provide {PerfDialDependency.Native(c)}{perf_client_prepare(ctx,cfg.params,!cfg.json)};let ran=perf_client_execute(move prepared,ctx);if ran.error!=""{if ContextStatusDependency.status(ctx)==1{return "perf: interrupted"};let e=ran.error;return "perf: $e"}
+  let .Some(run)=ran.run else{return "perf: test failed"};if run.error!=""{if ContextStatusDependency.status(ctx)==1{return "perf: interrupted"};let e=run.error;return "perf: $e"}
+  let after_ctx=BoundedIO.context_timeout(ctx,3000);let after_probe=c.disco_ping_started(after_ctx);let _=BoundedIO.context_close(after_ctx)
+  let after:std.json.Value=if after_probe.is_null()||w_text(after_probe,"error")!=""{.Null}else{perf_path_value(after_probe)}
+  let report=perf_runtime_report(cfg.params,run,false)
+  if cfg.json{let print=perf_report_json(report,before,after);std.sys.Stdio.write_out("$print\n")??()}
+  else{for line in perf_result_lines(report){std.sys.Stdio.write_out("$line\n")??()};if !after.is_null()&&w_bool(after,"direct")!=w_bool(before,"direct"){let path=perf_path_text(w_bool(after,"direct"),w_text(after,"endpoint"),w_text(after,"derpRegion"),w_int(after,"rtt"));std.sys.Stdio.write_err_bytes(wire_request("# path changed during the test, now: $path\n").view_of())??()}}
+  ""
+}
+priv fn perf_cli_session(cfg:PerfCLIConfig,key:NodePrivate,cache:DerpCache,ctx:u64)->str needs {std.sys.Stdio,std.sys.Clock,IdentityDependency,CryptoDependency,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,EngineTransportDependency,DERPQueueDependency,BroadcastLatchDependency,CborBridge,HTTPBytesDependency,DerpJSONDependency,BoundedIO,NetcheckDependency,PeerCallbacksDependency,NetworkMapDependency,TimerDependency,ContextStatusDependency,EngineEndpointStatusDependency,DiscoSealDependency,NetParseDependency,std.tasks.Tasks,EngineContextDial,EngineDiscoDependency,EngineDrainDependency,ConnectionDependency,NativeConnIO,std.sys.Threads}{
+ let pool=SocksClientPool.new();let handle=pool.get(cfg.address,key,cfg.derp_url,cache,ctx)
+ let result=match move handle{
+  .Some(r)=>{let e=r.with(|c:NativeClientRuntime|->str{perf_cli_run(c,ctx,cfg)});socks_runtime_release(move r);e},
+  .None=>{"perf: server unavailable"}
+ }
+ SocksClientPool.dispose(move pool);result
+}
+pub fn execute_perf_cli(args:Vec<str>)->str needs {std.sys.Stdio,std.sys.Clock,IdentityDependency,CryptoDependency,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,EngineTransportDependency,DERPQueueDependency,BroadcastLatchDependency,CborBridge,HTTPBytesDependency,DerpJSONDependency,BoundedIO,NetcheckDependency,PeerCallbacksDependency,NetworkMapDependency,TimerDependency,ContextStatusDependency,EngineEndpointStatusDependency,DiscoSealDependency,NetParseDependency,std.tasks.Tasks,EngineContextDial,EngineDiscoDependency,EngineDrainDependency,ConnectionDependency,NativeConnIO,KeyFixtureIO,CLITXTDependency,LocalListenerDependency,std.sys.Threads}{
+ let parsed=parse_perf_cli(args);if parsed is .Invalid{error}{return error.clone()};if parsed is .Help{std.sys.Stdio.write_out("Usage: bloodcat perf [flags] <tc-addr>\n\nMeasure throughput and latency to a server (iperf-like).\n\n  --udp             UDP instead of TCP\n  --reverse         server sends to client\n  --bidir           send in both directions\n  --time DURATION   test duration (10s)\n  --bytes N         bytes per stream (K/M/G suffix)\n  --parallel N      number of streams (1)\n  --length N        bytes per TCP write or UDP datagram\n  --bitrate N       target bits/s per stream (0 = unlimited)\n  --interval D      reporting interval (1s), 0 disables\n  --timeout D       wait for direct path (10s)\n  --via-derp        permit a privately operated relay\n  --json            JSON output\n\nPublic shared relays are always refused for relayed throughput tests.\n")??();return ""}
+ let .Ready{config}=parsed else{return "invalid perf parameters"}
+ if !runtime_map_allowed(config.derp_url){return "isolated DERP map required"}
+ let addr=resolve_cli_address(config.address);if addr is .Invalid{error}{return error.clone()};let .Address{value}=addr else{return "invalid address"};config.address=value.clone()
+ let k=forward_client_key(ForwardConfig{address:config.address.clone(),derp_url:config.derp_url.clone(),key:config.key.clone(),verbose:false,mappings:[],open_browser:false});if k is .Invalid{error}{return error.clone()};let .Ready{key}=k else{return "invalid client key"}
+ let signal=LocalListenerDependency.signal_context();if signal==0{return "isolated network required"};let cache=DerpCache.new();let ctx=BoundedIO.context_timeout(signal,((config.timeout+999999)/1000000).to_u64()+630000);let result=perf_cli_session(config,key,cache,ctx);let _=BoundedIO.context_close(ctx);let _=BoundedIO.context_close(signal);DerpCache.close(move cache);result
+}
+test "Perf CLI flags preserve defaults and byte rate overrides"{
+ provide {NetParseDependency}{
+ let .Ready{config}=parse_perf_cli(["perf","--udp","--bidir","--bytes=16K","--parallel=2","--bitrate=0","--interval=0s","tcFixture"]) else{assert false;return}
+ assert config.params.proto=="udp"&&config.params.direction=="both"&&config.params.bytes==16000&&config.params.streams==2&&config.params.length==1232&&config.params.bitrate==0&&config.params.interval==0
+ let .Ready{config:defaults}=parse_perf_cli(["perf","tcFixture"]) else{assert false;return};assert defaults.params.duration==10000000000&&defaults.params.length==131072&&defaults.params.bitrate==0
+ assert parse_perf_cli(["perf","--reverse","--bidir","tcFixture"]) is .Invalid{..}
+ }
+}
+
+
+
+
+

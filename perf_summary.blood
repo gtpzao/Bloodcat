@@ -1,0 +1,34 @@
+// SPDX-License-Identifier: BSD-3-Clause
+namespace bloodcat
+pub struct PerfReportResult{pub params:PerfParams,pub client_sent:Option<PerfStats>,pub server_received:Option<PerfStats>,pub server_sent:Option<PerfStats>,pub client_received:Option<PerfStats>,pub rtt:Option<std.json.Value>}
+priv fn perf_optional_stats(v:std.json.Value)->Option<PerfStats>{if v.is_null(){.None}else{.Some(perf_stats_from(v))}}
+pub fn perf_report_from(v:std.json.Value)->PerfReportResult{
+ let rtt=v.get("rtt")??.Null;PerfReportResult{params:perf_params_from(v.get("params")??.Null),client_sent:perf_optional_stats(v.get("clientSent")??.Null),server_received:perf_optional_stats(v.get("serverReceived")??.Null),server_sent:perf_optional_stats(v.get("serverSent")??.Null),client_received:perf_optional_stats(v.get("clientReceived")??.Null),rtt:if rtt.is_null(){.None}else{.Some(rtt)}}
+}
+priv fn perf_report_rate(proto:str,sent:Option<PerfStats>,received:Option<PerfStats>)->str needs {NetParseDependency}{
+ let .Some(recv)=received else{return "?"};let rate=perf_fmt_rate(recv.bytes,recv.duration)
+ if proto=="udp"{if sent is .Some(s){if s.datagrams>0{let n=perf_fixed((s.datagrams-recv.datagrams).to_f64()/s.datagrams.to_f64()*100.0,1);return "$rate ($n% lost)"}}};rate
+}
+pub fn perf_report_summary(r:PerfReportResult)->str needs {NetParseDependency}{
+ let proto=if r.params.proto=="udp"{"UDP"}else if r.params.proto=="tcp"{"TCP"}else{r.params.proto.clone()}
+ if r.params.direction=="up"{let a=perf_report_rate(r.params.proto,r.client_sent,r.server_received);return "$proto client -> server $a"}
+ if r.params.direction=="down"{let b=perf_report_rate(r.params.proto,r.server_sent,r.client_received);return "$proto server -> client $b"}
+ let a=perf_report_rate(r.params.proto,r.client_sent,r.server_received);let b=perf_report_rate(r.params.proto,r.server_sent,r.client_received);"$proto client -> server $a, server -> client $b"
+}
+priv fn perf_report_pair(mut lines:Vec<str>,indent:str,proto:str,sent:Option<PerfStats>,received:Option<PerfStats>) needs {NetParseDependency}{
+ let .Some(s)=sent else{return};let .Some(r)=received else{return}
+ let sb=perf_format_pad(perf_fmt_bytes(s.bytes),9);let sd=perf_format_pad(perf_fixed(s.duration.to_f64()/1000000000.0,1),6);let sr=perf_format_pad(perf_fmt_rate(s.bytes,s.duration),13)
+ let rb=perf_format_pad(perf_fmt_bytes(r.bytes),9);let rd=perf_format_pad(perf_fixed(r.duration.to_f64()/1000000000.0,1),6);let rr=perf_format_pad(perf_fmt_rate(r.bytes,r.duration),13)
+ let a="${indent}sent      $sb in ${sd}s $sr";let b="${indent}received  $rb in ${rd}s $rr"
+ if proto=="udp"{let sn=s.datagrams;let rn=r.datagrams;let loss=sn-rn;let p=if sn>0{loss.to_f64()/sn.to_f64()*100.0}else{0.0};let pct=perf_fixed(p,1);let re=r.reordered;let jit=perf_fmt_rtt(r.jitter);a="${a}  $sn datagrams";b="${b}  $rn datagrams, $loss lost ($pct%), $re reordered, jitter $jit"}
+ lines.push(a);lines.push(b)
+}
+pub fn perf_result_lines(r:PerfReportResult)->Vec<str> needs {NetParseDependency}{
+ let lines:Vec<str>=[];let proto=r.params.proto.clone()
+ if r.params.direction=="both"{lines.push("client -> server:");perf_report_pair(mut lines,"  ",proto,r.client_sent,r.server_received);lines.push("server -> client:");perf_report_pair(mut lines,"  ",proto,r.server_sent,r.client_received)}
+ else{perf_report_pair(mut lines,"",proto,r.client_sent,r.server_received);perf_report_pair(mut lines,"",proto,r.server_sent,r.client_received)}
+ if r.rtt is .Some(t){let min=perf_fmt_rtt(w_int(t,"min"));let avg=perf_fmt_rtt(w_int(t,"avg"));let max=perf_fmt_rtt(w_int(t,"max"));let n=w_int(t,"count");lines.push("rtt under load  min $min  avg $avg  max $max  ($n samples)")};lines
+}
+pub fn perf_summary_case(v:std.json.Value)->str needs {NetParseDependency}{
+ let r=perf_report_from(v);let lines=perf_result_lines(r);let o=std.json.object();o.push("summary",.Str{value:perf_report_summary(r)});o.push("lines",if lines.len()==0{.Null}else{std.json.decode<std.json.Value>(std.json.encode(lines))??.Null});std.json.encode(o.finish())
+}

@@ -1,0 +1,51 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Isolated backend startup: filter before transport, then original map and
+// reconfigure sequence. No client is accepted in this fixture.
+namespace bloodcat
+extern service EngineTransportDependency{
+ fn filter_set(h:u64,@ptr input:[u8],n:u64)->i32="bc_engine_filter_set";
+ fn transport(h:u64,@ptr raw:[u8],n:u64,@ptr derp:[u8],m:u64)->i32="bc_engine_transport";
+ fn reconfig(h:u64,@ptr raw:[u8],n:u64)->i32="bc_engine_reconfig";
+}
+pub fn ula_text(k:NodePublic)->str{
+ let a=tc_addr_for_key(k);let s=""
+ for i in 0..8{if i>0{s="$s:"};let v=(a.get(i*2)??0).to_u64()*256+(a.get(i*2+1)??0).to_u64();std.text.push_hex_u64(mut s,v,1)}
+ "$s/128"
+}
+pub fn isolated_backend_start(h:u64,node:NodePrivate,derp_json:str,region_id:i64,psk:PresharedKey,hybrid:bool,queue:u64)->str needs {IdentityDependency,EngineConfigDependency,EngineLifecycleDependency,NetworkMapDependency,EngineTransportDependency,PeerCallbacksDependency,DERPQueueDependency,FlowQueueDependency}{ isolated_backend_start_with_flow(h,node,derp_json,region_id,psk,hybrid,queue,0,[],[]) }
+pub fn isolated_backend_start_with_flow(h:u64,node:NodePrivate,derp_json:str,region_id:i64,psk:PresharedKey,hybrid:bool,queue:u64,flow:u64,tcp:Vec<u16>,udp:Vec<u16>)->str needs {IdentityDependency,EngineConfigDependency,EngineLifecycleDependency,NetworkMapDependency,EngineTransportDependency,PeerCallbacksDependency,DERPQueueDependency,FlowQueueDependency}{
+ if !prepare_engine_config(h,node,true){return "configure"}
+ if queue!=0&&DERPQueueDependency.bind(h,queue)!=0{return "derp queue"}
+ if EngineLifecycleDependency.step(h,1,1)!=0{return "engine"}
+ if EngineLifecycleDependency.step(h,2,5000000000)!=0{return "netstack"}
+ if EngineLifecycleDependency.step(h,3,3)!=0{return "configure netstack"}
+ if flow!=0&&FlowQueueDependency.bind(h,flow)!=0{return "flow queue"}
+ if EngineLifecycleDependency.step(h,4,0)!=0{return "tun"}
+ let .Some(k)=node.public() else{return "public key"}
+ let .Some(d)=disco_public_for_node(node) else{return "disco public"}
+ let cfg=ServerFilterConfig {addr_prefix:ula_text(k),tcp_ports:.Some([]),udp_ports:.Some([]),tcp_listeners:tcp.clone(),udp_listeners:udp.clone(),on_udp:false,tcp_forward:false,udp_forward:false}
+ let raw=wire_request(filter_plan_json(server_filter_plan(cfg),""))
+ if EngineTransportDependency.filter_set(h,raw.view_of(),raw.len())!=0{return "filter"}
+ if EngineLifecycleDependency.step(h,5,0)!=0{return "start netstack"}
+ if !isolated_transport_private(h,node,wire_request(derp_json)){return "transport"}
+ let plan=backend_start_plan(k,d,.None,d,region_id)
+ if !peer_callbacks_publish(h,plan.map,psk,hybrid,.None,true){return "map callbacks"}
+ let o=std.json.object();o.push("WG",prefixes_json(plan.wg_addresses));o.push("Router",prefixes_json(plan.router_local))
+ let conf=wire_request(std.json.encode(o.finish()))
+ if EngineTransportDependency.reconfig(h,conf.view_of(),conf.len())!=0{return "reconfig"}
+ ""
+}
+pub fn isolated_backend_case(v:std.json.Value)->str needs {IdentityDependency,EngineConfigDependency,EngineLifecycleDependency,NetworkMapDependency,EngineTransportDependency,SystemDependency,PeerCallbacksDependency,DERPQueueDependency,FlowQueueDependency}{
+ let .Some(node)=NodePrivate.from_raw32(disco_json_bytes(v.get("key")??.Null)) else{return "null"}
+ let .Ready {handle}=system_prepare_static() else{return "null"}
+ let result=isolated_backend_start(handle,node,std.json.encode(v.get("derp")??.Null),w_int(v,"region"),PresharedKey.from_binary(disco_json_bytes(v.get("psk")??.Null))??PresharedKey.zero(),w_bool(v,"hybrid"),0)
+ isolated_engine_close(handle)
+ let o=std.json.object();o.push("error",.Str {value:result.clone()});o.push("closed",.Bool {value:SystemDependency.step(handle,10)== -1})
+ std.json.encode(o.finish())
+}
+
+
+
+
+
+

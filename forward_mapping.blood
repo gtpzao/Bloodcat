@@ -1,0 +1,30 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Tailcat forward.go parsing, preserving Go errors and literal IPv6 formatting.
+namespace bloodcat
+pub struct ForwardMapping{pub listen_addr:str,pub port:u16,pub target:str}
+pub enum ForwardMappingResult{Ready{mapping:ForwardMapping},Invalid{error:str}}
+priv fn forward_port(s:str)->Option<u16>{
+ let b=wire_request(s);if b.len()==0{return .None}
+ let n=0u64;for c in b{if c<48u8||c>57u8{return .None};n=n*10+(c-48u8).to_u64();if n>65535{return .None}}
+ if n==0{.None}else{.Some(n.to_u16())}
+}
+priv fn forward_quote(s:str)->str needs {NetParseDependency}{w_text(net_parse("quote","",s,"",""),"quote")}
+pub fn forward_join_host_port(host:str,port:u16)->str{if host.contains(":"){"[$host]:$port"}else{"$host:$port"}}
+pub fn ForwardMapping.remote_target(s:ForwardMapping)->str{if s.target!=""{s.target.clone()}else{let port=s.port;"localhost:$port"}}
+pub fn parse_forward_mapping(bind:str,spec:str)->ForwardMappingResult needs {NetParseDependency}{
+ let raw=wire_request(spec);let cut=raw.len();for i in 0..raw.len(){if (raw.get(i)??0)==58u8{cut=i;break}}
+ let has_colon=cut<raw.len();let local=spec[0..cut].clone();let target=if has_colon{spec[cut+1..spec.len()].clone()}else{local.clone()}
+ let local_port=if has_colon&&local=="0"{0u16}else if forward_port(local) is .Some(p){p}else{let q=forward_quote(local);return .Invalid{error:"local port: invalid port $q"}}
+ let addr=forward_join_host_port(bind,local_port)
+ if forward_port(target) is .Some(p){return .Ready{mapping:ForwardMapping{listen_addr:addr,port:p,target:""}}}
+ if !has_colon{let q=forward_quote(target);return .Invalid{error:"remote port: invalid port $q"}}
+ let v=net_parse("flow","",target,"","");if !w_bool(v,"valid"){let q=forward_quote(target);return .Invalid{error:"remote target $q is not a port or address:port"}}
+ .Ready{mapping:ForwardMapping{listen_addr:addr,port:0,target:w_text(v,"destination")}}
+}
+test "Original forward mappings and browser usage parse"{
+ provide {NetParseDependency}{
+  let cases=[("8080","127.0.0.1:8080",8080u16,""),("18080:8080","127.0.0.1:18080",8080u16,""),("1:65535","127.0.0.1:1",65535u16,""),("0:8080","127.0.0.1:0",8080u16,""),("13306:192.168.1.10:3306","127.0.0.1:13306",0u16,"192.168.1.10:3306"),("13306:[2001:db8::10]:3306","127.0.0.1:13306",0u16,"[2001:db8::10]:3306")]
+  for x in cases{if parse_forward_mapping("127.0.0.1",x.0) is .Ready{mapping}{assert mapping.listen_addr==x.1;assert mapping.port==x.2;assert mapping.target==x.3}else{assert false}}
+  for x in ["0","8080:0","8080:bad","8080:192.168.1.10:bad"]{assert parse_forward_mapping("127.0.0.1",x) is .Invalid{..}}
+ }
+}

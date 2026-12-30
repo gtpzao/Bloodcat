@@ -1,0 +1,51 @@
+// Generic native connection IO results distinguish count from error,
+// including zero-byte success. IdlePacketControl only touches on nil error.
+namespace bloodcat
+shareable extern service NativeConnIO{
+ fn io(h:u64,write:i32,@ptr mut buf:[u8],n:u64,@ptr mut status:[i32])->i64="bc_conn_io";
+ fn readiness(h:u64)->i32="bc_conn_readiness";
+ fn halfclose(h:u64)->i32="bc_conn_halfclose";
+ fn deadline(h:u64,mode:i32,ns:i64)->i32="bc_conn_deadline";
+ fn address(h:u64,remote:i32,@ptr mut out:[u8],cap:u64)->i64="bc_conn_address";
+ fn read_from(h:u64,@ptr mut buf:[u8],n:u64,@ptr mut status:[i32],@ptr mut addr:[u8],cap:u64,@ptr mut addr_len:[u64])->i64="bc_conn_readfrom";
+ fn write_to_peer(h:u64,@ptr buf:[u8],n:u64,@ptr mut status:[i32],@ptr expected:[u8],m:u64)->i64="bc_conn_writeto_peer";
+}
+pub struct NativeIOResult {pub count:i64,pub status:i32}
+pub struct NativePacketResult {pub io:NativeIOResult,pub network:str,pub address:str}
+pub fn native_conn_read(h:u64,mut buf:Vec<u8>)->NativeIOResult needs {NativeConnIO}{
+ let status:[i32;1]=[4];let cap=buf.len()
+ let n=NativeConnIO.io(h,0,mut buf.view_of_mut(),cap,mut status)
+ NativeIOResult {count:n,status:status[0]}
+}
+pub fn native_conn_write(h:u64,buf:Vec<u8>)->NativeIOResult needs {NativeConnIO}{
+ let bytes=buf.clone();let cap=bytes.len();let status:[i32;1]=[4]
+ let n=NativeConnIO.io(h,1,mut bytes.view_of_mut(),cap,mut status)
+ NativeIOResult {count:n,status:status[0]}
+}
+pub fn native_packet_read_from(h:u64,mut buf:Vec<u8>)->NativePacketResult needs {NativeConnIO}{
+ let addr:Vec<u8>=Vec.filled(512,0u8);let cap=buf.len();let status:[i32;1]=[4];let len:[u64;1]=[0]
+ let n=NativeConnIO.read_from(h,mut buf.view_of_mut(),cap,mut status,mut addr.view_of_mut(),512,mut len)
+ let raw:Vec<u8>=[];for i in 0..len[0]{raw.push(addr.get(i)??0)}
+ let v=std.json.decode<std.json.Value>(std.text.from_utf8(raw)??"null")??.Null
+ NativePacketResult {io:NativeIOResult {count:n,status:status[0]},network:w_text(v,"network"),address:w_text(v,"address")}
+}
+pub fn native_packet_write_to_peer(h:u64,buf:Vec<u8>,address:str)->NativeIOResult needs {NativeConnIO}{
+ let expected=wire_request(address);let status:[i32;1]=[4]
+ let n=NativeConnIO.write_to_peer(h,buf.view_of(),buf.len(),mut status,expected.view_of(),expected.len())
+ NativeIOResult {count:n,status:status[0]}
+}
+
+
+// Append to native_conn_io.blood after adding address() FFI in NativeConnIO.
+pub struct NativeConnAddress {pub kind:str,pub network:str,pub text:str}
+pub fn native_conn_address(h:u64,remote:bool)->Option<NativeConnAddress> needs {NativeConnIO}{
+ let out:Vec<u8>=Vec.filled(512,0u8);let n=NativeConnIO.address(h,if remote{1}else{0},mut out.view_of_mut(),512)
+ if n<=0{return .None}
+ let raw:Vec<u8>=[];for i in 0..n.to_u64(){raw.push(out.get(i)??0)}
+ let v=std.json.decode<std.json.Value>(std.text.from_utf8(raw)??"null")??.Null
+ .Some(NativeConnAddress {kind:w_text(v,"kind"),network:w_text(v,"network"),text:w_text(v,"address")})
+}
+pub fn server_peer_key_for_conn(r:PeerRegistry,h:u64)->Option<NodePublic> needs {NativeConnIO,NetParseDependency}{
+ let .Some(remote)=native_conn_address(h,true) else{return .None}
+ server_peer_key(r,remote.kind,remote.text)
+}

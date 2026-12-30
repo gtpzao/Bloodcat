@@ -1,0 +1,67 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Platform cache root: match Go os.UserCacheDir for supported targets.
+// Pure selector permits testing other platform branches without touching host env.
+namespace bloodcat
+pub enum CacheRoot {Ok {path:str},Invalid {error:str}}
+pub fn user_cache_root_for(target:str,local_app_data:str,home:str,xdg_cache_home:str,plan9_home:str)->CacheRoot{
+ if target=="windows"{
+  if local_app_data==""{return .Invalid {error:"%LocalAppData% is not defined"}}
+  return .Ok {path:local_app_data.clone()}
+ }
+ if target=="darwin"||target=="ios"{
+  if home==""{return .Invalid {error:"$$HOME is not defined"}}
+  return .Ok {path:"$home/Library/Caches"}
+ }
+ if target=="plan9"{
+  if plan9_home==""{return .Invalid {error:"$$home is not defined"}}
+  return .Ok {path:"$plan9_home/lib/cache"}
+ }
+ if xdg_cache_home!=""{
+  if !xdg_cache_home.starts_with("/"){return .Invalid {error:"path in $$XDG_CACHE_HOME is relative"}}
+  return .Ok {path:xdg_cache_home.clone()}
+ }
+ if home==""{return .Invalid {error:"neither $$XDG_CACHE_HOME nor $$HOME are defined"}}
+ .Ok {path:"$home/.cache"}
+}
+pub fn user_cache_root()->CacheRoot needs {std.sys.Env}{
+ let target=if std.os.target() is .Windows{"windows"}else if std.os.target() is .MacOs{"darwin"}else{"unix"}
+ if target=="windows"{user_cache_root_for(target,std.os.env("LocalAppData")??"","","","")}
+ else{user_cache_root_for(target,"",std.os.env("HOME")??"",std.os.env("XDG_CACHE_HOME")??"","")}
+}
+pub fn user_cache_root_json()->str needs {std.sys.Env}{
+ let o=std.json.object()
+ match user_cache_root(){
+  .Ok {path}=>{o.push("path",.Str {value:path.clone()})},
+  .Invalid {error}=>{o.push("error",.Str {value:error.clone()})}
+ }
+ std.json.encode(o.finish())
+}
+pub layer DerpStore.UserCache:DerpStore needs {std.sys.Env,std.sys.Fs,std.sys.Clock,HTTPBytesDependency}{
+ fn get(url:str)->Option<DerpCacheEntry>{
+  if user_cache_root() is .Ok {path}{derp_disk_get(path,url)}else{.None}
+ }
+ fn put(url:str,data:Vec<u8>,etag:str,stored_at:i64)->Option<str>{
+  match user_cache_root(){
+   .Ok {path}=>derp_disk_put(path,url,data,etag),
+   .Invalid {error}=>.Some(error.clone())
+  }
+ }
+}
+
+
+pub fn derp_runtime_disk_request(op:str,url:str,data:Vec<u8>,etag:str)->std.json.Value needs {HTTPBytesDependency}{
+ let escaped="";std.enc.push_percent(mut escaped,url,.Component);escaped=std.text.replace(escaped,"%20","+")
+ let text="";std.enc.push_base64(mut text,data.view_of(),data.len(),.Standard)
+ let q=std.json.object();q.push("Op",.Str{value:op.clone()});q.push("Stem",.Str{value:"derpmap-$escaped"});q.push("Data",.Str{value:text});q.push("ETag",.Str{value:etag.clone()})
+ let req=wire_request(std.json.encode(q.finish()));let cap=16777216u64;let out:Vec<u8>=Vec.filled(cap,0u8);let n=HTTPBytesDependency.cache_io(req.view_of(),req.len(),mut out.view_of_mut(),cap)
+ if n<0||n>cap.to_i64(){return .Null};std.json.decode<std.json.Value>(std.text.from_utf8(out.slice(0,n.to_u64()))??"")??.Null
+}
+pub layer DerpStore.Runtime(cache:DerpCache):DerpStore needs {HTTPBytesDependency}{
+ fn get(url:str)->Option<DerpCacheEntry>{
+  if !BLOODCAT_RELEASE_MODE{return cache.get(url)}
+  let v=derp_runtime_disk_request("read",url,[],"");if !w_bool(v,"ok"){return .None};let raw=wire_request(w_text(v,"data"));let bytes=std.enc.base64_decode_vec(raw.view_of(),.Standard)??[];let tag=ssh_trim_space(w_text(v,"etag"));let stored=HTTPBytesDependency.now_ns().saturating_sub(w_int(v,"age_ns"));.Some(DerpCacheEntry{data:move bytes,etag:tag,stored_at:stored})
+ }
+ fn put(url:str,data:Vec<u8>,etag:str,stored_at:i64)->Option<str>{
+  if !BLOODCAT_RELEASE_MODE{cache.put_at(url,data,etag,stored_at);return .None};let v=derp_runtime_disk_request("write",url,data,etag);if w_bool(v,"ok"){.None}else{.Some(w_text(v,"error"))}
+ }
+}

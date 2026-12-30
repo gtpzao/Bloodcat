@@ -1,0 +1,68 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Serve grammar and port mappings, no sockets opened here.
+namespace bloodcat
+pub struct ServeMapping{pub port:u16,pub target:str}
+pub struct ServePortPlan{pub empty:bool,pub ports:Vec<u16>,pub services:Vec<str>,pub mappings:Vec<ServeMapping>,pub catch_all:str}
+pub enum ServePortResult{Ready{plan:ServePortPlan},Invalid{error:str}}
+pub enum ServeTargetResult{Ready{mapping:ServeMapping},Invalid{error:str}}
+pub enum ServeSocketTarget{Socket{target:str},NotSocket,Invalid{error:str}}
+priv fn serve_quote(s:str)->str needs {NetParseDependency}{w_text(net_parse("quote","",s,"",""),"quote")}
+priv fn serve_digits(s:str)->bool{if s.len()==0{return false};for i in 0..s.len(){let c=s.byte(i);if c<48||c>57{return false}};true}
+priv fn serve_number(s:str)->Option<u16>{if !serve_digits(s){return .None};let n=0u64;for i in 0..s.len(){n=n*10+(s.byte(i)-48u8).to_u64();if n>65535{return .None}};.Some(n.to_u16())}
+priv fn serve_cut(s:str,c:u8)->(str,str,bool){for i in 0..s.len(){if s.byte(i)==c{return(s[0..i].clone(),s[i+1..s.len()].clone(),true)}};(s.clone(),"",false)}
+pub fn serve_is_socket(t:str)->bool{t.starts_with("unix:")}
+pub fn serve_socket_path(t:str)->str{if serve_is_socket(t){t[5..t.len()].clone()}else{t.clone()}}
+pub fn parse_serve_socket(s:str)->ServeSocketTarget needs {NetParseDependency}{
+ if !s.starts_with("/")&&!serve_is_socket(s){return .NotSocket}
+ let path=serve_socket_path(s);if path==""{let q=serve_quote(s);return .Invalid{error:"$q has no Unix socket path"}};.Socket{target:"unix:$path"}
+}
+priv fn serve_join(host:str,port:str)->str{if host.contains(":"){"[$host]:$port"}else{"$host:$port"}}
+pub fn parse_serve_target(p:str,t:str)->ServeTargetResult needs {NetParseDependency}{
+ let mapping=serve_quote("$p:$t");let pn=serve_number(p)??0u16
+ if pn==0{let q=serve_quote(p);return .Invalid{error:"$q is not a valid port in mapping $mapping"}}
+ let sock=parse_serve_socket(t);if sock is .Socket{target}{return .Ready{mapping:ServeMapping{port:pn,target:target.clone()}}};if sock is .Invalid{error}{return .Invalid{error:error.clone()}}
+ if serve_digits(t){if (serve_number(t)??0u16)==0{let q=serve_quote(t);return .Invalid{error:"$q is not a valid port in mapping $mapping"}};return .Ready{mapping:ServeMapping{port:pn,target:"localhost:$t"}}}
+ let split=net_parse("split_raw","tcp",t,"","");let host=w_text(split,"host");let port=w_text(split,"port_text")
+ if host==""||w_text(split,"error")!=""{let q=serve_quote(t);return .Invalid{error:"target $q in mapping $mapping is not a port or host:port"}}
+ if (serve_number(port)??0u16)==0{let q=serve_quote(port);return .Invalid{error:"$q is not a valid port in mapping $mapping"}}
+ .Ready{mapping:ServeMapping{port:pn,target:serve_join(host,port)}}
+}
+priv fn serve_add_service(mut s:Vec<str>,v:str){if !s.contains(v){s.push(v.clone())}}
+pub fn parse_serve_ports(spec:str,ssh_enabled:bool)->ServePortResult needs {NetParseDependency}{
+ if spec==""{return .Ready{plan:ServePortPlan{empty:true,ports:[],services:[],mappings:[],catch_all:""}}}
+ let bits:Vec<u8>=Vec.filled(65536,0u8);let services:Vec<str>=[];let mappings:Vec<ServeMapping>=[];let catch_all=""
+ for item in std.text.split(ssh_trim_space(spec),","){
+  let r=ssh_trim_space(item)
+  if r=="all"{for i in 1..65536{bits[i]=1u8};continue}
+  if r=="ssh"||r=="no-auth-ssh"||r=="files"{if !ssh_enabled{return .Invalid{error:"SSH support not included in binary per build tags"}};serve_add_service(mut services,r);continue}
+  if r=="exit-node"||r=="exec"||r=="perf"{serve_add_service(mut services,r);continue}
+  let sock=parse_serve_socket(r);if sock is .Invalid{error}{return .Invalid{error:error.clone()}}
+  if sock is .Socket{target}{if catch_all!=""{let a=serve_socket_path(catch_all);let b=serve_socket_path(target);return .Invalid{error:"more than one Unix socket ($a and $b) to serve all other ports; give each one a port, as in \"8022:$r\""}};catch_all=target.clone();continue}
+  let (p,t,colon)=serve_cut(r,58u8)
+  if colon{
+   let v=parse_serve_target(p,t);if v is .Invalid{error}{return .Invalid{error:error.clone()}}
+   if v is .Ready{mapping}{let port=mapping.port;let old="";for x in mappings{if x.port==port{old=x.target.clone();break}};if old!=""&&old!=mapping.target{let dest=mapping.target.clone();return .Invalid{error:"port $port is mapped to both $old and $dest"}};if old==""{mappings.push(ServeMapping{port:port,target:mapping.target.clone()})};bits[port.to_u64()]=1u8};continue
+  }
+  let (a,b,range)=serve_cut(r,45u8)
+  if !serve_digits(a)||(range&&!serve_digits(b)){let q=serve_quote(r);return .Invalid{error:"$q is not a port, port range, port mapping, Unix socket path (starting with \"/\" or \"unix:\"), or service name (all, ssh, no-auth-ssh, files, exec, exit-node, perf)"}}
+  let n=serve_number(a);if n is .None{let q=serve_quote(a);return .Invalid{error:"$q is not a valid port"}};let lo=n??0u16;let hi=lo
+  if range{let n=serve_number(b);if n is .None{let q=serve_quote(b);return .Invalid{error:"$q is not a valid port number"}};hi=n??0u16}
+  if hi<lo{let tmp=lo;lo=hi;hi=tmp};if lo==0{let q=serve_quote(r);return .Invalid{error:"$q includes port 0, which is not a valid port"}}
+  for i in lo.to_u64()..hi.to_u64()+1{bits[i]=1u8}
+ }
+ let ports:Vec<u16>=[];for i in 1..65536{if bits[i]==1u8{ports.push(i.to_u16())}}
+ if catch_all!=""{for svc in ["exec","exit-node"]{if services.contains(svc){return .Invalid{error:"a Unix socket for all other ports can't be combined with the $svc service, which also accepts all ports"}}};if ports.len()==65535{return .Invalid{error:"a Unix socket for all other ports can't be combined with \"all\", which serves every port"}}}
+ .Ready{plan:ServePortPlan{empty:false,ports:ports,services:services,mappings:mappings,catch_all:catch_all}}
+}
+pub fn serve_port_ranges(sorted:Vec<u16>)->Vec<PortRange>{
+ let out:Vec<PortRange>=[];let first=0u16;let last=0u16;let active=false
+ for p in sorted{if active&&last!=65535&&last+1u16==p{last=p;continue};if active{out.push(PortRange{first:first,last:last})};first=p;last=p;active=true};if active{out.push(PortRange{first:first,last:last})};out
+}
+pub fn serve_ports_case(v:std.json.Value)->str needs {NetParseDependency}{
+ let o=std.json.object();let spec=w_text(v,"spec");let enabled=w_bool(v,"ssh_enabled");let p=parse_serve_ports(spec,enabled)
+ if p is .Invalid{error}{o.push("error",.Str{value:error.clone()});return std.json.encode(o.finish())}
+ let .Ready{plan}=p else{return "{}"}
+ o.push("empty",.Bool{value:plan.empty});o.push("ports_count",w_json_int(plan.ports.len().to_i64()));o.push("catch_all",.Str{value:plan.catch_all.clone()})
+ let rs:Vec<str>=[];for r in serve_port_ranges(plan.ports){let a=r.first;let b=r.last;rs.push("[$a,$b]")};o.push("ranges",std.json.decode<std.json.Value>("[${std.text.join(rs,",")}]")??.Null)
+ let svc=std.json.object();for s in plan.services{svc.push(s.clone(),.Bool{value:true})};o.push("services",svc.finish());let t=std.json.object();for m in plan.mappings{let port=m.port;t.push("$port",.Str{value:m.target.clone()})};o.push("targets",t.finish());std.json.encode(o.finish())
+}

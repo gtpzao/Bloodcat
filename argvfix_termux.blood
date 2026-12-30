@@ -1,0 +1,48 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Exact Termux argument repair; platform selection and filesystem provided.
+namespace bloodcat
+shareable extern service ArgvContextDependency{
+ fn context(@ptr mut out:[u8],cap:u64)->i64="bc_process_argv_context";
+ fn regular(@ptr path:[u8],n:u64)->i32="bc_path_regular";
+}
+priv fn unix_base(path:str)->str{
+ let bytes=wire_request(path);let end=bytes.len()
+ while end>0&&(bytes.get(end-1)??0)==47u8{end=end-1}
+ if end==0{return if path==""{"."}else{"/"}}
+ let start=end
+ while start>0&&(bytes.get(start-1)??0)!=47u8{start=start-1}
+ path[start..end].clone()
+}
+pub fn termux_under(env:bool,exe:str)->bool{env||exe.starts_with("/data/data/com.termux/files/")}
+pub fn termux_argv_fix(argv0:str,args:Vec<str>,under:bool,regular:bool)->Vec<str>{
+ if !under||args.len()==0{return args.clone()}
+ let first=args.get(0)??""
+ if !first.starts_with("/")||unix_base(first)!=unix_base(argv0)||!regular{return args.clone()}
+ let result:Vec<str>=[];for i in 1..args.len(){result.push((args.get(i)??"").clone())};result
+}
+pub fn adjust_platform_argv(argv0:str,args:Vec<str>)->Vec<str> needs {ArgvContextDependency}{
+ let out:Vec<u8>=Vec.filled(8192,0u8);let n=ArgvContextDependency.context(mut out.view_of_mut(),8192)
+ if n<=0{return args.clone()}
+ let raw:Vec<u8>=[];for i in 0..n.to_u64(){raw.push(out.get(i)??0)}
+ let v=std.json.decode<std.json.Value>(std.text.from_utf8(raw)??"null")??.Null
+ if !w_bool(v,"android")||!termux_under(w_bool(v,"termux_env"),w_text(v,"executable"))||args.len()==0{return args.clone()}
+ let first=args.get(0)??""
+ if !first.starts_with("/")||unix_base(first)!=unix_base(argv0){return args.clone()}
+ let path=wire_request(first);termux_argv_fix(argv0,args,true,ArgvContextDependency.regular(path.view_of(),path.len())==1)
+}
+pub fn termux_argv_case(v:std.json.Value)->str needs {ArgvContextDependency}{
+ let args:Vec<str>=[];if (v.get("args")??.Null) is .List{items}{for i in 0..items.len(){args.push((items.get(i).as_str()??"").clone())}}
+ let first=args.get(0)??"";let raw=wire_request(first)
+ let fixed=termux_argv_fix(w_text(v,"argv0"),args,termux_under(w_bool(v,"env"),w_text(v,"exe")),ArgvContextDependency.regular(raw.view_of(),raw.len())==1)
+ std.json.encode(fixed)
+}
+test "Termux argv repair preserves unrelated and nonregular paths"{
+ provide {ArgvContextDependency}{
+  assert termux_under(true,"")&&termux_under(false,"/data/data/com.termux/files/usr/bin/tailcat")&&!termux_under(false,"/usr/bin/tailcat")
+  assert termux_argv_fix("/usr/bin/tailcat",["/tmp/tailcat","ping"],true,true)==["ping"]
+  assert termux_argv_fix("/usr/bin/tailcat",["/tmp/other","ping"],true,true)==["/tmp/other","ping"]
+  assert termux_argv_fix("/usr/bin/tailcat",["/tmp/tailcat","ping"],false,true)==["/tmp/tailcat","ping"]
+  assert termux_argv_fix("/usr/bin/tailcat",["/tmp/tailcat","ping"],true,false)==["/tmp/tailcat","ping"]
+  let raw=wire_request("");assert ArgvContextDependency.regular(raw.view_of(),raw.len())==0
+ }
+}

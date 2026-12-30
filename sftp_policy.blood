@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// SFTP policy only. The eventual filesystem adapter must always use os.Root.
+namespace bloodcat
+pub enum SFTPPolicyStatus{Allowed,Denied,NotFound,Unsupported,BadMessage}
+pub struct SFTPOpenFlags{pub read:bool,pub write:bool,pub append:bool,pub create:bool,pub truncate:bool,pub exclusive:bool}
+pub enum SFTPOpenPlan{Allowed{path:str,flags:SFTPOpenFlags,unique:bool,unique_if_exists:bool,record_owner:bool},Denied}
+pub struct SFTPCommandPlan{pub status:SFTPPolicyStatus,pub path:str,pub target:str,pub record_owner:bool}
+pub fn sftp_relative(request:str)->str{
+ let absolute=request.starts_with("/");let parts:Vec<str>=[];for a in std.text.split(request,"/"){if a==""||a=="."{continue};if a==".."{if parts.len()>0&&(parts.get(parts.len()-1)??"")!=".."{let _=parts.pop()??"";continue};if absolute{continue}};parts.push(a.clone())};if parts.len()==0{"."}else{std.text.join(parts,"/")}
+}
+pub fn sftp_write_only(mode:FileServeMode)->bool{mode.value==2||mode.value==3}
+pub fn sftp_read_policy(mode:FileServeMode)->SFTPPolicyStatus{if sftp_write_only(mode){.Denied}else{.Allowed}}
+pub fn sftp_open_policy(mode:FileServeMode,path:str,f:SFTPOpenFlags)->SFTPOpenPlan{
+ let p=sftp_relative(path);if mode.value==0{return .Denied};if sftp_write_only(mode){if f.read||!f.write||!f.create{return .Denied};if mode.value==2&&(p=="."||p.contains("/")){return .Denied};return .Allowed{path:p,flags:SFTPOpenFlags{read:false,write:true,append:false,create:true,truncate:false,exclusive:true},unique:mode.value==2,unique_if_exists:mode.value==3,record_owner:true}};.Allowed{path:p,flags:SFTPOpenFlags{read:f.read&&f.write,write:true,append:f.append,create:f.create,truncate:f.truncate,exclusive:f.exclusive},unique:false,unique_if_exists:false,record_owner:false}
+}
+pub fn sftp_unique_path(requested:str,timestamp:str,random_hex:str)->str{
+ let p=sftp_relative(requested);let i=p.len();while i>0&&p.byte(i-1)!=47u8{i-=1};let dir=p[0..i].clone();let base=p[i..p.len()].clone();let dot=base.len();while dot>0&&base.byte(dot-1)!=46u8{dot-=1};let split=if dot==0{base.len()}else{dot-1};let stem=base[0..split].clone();let ext=base[split..base.len()].clone();"$dir$stem.$timestamp.$random_hex$ext"
+}
+pub struct SFTPOwnership{priv inner:std.sync.Mutex<Map<str,str>>}
+pub fn SFTPOwnership.new()->SFTPOwnership{let m:Map<str,str>=Map.new();SFTPOwnership{inner:std.sync.Mutex.new(move m)}}
+pub fn SFTPOwnership.mark(s:SFTPOwnership,requested:str,actual:str){s.inner.with(|mut m:Map<str,str>|{m.insert(requested.clone(),actual.clone());()})}
+pub fn SFTPOwnership.path(s:SFTPOwnership,requested:str)->Option<str>{s.inner.with(|mut m:Map<str,str>|->Option<str>{try{.Some((m.get(requested)?).clone())}catch{std.NotFound{..}=>.None}})}
+pub fn SFTPOwnership.dispose(move s:SFTPOwnership){let _=std.sync.Mutex.into_inner(move s.inner)}
+pub fn sftp_command_policy(mode:FileServeMode,method:str,path:str,target:str,own:Option<str>)->SFTPCommandPlan{
+ let p=sftp_relative(path);let t=sftp_relative(target);let status:SFTPPolicyStatus=.Allowed;let record=false;let actual=p.clone();if mode.value==0{status=.Denied}else if sftp_write_only(mode){if method=="Mkdir"&&mode.value==3{record=true}else if method=="Setstat"{if own is .Some(v){actual=v.clone()}else{status=.Denied}}else{status=.Denied}}else if method!="Setstat"&&method!="Rename"&&method!="Rmdir"&&method!="Remove"&&method!="Mkdir"&&method!="Link"&&method!="Symlink"{status=.Unsupported};SFTPCommandPlan{status:status,path:actual,target:t,record_owner:record}
+}
+pub enum SFTPStatPlan{Direct{path:str},DirectoryOnly{path:str},NotFound}
+pub fn sftp_stat_policy(mode:FileServeMode,path:str,own:Option<str>)->SFTPStatPlan{let p=sftp_relative(path);if !sftp_write_only(mode){return .Direct{path:p}};if own is .Some(v){return .Direct{path:v.clone()}};if mode.value==2&&p!="."{return .NotFound};.DirectoryOnly{path:p}}
+pub fn sftp_stat_directory_result(found:bool,directory:bool)->SFTPPolicyStatus{if found&&directory{.Allowed}else{.NotFound}}
+pub struct SFTPAttrPlan{pub status:SFTPPolicyStatus,pub chmod:bool,pub times:bool,pub truncate:bool,pub mode:u32}
+pub fn sftp_attr_policy(valid:bool,permissions:bool,acmodtime:bool,size:bool,mode:u32)->SFTPAttrPlan{if !valid{return SFTPAttrPlan{status:.BadMessage,chmod:false,times:false,truncate:false,mode:0}};SFTPAttrPlan{status:.Allowed,chmod:permissions,times:acmodtime,truncate:size,mode:mode&511u32}}
+pub struct SFTPListerRange{pub count:u64,pub eof:bool}
+pub fn sftp_lister_range(total:u64,offset:u64,capacity:u64)->SFTPListerRange{if offset>=total{return SFTPListerRange{count:0,eof:true}};let n=if total-offset<capacity{total-offset}else{capacity};SFTPListerRange{count:n,eof:n<capacity}}
+test "Rooted SFTP policy hides existing files and forbids overwrites in dropboxes"{
+ let ro=file_serve_ro();let wo=file_serve_wo();let plus=file_serve_wo_plus();let f=SFTPOpenFlags{read:false,write:true,append:true,create:true,truncate:true,exclusive:false};assert sftp_relative("/a/../b")=="b";assert sftp_relative("../../secret")=="../../secret";assert sftp_open_policy(ro,"/x",f) is .Denied;assert sftp_open_policy(wo,"/sub/x",f) is .Denied;let .Allowed{flags,unique,record_owner,..}=sftp_open_policy(wo,"/x",f) else{assert false;return};assert flags.exclusive&&flags.create&&!flags.append&&!flags.truncate&&unique&&record_owner;assert sftp_stat_policy(wo,"/someone",.None) is .NotFound;assert sftp_stat_policy(plus,"/directory",.None) is .DirectoryOnly{..};assert sftp_read_policy(plus) is .Denied;assert sftp_command_policy(wo,"Setstat","/x","",.None).status is .Denied;assert sftp_command_policy(plus,"Mkdir","/x","",.None).record_owner;assert sftp_unique_path("/foo/a.tar.gz","20261230000102","0123456789abcdef")=="foo/a.tar.20261230000102.0123456789abcdef.gz";assert sftp_attr_policy(false,true,true,true,0).status is .BadMessage;assert sftp_lister_range(10,8,3).eof
+}

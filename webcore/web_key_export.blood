@@ -1,0 +1,11 @@
+namespace bloodcat_web
+pub fn browser_key_request(v:std.json.Value)->str needs {CborBridge,IdentityDependency,CryptoDependency}{
+ let op=w_text(v,"op");let saved=w_text(v,"key");let k=if op=="new"{new_private_key()}else{key_file_parse(saved)};let .Some(key)=k else{return "{\"error\":\"invalid private key\"}"};let current=key
+ if op=="new"{current.connection.region_id= -1}
+ if op=="ensure"&&psk_vec_is_zero(current.connection.psk){let .Some(psk)=new_preshared_key() else{return "{\"error\":\"key generation failed\"}"};current.connection.psk=psk.marshal_binary()}
+ if op=="pin"{current.connection.region_id=w_int(v,"region")}
+ let result=std.json.object();if op=="runtime"{let .Some(d)=disco_private_for_node(current.private_key) else{return "{\"error\":\"invalid disco key\"}"};result.push("private",.Str{value:std.text.to_hex(current.private_key.bytes)});result.push("disco_private",.Str{value:std.text.to_hex(d.bytes)});result.push("public",.Str{value:current.connection.server_public.text()});result.push("disco",std.json.decode<std.json.Value>(std.json.encode(current.connection.server_disco_public.raw_bytes()))??.Null);result.push("psk",.Str{value:std.text.to_hex(current.connection.psk)});result.push("region",w_json_int(current.connection.region_id));result.push("hybrid",.Bool{value:current.connection.hybrid})}else if op=="address"{let .Some(addr)=conn_info_addr(current.connection) else{return "{\"error\":\"address encoding failed\"}"};result.push("address",.Str{value:addr})}else{result.push("key",.Str{value:key_file_json(current)});result.push("pskZero",.Bool{value:psk_vec_is_zero(current.connection.psk)})};std.json.encode(result.finish())
+}
+@export("bc_web_key") pub fn web_key(input:Option<std.ffi.MutPtr<u8>>,n:u64,output:Option<std.ffi.MutPtr<u8>>,cap:u64)->i64{
+ provide {CborBridge,IdentityDependency,CryptoDependency,std.Unsafe}{let .Some(src)=input else{return -1};let .Some(dst)=output else{return -1};if n>1048576||cap>1048576{return -1};let raw:Vec<u8>=[];for i in 0..n{raw.push(src.read_at(i))};let result=browser_key_request(std.json.decode<std.json.Value>(std.text.from_utf8(raw)??"null")??.Null);if result.len()>cap{return -2};for i in 0..result.len(){dst.write_at(i,result.byte(i))};result.len().to_i64()}
+}

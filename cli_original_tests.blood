@@ -1,0 +1,22 @@
+namespace bloodcat
+test "Original CLI PSK defaults serve flags and command selection"{
+ provide {NetParseDependency,ProcPipeDependency}{
+  let .Ready{config:a}=parse_serve_cli(["serve"]) else{assert false;return};assert !a.disable_psk
+  let .Ready{config:b}=parse_serve_cli(["serve","--psk=false"]) else{assert false;return};assert b.disable_psk
+  let .Ready{config:c}=parse_key_cli(["genkey","--key=k","--region=1"]) else{assert false;return};assert c.psk
+  let .Ready{config:d}=parse_key_cli(["genkey","--key=k","--region=1","--psk=false"]) else{assert false;return};assert !d.psk
+  let .Ready{config:f}=parse_serve_cli(["serve","--ssh-authorized-keys=one.pub,alice@github","ssh"]) else{assert false;return};assert f.ssh_keys=="one.pub,alice@github"&&f.plan.services.contains("ssh")
+  assert cli_primary_command(["version"])=="version";assert cli_primary_command(["tcSOMEBLOB","80"])==""
+ }
+}
+test "Original CLI preserves global flag placement and child trailing arguments"{
+ provide {NetParseDependency,CborBridge,CryptoDependency}{
+  let variants:Vec<Vec<str>>=[["--key=new","--derpmap-url=http://d/","ping","--timeout=5s","tcaddr"],["ping","--key=new","--derpmap-url=http://d/","--timeout=5s","tcaddr"]];for args in variants{let .Ready{config}=parse_ping_cli(args) else{assert false;return};assert config.key_name=="new"&&config.derp_url=="http://d/"&&config.timeout_ms==5000}
+  let .Ready{config:ssh}=parse_ssh_cli(["ssh","-p","2222","user@tcaddr","ls","-la"]) else{assert false;return};assert ssh.port=="2222"&&ssh.user=="user"&&ssh.address=="tcaddr"&&ssh.remote_args==["ls","-la"]
+  let .Some(k)=NodePublic.from_raw32(Vec.filled(32,17u8)) else{assert false;return};let .Some(d)=DiscoPublic.from_raw32(Vec.filled(32,33u8)) else{assert false;return};let addr=conn_info_addr(ConnInfo{server_public:k,server_disco_public:d,psk:Vec.filled(32,0u8),hybrid:false,regions:[],region_id:5})??""
+  let .Ready{config:socks}=parse_socks_cli(["socks","--listen=1080",addr.clone(),"curl","--fail","http://x/"]) else{assert false;return};assert socks.fixed==addr&&socks.program==["curl","--fail","http://x/"]
+ }
+}
+
+
+

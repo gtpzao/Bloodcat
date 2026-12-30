@@ -1,0 +1,93 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Listen preflight and port reservation policy. Transport and channel lifecycle
+// are separate; this slice never creates network listeners.
+namespace bloodcat
+shareable extern service NetParseDependency{
+ fn parse(@ptr input:[u8],n:u64,@ptr mut out:[u8],cap:u64)->i64="bc_net_parse";
+}
+priv fn net_parse(op:str,network:str,address:str,host:str,server_addr:str)->std.json.Value needs {NetParseDependency}{
+ let o=std.json.object()
+ o.push("Op",.Str {value:op.clone()});o.push("Network",.Str {value:network.clone()});o.push("Address",.Str {value:address.clone()});o.push("Host",.Str {value:host.clone()});o.push("Self",.Str {value:server_addr.clone()})
+ let req=wire_request(std.json.encode(o.finish()));let probe:[u8;1]=[0;1]
+ let n=NetParseDependency.parse(req.view_of(),req.len(),mut probe,0)
+ if n<0{return .Null}
+ let out:Vec<u8>=Vec.filled(n.to_u64(),0u8)
+ if NetParseDependency.parse(req.view_of(),req.len(),mut out.view_of_mut(),n.to_u64())!=n{return .Null}
+ std.json.decode<std.json.Value>(std.text.from_utf8(out)??"null")??.Null
+}
+priv fn go_quote(s:str)->str needs {NetParseDependency}{w_text(net_parse("quote","",s,"",""),"quote")}
+pub enum ListenPreflight {Ready {udp:bool,host:str,port:u16},Invalid {error:str}}
+pub fn listen_preflight(network:str,address:str)->ListenPreflight needs {NetParseDependency}{
+ let udp=network=="udp"||network=="udp6"
+ if !udp&&network!="tcp"&&network!="tcp6"{return .Invalid {error:"tailcat: Listen: unsupported network ${go_quote(network)}"}}
+ let r=net_parse("split",network,address,"","")
+ if r is .Null{return .Invalid {error:"tailcat: Listen: address dependency failed"}}
+ let err=w_text(r,"error")
+ if err!=""{return .Invalid {error:"tailcat: Listen: $err"}}
+ .Ready {udp:udp,host:w_text(r,"host"),port:w_int(r,"port").to_u16()}
+}
+// Must be called only after successful startup, as in the original.
+pub fn listen_validate_host(host:str,address:str,server_addr:str)->str needs {NetParseDependency}{
+ if host==""{return ""}
+ let r=net_parse("ip","",address,host,server_addr)
+ if !w_bool(r,"valid"){return "tailcat: Listen: invalid host ${go_quote(host)} in address ${go_quote(address)}"}
+ if !w_bool(r,"unspecified")&&!w_bool(r,"same"){return "tailcat: Listen: host ${w_text(r,"ip")} is not the server's address ${w_text(r,"self")}"}
+ ""
+}
+pub fn pick_unused_port(used:Set<u16>,start:u64)->Option<u16>{
+ let n=28232u64
+ for i in 0..n{
+  let port=(32768u64+(start+i)%n).to_u16()
+  if !used.contains(port){return .Some(port)}
+ }
+ .None
+}
+pub enum ListenReservation {Reserved {port:u16},Invalid {error:str}}
+pub fn reserve_listener_port(network:str,port:u16,used:Set<u16>,start:u64)->ListenReservation{
+ if port==0{
+  if pick_unused_port(used,start) is .Some(p){return .Reserved {port:p}}
+  return .Invalid {error:"tailcat: Listen: no unused ports"}
+ }
+ if used.contains(port){return .Invalid {error:"tailcat: Listen: $network port $port already in use"}}
+ .Reserved {port:port}
+}
+// Harness tests validation order using explicit synthetic startup outcome.
+pub fn listen_case(v:std.json.Value)->str needs {NetParseDependency}{
+ let network=w_text(v,"network");let address=w_text(v,"address")
+ let error="";let port=0u16
+ let ready=listen_preflight(network,address)
+ if ready is .Invalid {error:e}{error=e.clone()}
+ else if ready is .Ready {udp,host,port:p}{
+  error=w_text(v,"start_error")
+  if error==""{error=listen_validate_host(host,address,w_text(v,"self"))}
+  if error==""{
+   let used:Set<u16>=Set.new()
+   let ports=v.get(if udp{"udp_ports"}else{"tcp_ports"})??.Null
+   if ports is .List {items}{for i in 0..items.len(){let x=items.get(i).as_i64()??-1;if x>=0&&x<=65535{used.insert(x.to_u16())}}}
+   if w_bool(v,"full"){
+    for i in 32768u64..61000u64{if i!=w_int(v,"free").to_u64(){used.insert(i.to_u16())}}
+   }
+   let r=reserve_listener_port(network,p,used,w_int(v,"start").to_u64())
+   if r is .Reserved {port:x}{port=x}else if r is .Invalid {error:e}{error=e.clone()}
+  }
+ }
+ let o=std.json.object();o.push("error",.Str {value:error.clone()});o.push("port",w_json_int(port.to_i64()))
+ std.json.encode(o.finish())
+}
+
+
+// Original listener Addr chooses TCP/UDP type and the server address, not
+// the user-provided bind host. Go standard library handles IP formatting.
+pub struct ListenerAddress {pub network:str,pub text:str}
+pub fn listener_address(b:ListenerBinding,server_addr:str)->ListenerAddress needs {NetParseDependency}{
+ let network=if b.udp{"udp"}else{"tcp"}
+ let v=net_parse("format",network,"${b.port}",server_addr,"")
+ ListenerAddress {network:network.clone(),text:w_text(v,"text")}
+}
+pub fn listener_address_case(v:std.json.Value)->str needs {NetParseDependency}{
+ let b=ListenerBinding {udp:w_bool(v,"udp"),port:w_int(v,"port").to_u16(),generation:0}
+ let a=listener_address(b,w_text(v,"self"));let out=std.json.object()
+ out.push("network",.Str {value:a.network.clone()});out.push("text",.Str {value:a.text.clone()})
+ std.json.encode(out.finish())
+}
+

@@ -1,0 +1,31 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Pure reductions from perf.go: no runtime network or traffic.
+namespace bloodcat
+pub struct PerfRTTStats{pub min:i64,pub max:i64,pub avg:i64,pub count:i64,pub sum:i64,pub last:i64}
+pub fn PerfRTTStats.new()->PerfRTTStats{PerfRTTStats{min:0,max:0,avg:0,count:0,sum:0,last:0}}
+pub fn PerfRTTStats.record(mut s:PerfRTTStats,d:i64){if s.count==0||d<s.min{s.min=d};if d>s.max{s.max=d};s.count+=1;s.sum+=d;s.avg=s.sum/s.count;s.last=d}
+pub fn perf_sends(dir:str,server:bool)->bool{if server{dir!="up"}else{dir!="down"}}
+pub fn perf_receives(dir:str,server:bool)->bool{if server{dir!="down"}else{dir!="up"}}
+pub fn perf_max_streams(n:i64)->i64{if n>0{n}else{PERF_MAX_STREAMS}}
+pub fn perf_max_duration(n:i64)->i64{if n>0{n}else{PERF_MAX_DURATION_NS}}
+pub struct PerfRecvStats{pub id:Vec<u8>,pub started:bool,pub first_recv:i64,pub last_recv:i64,pub bytes:i64,pub datagrams:i64,pub expect_seq:u64,pub reordered:i64,pub jitter:f64,pub last_transit:i64,pub has_transit:bool}
+pub fn PerfRecvStats.new(id:Vec<u8>)->PerfRecvStats{PerfRecvStats{id:id.clone(),started:false,first_recv:0,last_recv:0,bytes:0,datagrams:0,expect_seq:0,reordered:0,jitter:0.0,last_transit:0,has_transit:false}}
+pub fn PerfRecvStats.process(mut s:PerfRecvStats,pkt:Vec<u8>,now:i64)->bool{s.process_n(pkt,pkt.len(),now)}
+pub fn PerfRecvStats.process_n(mut s:PerfRecvStats,pkt:Vec<u8>,n:u64,now:i64)->bool{
+ if n<32||n>pkt.len(){return false}
+ let .Some(h)=perf_header_parse(pkt) else{return false}
+ if s.id.len()!=h.id.len(){return false};for i in 0..s.id.len(){if (s.id.get(i)??0)!=(h.id.get(i)??0){return false}}
+ if (h.flags&2u8)!=0{return true};if (h.flags&1u8)!=0{return false}
+ if !s.started{s.started=true;s.first_recv=now};s.last_recv=now;s.bytes+=n.to_i64();s.datagrams+=1
+ if h.seq<s.expect_seq{s.reordered+=1}else{s.expect_seq=if h.seq==std.u64.MAX{0}else{h.seq+1}}
+ let transit=if h.send_time<0&&now>9223372036854775807i64+h.send_time{9223372036854775807i64}else if h.send_time>0&&now<(-9223372036854775807i64-1)+h.send_time{-9223372036854775807i64-1}else{now-h.send_time}
+ if s.has_transit{let d=(transit-s.last_transit).to_f64();if d<0.0{d= -d};s.jitter+=(d-s.jitter)/16.0}
+ s.last_transit=transit;s.has_transit=true;false
+}
+pub fn perf_stats_case(v:std.json.Value)->str{
+ let op=w_text(v,"op");let o=std.json.object()
+ if op=="rtt"{let s=PerfRTTStats.new();if (v.get("values")??.Null) is .List{items}{for i in 0..items.len(){s.record(items.get(i).as_i64()??0)}};if s.count==0{o.push("stats",.Null)}else{let r=std.json.object();r.push("min",std.json.Value.from_i64(s.min));r.push("max",std.json.Value.from_i64(s.max));r.push("avg",std.json.Value.from_i64(s.avg));r.push("count",std.json.Value.from_i64(s.count));o.push("stats",r.finish())};o.push("last",std.json.Value.from_i64(s.last));return std.json.encode(o.finish())}
+ if op=="direction"{let dir=w_text(v,"dir");let server=w_bool(v,"server");o.push("sends",.Bool{value:perf_sends(dir,server)});o.push("receives",.Bool{value:perf_receives(dir,server)});o.push("max_streams",std.json.Value.from_i64(perf_max_streams(w_int(v,"max_streams"))));o.push("max_duration",std.json.Value.from_i64(perf_max_duration(w_int(v,"max_duration"))));return std.json.encode(o.finish())}
+ let s=PerfRecvStats.new(std.text.from_hex(w_text(v,"id"))??[]);let fins:Vec<bool>=[];if (v.get("packets")??.Null) is .List{items}{for i in 0..items.len(){let q=items.get(i);let pkt=std.text.from_hex(w_text(q,"hex"))??[];fins.push(s.process(pkt,w_int(q,"now")))}}
+ o.push("fins",std.json.decode<std.json.Value>(std.json.encode(fins))??.Null);let expect=s.expect_seq;o.push("expect_seq",.Str{value:"$expect"});o.push("reordered",std.json.Value.from_i64(s.reordered));o.push("bytes",std.json.Value.from_i64(s.bytes));o.push("datagrams",std.json.Value.from_i64(s.datagrams));o.push("first",std.json.Value.from_i64(s.first_recv));o.push("last",std.json.Value.from_i64(s.last_recv));o.push("last_transit",std.json.Value.from_i64(s.last_transit));o.push("jitter",std.json.Value.from_f64(s.jitter));o.push("has_transit",.Bool{value:s.has_transit});std.json.encode(o.finish())
+}

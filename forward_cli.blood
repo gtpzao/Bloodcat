@@ -1,0 +1,97 @@
+// Local-only forward CLI preview, with scoped shutdown and multiple mappings.
+namespace bloodcat
+pub struct ForwardConfig{pub address:str,pub derp_url:str,pub key:str,pub verbose:bool,pub mappings:Vec<ForwardMapping>,pub open_browser:bool}
+pub enum ForwardCLIParse{Ready{config:ForwardConfig},Help{browse:bool},Invalid{error:str}}
+pub fn is_forward_cli(args:Vec<str>)->bool{for a in args{if a=="forward"||a=="browse"{return true}};false}
+pub fn forward_help(browse:bool)->str{if browse{"Usage: bloodcat browse <tc-addr>\n\nOpen a web browser to a Bloodcat-compatible server's port 80.\n\nAlias for bloodcat forward --open-browser <tc-addr> 0:80.\n"}else{"Usage: bloodcat forward [flags] <tc-addr> <[local:]remote-port|local-port:remote-ip:remote-port> [...]\n\nListen on local TCP ports and forward connections to a Bloodcat-compatible server.\n\n  --bind address        Local listen address (default 127.0.0.1)\n  --open-browser       Open browser; requires one mapping\n"}}
+pub fn parse_forward_cli(args:Vec<str>)->ForwardCLIParse needs {NetParseDependency}{
+ let bind="127.0.0.1";let url="";let key="";let verbose=false;let browser=false;let browse=false;let seen=false;let value_for="";let positional=false;let forward_flag=false;let pos:Vec<str>=[]
+ for a in args{
+  if value_for!=""{if value_for=="bind"{bind=a.clone()}else if value_for=="derp"{url=a.clone()}else if value_for=="key"{key=a.clone()};value_for="";continue}
+  if !seen&&(a=="forward"||a=="browse"){seen=true;browse=a=="browse";continue}
+  if positional{pos.push(a.clone());continue};if a=="--"{positional=true;continue}
+  if a=="--help"||a=="-h"{return .Help{browse:browse}}
+  if a=="--verbose"||a=="--verbose=true"||a=="--verbose=1"{verbose=true;continue};if a=="--verbose=false"||a=="--verbose=0"{verbose=false;continue}
+  if a=="--json"||a=="--json=true"||a=="--json=false"||a=="--json=1"||a=="--json=0"{continue}
+  if a.starts_with("--key="){key=a[6..a.len()].clone();continue};if a=="--key"{value_for="key";continue}
+  if a.starts_with("--serve="){continue};if a=="--serve"{value_for="serve";continue}
+  if a.starts_with("--derpmap-url="){url=a[14..a.len()].clone();continue};if a=="--derpmap-url"{value_for="derp";continue}
+  if a=="--bind"{forward_flag=true;value_for="bind";continue};if a.starts_with("--bind="){forward_flag=true;bind=a[7..a.len()].clone();continue}
+  if a=="--open-browser"||a=="--open-browser=true"||a=="--open-browser=1"{forward_flag=true;browser=true;continue};if a=="--open-browser=false"||a=="--open-browser=0"{forward_flag=true;browser=false;continue}
+  if a.starts_with("-"){return .Invalid{error:"unsupported forward argument $a"}}
+  pos.push(a.clone())
+ }
+ if value_for!=""{return .Invalid{error:"missing flag value"}}
+ if browse{if forward_flag{return .Invalid{error:"browse does not accept forward flags"}};if pos.len()!=1{return .Invalid{error:"browse takes exactly one <tc-addr>"}};browser=true;bind="127.0.0.1";pos.push("0:80")}
+ if browser&&pos.len()>2{return .Invalid{error:"--open-browser requires exactly one port mapping"}}
+ if pos.len()<2{return .Invalid{error:"forward takes a <tc-addr> and at least one port mapping"}}
+ let maps:Vec<ForwardMapping>=[]
+ for i in 1..pos.len(){let spec=pos.get(i)??"";let parsed=parse_forward_mapping(bind,spec);if parsed is .Ready{mapping}{maps.push(ForwardMapping{listen_addr:mapping.listen_addr.clone(),port:mapping.port,target:mapping.target.clone()})}else if parsed is .Invalid{error}{let q=w_text(net_parse("quote","",spec,"",""),"quote");return .Invalid{error:"mapping $q is invalid: $error"}}}
+ .Ready{config:ForwardConfig{address:(pos.get(0)??"").clone(),derp_url:url,key:key,verbose:verbose,mappings:maps,open_browser:browser}}
+}
+pub enum ForwardKeyResult{Ready{key:NodePrivate},Invalid{error:str}}
+pub fn forward_client_key(cfg:ForwardConfig)->ForwardKeyResult needs {KeyFixtureIO,IdentityDependency}{
+ if cfg.key!="new"{let k=read_fixture_key(key_fixture_path(if cfg.key==""{"client-default"}else{cfg.key.clone()}));if k is .Ready{key}{return .Ready{key:key.private_key.clone()}};if cfg.key!=""{if k is .Invalid{error}{return .Invalid{error:error.clone()}};return .Invalid{error:"invalid key"}}};let .Some(key)=new_node_private() else{return .Invalid{error:"key generation failed"}};.Ready{key:key}
+}
+priv fn forward_close_active(active:std.sync.Mutex<Set<u64>>) needs {ConnectionDependency}{
+ let hs=active.with(|mut h:Set<u64>|->Vec<u64>{let ids:Vec<u64>=[];for id in h.items_view(){ids.push(id)};ids});for h in hs{let _=ConnectionDependency.close(h)}
+}
+priv fn forward_track(active:std.sync.Mutex<Set<u64>>,h:u64){active.with(|mut ids:Set<u64>|{ids.insert(h);()})}
+priv fn forward_untrack(active:std.sync.Mutex<Set<u64>>,h:u64){active.with(|mut ids:Set<u64>|{ids.remove(h);()})}
+priv fn forward_dispatch(c:NativeClientRuntime,ctx:u64,local:u64,m:ForwardMapping,active:std.sync.Mutex<Set<u64>>) needs {LocalListenerDependency,ContextStatusDependency,EngineContextDial,EngineLocalDialDependency,NetParseDependency,ConnectionDependency,NativeConnIO,ProxyShutdownDependency,TimerDependency,std.tasks.Tasks}{
+ forward_track(active,local)
+ if ContextStatusDependency.status(ctx)==0{let r=if m.target!=""{c.dial_ready_ip(ctx,false,m.target)}else{c.dial_ready_port(ctx,false,m.port)};if r is .Opened{handle}{forward_track(active,handle);if ContextStatusDependency.status(ctx)==0{proxy_conns(local,handle)}else{let _=ConnectionDependency.close(handle);let _=ConnectionDependency.close(local)};forward_untrack(active,handle)}else{let _=ConnectionDependency.close(local)}}else{let _=ConnectionDependency.close(local)};forward_untrack(active,local)
+}
+priv fn forward_worker(c:NativeClientRuntime,ctx:u64,h:u64,m:ForwardMapping,active:std.sync.Mutex<Set<u64>>) needs {LocalListenerDependency,ContextStatusDependency,EngineContextDial,EngineLocalDialDependency,NetParseDependency,ConnectionDependency,NativeConnIO,ProxyShutdownDependency,TimerDependency,std.tasks.Tasks}{
+ scope{
+  let jobs:Vec<std.tasks.Task<(),std.tasks.NoError>>=Vec.new_linear();let handles:Vec<u64>=[]
+  while ContextStatusDependency.status(ctx)==0{
+   let accepted=LocalListenerDependency.accept(h,50);if accepted<0{break};if accepted>0{let local=accepted.to_u64();forward_track(active,local);handles.push(local);jobs.push_linear(fork{forward_dispatch(c,ctx,local,m,active)})}
+   if jobs.len_linear()>0{
+    let live:Vec<std.tasks.Task<(),std.tasks.NoError>>=Vec.new_linear();let live_handles:Vec<u64>=[]
+    while jobs.len_linear()>0{let job=try{jobs.pop_linear()?}catch{std.NotFound{..}=>break};let id=handles.pop()??0;let running=active.with(|mut ids:Set<u64>|->bool{ids.contains(id)});if running{live.push_linear(move job);live_handles.push(id)}else{std.tasks.Task.join_ok(move job)}}
+    let i=0u64;for job in move live{jobs.push_linear(move job);handles.push(live_handles.get(i)??0);i+=1}
+   }
+  }
+  for job in move jobs{std.tasks.Task.join_ok(move job)}
+ }
+}
+priv fn forward_workers(c:NativeClientRuntime,ctx:u64,ls:Vec<ForwardListener>,active:std.sync.Mutex<Set<u64>>) needs {LocalListenerDependency,ContextStatusDependency,EngineContextDial,EngineLocalDialDependency,NetParseDependency,ConnectionDependency,NativeConnIO,ProxyShutdownDependency,TimerDependency,std.tasks.Tasks}{
+ std.tasks.parallel_for(ls.len(),|i:u64|{try{let l=ls.get(i)?;forward_worker(c,ctx,l.handle,l.mapping,active)}catch{std.NotFound{..}=>()}})
+}
+priv fn forward_run(c:NativeClientRuntime,ctx:u64,ls:Vec<ForwardListener>,first:u64,first_map:ForwardMapping) needs {LocalListenerDependency,ContextStatusDependency,EngineContextDial,EngineLocalDialDependency,NetParseDependency,ConnectionDependency,NativeConnIO,ProxyShutdownDependency,TimerDependency,std.tasks.Tasks,BoundedIO,EngineDrainDependency}{
+ let initial:Set<u64>=Set.new();let active=std.sync.Mutex.new(move initial)
+ forward_track(active,first)
+ scope(max_concurrency=3){
+  let worker=fork{forward_workers(c,ctx,ls,active)}
+  let first_worker=fork{forward_dispatch(c,ctx,first,first_map,active)}
+  while ContextStatusDependency.status(ctx)==0{let _=EngineDrainDependency.delay(ctx,50)}
+  for l in ls{let _=LocalListenerDependency.close(l.handle)}
+  forward_close_active(active);std.tasks.Task.join_ok(move worker);std.tasks.Task.join_ok(move first_worker)
+ }
+ let _=std.sync.Mutex.into_inner(move active)
+}
+pub layer ClientSessionRunner.ForwardCLI(ls:Vec<ForwardListener>,first:u64,mapping:ForwardMapping):ClientSessionRunner needs {LocalListenerDependency,ContextStatusDependency,EngineContextDial,EngineLocalDialDependency,NetParseDependency,ConnectionDependency,NativeConnIO,ProxyShutdownDependency,TimerDependency,std.tasks.Tasks,BoundedIO,EngineDrainDependency}{
+ fn run(c:NativeClientRuntime,ctx:u64)->str{forward_run(c,ctx,ls,first,mapping);""}
+}
+pub fn execute_forward_cli(args:Vec<str>)->str needs {std.sys.Stdio,IdentityDependency,CryptoDependency,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,EngineTransportDependency,DERPQueueDependency,BroadcastLatchDependency,CborBridge,HTTPBytesDependency,DerpJSONDependency,BoundedIO,NetcheckDependency,PeerCallbacksDependency,NetworkMapDependency,TimerDependency,ContextStatusDependency,EngineEndpointStatusDependency,DiscoSealDependency,NetParseDependency,std.tasks.Tasks,EngineContextDial,EngineLocalDialDependency,NativeConnIO,ConnectionDependency,ProxyShutdownDependency,EngineDrainDependency,LocalListenerDependency,LocalBrowserDependency,KeyFixtureIO,CLITXTDependency}{
+ let p=parse_forward_cli(args);if p is .Help{browse}{std.sys.Stdio.write_out(forward_help(browse))??();return ""};if p is .Invalid{error}{return error.clone()};let .Ready{config:parsed}=p else{return "invalid forward configuration"};let a=resolve_cli_address(parsed.address);if a is .Invalid{error}{return error.clone()};let .Address{value}=a else{return "invalid address"};let config=ForwardConfig{address:value.clone(),derp_url:parsed.derp_url.clone(),key:parsed.key.clone(),verbose:parsed.verbose,mappings:parsed.mappings.clone(),open_browser:parsed.open_browser}
+
+ let k=forward_client_key(config);if k is .Invalid{error}{return error.clone()};let .Ready{key}=k else{return "invalid client key"};let ctx=LocalListenerDependency.signal_context();if ctx==0{return "isolated network required"}
+ let opened:Vec<ForwardListener>=[];let error=""
+ for m in config.mappings{let r=open_forward_listener(m);if r is .Ready{listener}{let actual=listener.actual.clone();let target=m.remote_target();std.sys.Stdio.write_err_bytes(wire_request("# forwarding $actual -> remote $target\n").view_of())??();opened.push(ForwardListener{handle:listener.handle,actual:actual,mapping:ForwardMapping{listen_addr:m.listen_addr.clone(),port:m.port,target:m.target.clone()}})}else if r is .Invalid{error:e}{let addr=m.listen_addr.clone();error="listen on $addr: $e";break}}
+ if error!=""{for l in opened{let _=LocalListenerDependency.close(l.handle)};let _=BoundedIO.context_close(ctx);return error}
+ let cache=DerpCache.new();let result=if config.open_browser{forward_with_browser(config,key,cache,opened,ctx)}else{forward_session(config,key,cache,opened,ctx)};for l in opened{let _=LocalListenerDependency.close(l.handle)};DerpCache.close(move cache);let _=BoundedIO.context_close(ctx);result
+}
+priv fn forward_session(cfg:ForwardConfig,key:NodePrivate,cache:DerpCache,ls:Vec<ForwardListener>,ctx:u64)->str needs {std.sys.Stdio,IdentityDependency,CryptoDependency,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,EngineTransportDependency,DERPQueueDependency,BroadcastLatchDependency,CborBridge,HTTPBytesDependency,DerpJSONDependency,BoundedIO,NetcheckDependency,PeerCallbacksDependency,NetworkMapDependency,TimerDependency,ContextStatusDependency,EngineEndpointStatusDependency,DiscoSealDependency,NetParseDependency,std.tasks.Tasks,EngineContextDial,EngineLocalDialDependency,NativeConnIO,ConnectionDependency,ProxyShutdownDependency,EngineDrainDependency,LocalListenerDependency,LocalBrowserDependency,KeyFixtureIO}{
+  while ContextStatusDependency.status(ctx)==0{
+  for l in ls{let h=LocalListenerDependency.accept(l.handle,20);if h<=0{continue};let first=h.to_u64();let r=provide {DerpStore.Runtime(cache),ClientSessionRunner.ForwardCLI(ls,first,l.mapping)}{let c=NativeClientRuntime.new(NativeClientConfig{server:cfg.address.clone(),configured_key:.Some(key.clone()),derp_url:cfg.derp_url.clone(),provided_map:.None});let out=c.run_session(ctx);NativeClientRuntime.dispose(move c);out};if r==""{return ""};let _=ConnectionDependency.close(first);if cfg.verbose{std.sys.Stdio.write_err_bytes(wire_request("$r\n").view_of())??()}}
+ };""
+}
+priv fn forward_with_browser(cfg:ForwardConfig,key:NodePrivate,cache:DerpCache,ls:Vec<ForwardListener>,ctx:u64)->str needs {std.sys.Stdio,IdentityDependency,CryptoDependency,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,EngineTransportDependency,DERPQueueDependency,BroadcastLatchDependency,CborBridge,HTTPBytesDependency,DerpJSONDependency,BoundedIO,NetcheckDependency,PeerCallbacksDependency,NetworkMapDependency,TimerDependency,ContextStatusDependency,EngineEndpointStatusDependency,DiscoSealDependency,NetParseDependency,std.tasks.Tasks,EngineContextDial,EngineLocalDialDependency,NativeConnIO,ConnectionDependency,ProxyShutdownDependency,EngineDrainDependency,LocalListenerDependency,LocalBrowserDependency,KeyFixtureIO}{
+ let addr=try{let l=ls.get(0)?;l.actual.clone()}catch{std.NotFound{..}=>""}
+ scope(max_concurrency=2){let browser=fork{browser_open_listener(addr)};let result=forward_session(cfg,key,cache,ls,ctx);std.tasks.Task.join_ok(move browser);result}
+}
+test "Three original TestBrowseUsage invalid arguments"{
+ provide {NetParseDependency}{assert parse_forward_cli(["browse"]) is .Invalid{..};assert parse_forward_cli(["browse","tcXXXXXXXXX","extra"]) is .Invalid{..};assert parse_forward_cli(["forward","--open-browser","tcXXXXXXXXX","0:80","0:443"]) is .Invalid{..}}
+}

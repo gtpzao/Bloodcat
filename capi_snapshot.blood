@@ -1,0 +1,45 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Process-local registry snapshots, not persisted to disk. IDs encoded as decimal
+// strings to preserve all 64 bits. Resource handles / secret bytes are not included.
+namespace bloodcat
+priv fn capi_snapshot_row(e:CapiEntry)->std.json.Value{
+ let o=std.json.object();o.push("id",.Str{value:"${e.id}"});o.push("parent",.Str{value:"${e.parent}"});o.push("kind",.Str{value:e.kind.clone()});o.push("status",.Str{value:"${e.context_status}"});o.push("active",.Str{value:"${e.active}"});o.push("deadline",.Str{value:"${e.deadline}"});o.push("has_deadline",.Bool{value:e.has_deadline});o.push("native_id",.Str{value:"${e.native_id}"});o.push("network",.Str{value:"${e.network}"});o.finish()
+}
+pub fn CapiRegistry.snapshot(r:CapiRegistry)->str{
+ r.state.with(|mut s:CapiRegistryState|->str{
+  let live:Vec<std.json.Value>=[];let retired:Vec<std.json.Value>=[]
+  for e in s.entries.values(){live.push(capi_snapshot_row(e))}
+  for e in s.retired.values(){retired.push(capi_snapshot_row(e))}
+  let o=std.json.object();o.push("next",.Str{value:"${s.next}"});o.push("live",std.json.decode<std.json.Value>(std.json.encode(live))??.Null);o.push("retired",std.json.decode<std.json.Value>(std.json.encode(retired))??.Null);std.json.encode(o.finish())
+ })
+}
+priv fn capi_snapshot_uint(v:std.json.Value,k:str)->Option<u64>{try{let n=std.num.parse_u64(w_text(v,k))?;.Some(n)}catch{_=>.None}}
+priv fn capi_snapshot_int(v:std.json.Value,k:str)->Option<i64>{try{let n=std.num.parse_i64(w_text(v,k))?;.Some(n)}catch{_=>.None}}
+priv fn capi_snapshot_entry(v:std.json.Value)->Option<CapiEntry>{
+ let .Some(id)=capi_snapshot_uint(v,"id") else{return .None};let .Some(parent)=capi_snapshot_uint(v,"parent") else{return .None};let .Some(active)=capi_snapshot_uint(v,"active") else{return .None};let .Some(status)=capi_snapshot_int(v,"status") else{return .None};let .Some(deadline)=capi_snapshot_int(v,"deadline") else{return .None}
+ let kind=w_text(v,"kind");let has=v.get("has_deadline")??.Null;if !has.is_bool()||id==0||parent>=id||kind==""||status<0||status>CAPI_EOF{return .None}
+ .Some(CapiEntry{id:id,parent:parent,kind:kind,active:active,context_status:status,deadline:deadline,has_deadline:w_bool(v,"has_deadline"),native_id:capi_snapshot_uint(v,"native_id")??0,network:capi_snapshot_int(v,"network")??0})
+}
+pub fn CapiRegistry.restore(raw:str)->Option<CapiRegistry>{
+ if raw==""{return .Some(CapiRegistry.new())}
+ let v=std.json.decode<std.json.Value>(raw)??.Null;let .Some(next)=capi_snapshot_uint(v,"next") else{return .None}
+ let .List{items:live}=v.get("live")??.Null else{return .None};let .List{items:dead}=v.get("retired")??.Null else{return .None}
+ let entries:Map<u64,CapiEntry>=Map.new();let retired:Map<u64,CapiEntry>=Map.new()
+ for i in 0..live.len(){let .Some(e)=capi_snapshot_entry(live.get(i)) else{return .None};if e.id>next||entries.contains(e.id){return .None};entries.insert(e.id,e)}
+ for i in 0..dead.len(){let .Some(e)=capi_snapshot_entry(dead.get(i)) else{return .None};if e.id>next||retired.contains(e.id)||entries.contains(e.id){return .None};retired.insert(e.id,e)}
+ for e in entries.values(){if e.parent!=0&&!entries.contains(e.parent){return .None}}
+ .Some(CapiRegistry{state:std.sync.Mutex.new(CapiRegistryState{next:next,entries:move entries,retired:move retired})})
+}
+test "C API snapshot retains monotonic handles, deadlines, and retired active leases"{
+ let r=CapiRegistry.new();let p=r.register("dummy",0,CAPI_OK);let c=r.register("dummy",p.handle,CAPI_OK);let t=r.new_token_at(100,1000)
+ assert r.borrow(c.handle) is .Some{..};let _=r.retire_tree(p.handle);let raw=r.snapshot();CapiRegistry.dispose(move r)
+ let .Some(s)=CapiRegistry.restore(raw) else{assert false;return}
+ assert s.token_context_at(t.handle,1099).context==CAPI_OK&&s.token_context_at(t.handle,1100).context==CAPI_TIMEOUT
+ assert !s.is_live(c.handle)&&!s.finalize_retired(c.handle);assert s.release(c.handle);assert s.finalize_retired(c.handle);assert s.finalize_retired(p.handle)
+ let fresh=s.new_token(0);assert fresh.handle>t.handle;CapiRegistry.dispose(move s)
+ let broken=CapiRegistry.restore("{\"next\":\"1\",\"live\":[{\"id\":\"2\"}],\"retired\":[]}");if move broken is .Some(b){CapiRegistry.dispose(move b);assert false}
+}
+test "C API registry snapshot preserves high u64 counter without float conversion"{
+ let .Some(s)=CapiRegistry.restore("{\"next\":\"18446744073709551614\",\"live\":[],\"retired\":[]}") else{assert false;return}
+ let x=s.new_token(-1);assert x.handle==std.u64.MAX&&x.code==CAPI_OK;assert s.new_token(-1).code==CAPI_FAILURE;CapiRegistry.dispose(move s)
+}

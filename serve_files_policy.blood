@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: BSD-3-Clause
+namespace bloodcat
+pub struct ServeFileSpec{pub dir:str,pub mode:FileServeMode,pub mode_name:str}
+pub fn serve_file_spec(v:str)->ServeFileSpec{
+ let dir=v.clone();let mode=file_serve_ro();let label="read-only";if v.ends_with(":ro"){dir=v[0..v.len()-3].clone()}else if v.ends_with(":rw"){dir=v[0..v.len()-3].clone();mode=file_serve_rw();label="read-write"}else if v.ends_with(":wo+"){dir=v[0..v.len()-4].clone();mode=file_serve_wo_plus();label="recursive write-only"}else if v.ends_with(":wo"){dir=v[0..v.len()-3].clone();mode=file_serve_wo();label="flat write-only"};if dir==""{dir="."};ServeFileSpec{dir:dir,mode:mode,mode_name:label}
+}
+pub fn recv_file_spec(dir:str,recursive:bool)->ServeFileSpec{serve_file_spec(if recursive{"$dir:wo+"}else{"$dir:wo"})}
+shareable extern service FileRootDependency{fn validate(@ptr raw:[u8],n:u64,@ptr mut out:[u8],cap:u64)->i64="bc_root_sftp_validate_path";}
+pub enum FileRootResult{Ready{spec:ServeFileSpec},Invalid{error:str}}
+pub fn validate_serve_file_root(s:ServeFileSpec)->FileRootResult needs {FileRootDependency}{let raw=wire_request(s.dir);let out:Vec<u8>=Vec.filled(8192,0u8);let n=FileRootDependency.validate(raw.view_of(),raw.len(),mut out.view_of_mut(),8192);if n<=0{return .Invalid{error:"isolated file fixture root required"}};let b:Vec<u8>=[];for i in 0..n.to_u64(){b.push(out.get(i)??0)};let v=std.json.decode<std.json.Value>(std.text.from_utf8(b)??"null")??.Null;let err=w_text(v,"error");if err!=""{return .Invalid{error:err}};.Ready{spec:ServeFileSpec{dir:w_text(v,"path"),mode:FileServeMode{value:s.mode.value},mode_name:s.mode_name.clone()}}}
+test "Serve files suffixes preserve Windows drive paths and recv mode"{assert serve_file_spec("C:\\fixture:rw").dir=="C:\\fixture";assert serve_file_spec("C:\\fixture:rw").mode.value==1;assert serve_file_spec(":ro").dir==".";assert serve_file_spec("x:wo+").mode.value==3;assert recv_file_spec("inbox",false).mode.value==2;assert recv_file_spec("inbox",true).mode.value==3}

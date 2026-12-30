@@ -1,0 +1,73 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Real net.Pipe and rendezvous bindings only; no external network or engine startup.
+namespace bloodcat
+priv struct CapiLocalBackend{
+ priv listeners:ListenerRegistry,priv bindings:std.sync.Mutex<Map<u64,ListenerBinding>>,priv peers:std.sync.Mutex<Map<u64,u64>>,priv started:std.sync.Mutex<bool>
+}
+priv fn CapiLocalBackend.new()->CapiLocalBackend{
+ CapiLocalBackend{listeners:ListenerRegistry.new(),bindings:std.sync.Mutex.new(Map.new()),peers:std.sync.Mutex.new(Map.new()),started:std.sync.Mutex.new(false)}
+}
+priv fn CapiLocalBackend.pipe(b:CapiLocalBackend)->CapiPendingResource needs {PipeFixture}{
+ let ids:[u64;2]=[0,0];if PipeFixture.pair(mut ids,2)!=0{return CapiPendingResource{code:CAPI_FAILURE,native_id:0,kind:"connection"}}
+ b.peers.with(|mut m:Map<u64,u64>|{m.insert(ids[0],ids[1]);()});CapiPendingResource{code:CAPI_OK,native_id:ids[0],kind:"connection"}
+}
+priv fn CapiLocalBackend.peer(b:CapiLocalBackend,h:u64)->u64{b.peers.with(|mut m:Map<u64,u64>|->u64{m.get(h)??0})}
+priv fn CapiLocalBackend.count(b:CapiLocalBackend)->u64{b.peers.with(|mut m:Map<u64,u64>|->u64{m.len()})}
+priv fn CapiLocalBackend.close_pipe(b:CapiLocalBackend,h:u64) needs {ConnectionDependency}{
+ let peer=b.peers.with(|mut m:Map<u64,u64>|->u64{m.remove(h)??0});let _=ConnectionDependency.close(h);if peer!=0{let _=ConnectionDependency.close(peer)}
+}
+priv fn CapiLocalBackend.close_binding(b:CapiLocalBackend,h:u64) needs {RendezvousDependency}{
+ let x=b.bindings.with(|mut m:Map<u64,ListenerBinding>|->Option<ListenerBinding>{m.remove(h)});if x is .Some(v){let _=b.listeners.close_binding(v)}
+}
+priv fn CapiLocalBackend.dispose(move b:CapiLocalBackend) needs {RendezvousDependency,ConnectionDependency}{
+ let peers=std.sync.Mutex.into_inner(move b.peers);for h in peers.keys(){let _=ConnectionDependency.close(h);let _=ConnectionDependency.close(peers.get(h)??0)}
+ let _=std.sync.Mutex.into_inner(move b.bindings);let _=std.sync.Mutex.into_inner(move b.started);ListenerRegistry.dispose(move b.listeners)
+}
+priv layer CapiRuntimeHooks.Local(b:CapiLocalBackend,r:CapiRegistry):CapiRuntimeHooks needs {TimerDependency,PipeFixture,ConnectionDependency,RendezvousDependency,BoundedIO,std.tasks.Tasks}{
+ fn dial(e:CapiEntry,lease:CapiLease,port:u16,network:i64)->CapiPendingResource{let p=b.pipe();if port==9{let _=r.cancel_at(lease.token,TimerDependency.now_ns())};p}
+ fn start(e:CapiEntry,lease:CapiLease)->i64{b.started.with(|mut v:bool|{v=true;()});CAPI_OK}
+ fn listen(e:CapiEntry,lease:CapiLease,port:u16,network:i64)->CapiPendingResource{
+  b.started.with(|mut v:bool|{v=true;()});let proto=if network==CAPI_UDP{"udp"}else{"tcp"}
+  let .Opened{binding}=b.listeners.open_at(proto,network==CAPI_UDP,port,0) else{return CapiPendingResource{code:CAPI_FAILURE,native_id:0,kind:"listener"}}
+  b.bindings.with(|mut m:Map<u64,ListenerBinding>|{m.insert(binding.generation,binding.clone());()});CapiPendingResource{code:CAPI_OK,native_id:binding.generation,kind:"listener"}
+ }
+ fn accept(e:CapiEntry,lease:CapiLease)->CapiPendingResource{
+  let binding=b.bindings.with(|mut m:Map<u64,ListenerBinding>|->Option<ListenerBinding>{m.get_cloned(e.native_id)})
+  let .Some(x)=binding else{return CapiPendingResource{code:CAPI_CLOSED,native_id:0,kind:"connection"}}
+  let p=b.pipe();if p.code!=0{return p};if fixture_accept_handle(x,p.native_id)==0{b.close_pipe(p.native_id);return CapiPendingResource{code:CAPI_FAILURE,native_id:0,kind:"connection"}};p
+ }
+ fn discard(p:CapiPendingResource)->(){if p.kind=="listener"{b.close_binding(p.native_id)}else{b.close_pipe(p.native_id)}}
+}
+priv layer CapiResourceHooks.Local(b:CapiLocalBackend):CapiResourceHooks needs {ConnectionDependency,RendezvousDependency}{
+ fn cancel_entry(e:CapiEntry)->(){()}
+ fn cancel_token(e:CapiEntry)->(){()}
+ fn close_connection(e:CapiEntry)->(){b.close_pipe(e.native_id)}
+ fn close_listener(e:CapiEntry)->(){b.close_binding(e.native_id)}
+ fn wait_connection(e:CapiEntry)->(){()}
+ fn close_client(e:CapiEntry)->i64{CAPI_OK}
+ fn close_server(e:CapiEntry)->i64{CAPI_OK}
+}
+priv fn capi_local_transfer(b:CapiLocalBackend,native_id:u64)->bool needs {NativeConnIO,std.tasks.Tasks}{
+ let peer=b.peer(native_id);if peer==0{return false}
+ scope(max_concurrency=2){
+  let job=fork{native_conn_write(peer,wire_request("fixture")).count}
+  let buf:Vec<u8>=Vec.filled(7,0u8);let got=native_conn_read(native_id,mut buf);let wrote=std.tasks.Task.join_ok(move job);got.count==7&&got.status==0&&wrote==7&&(std.text.from_utf8(buf)??"")=="fixture"
+ }
+}
+priv fn capi_local_test(b:CapiLocalBackend,r:CapiRegistry,server:u64,client:u64,token:u64) needs {TimerDependency,PipeFixture,ConnectionDependency,RendezvousDependency,BoundedIO,NativeConnIO,std.tasks.Tasks}{
+ provide {CapiRuntimeHooks.Local(b,r),CapiResourceHooks.Local(b),CapiRetireHooks.Typed}{
+  assert capi_start(r,server,0)==CAPI_OK
+  let l=capi_listen(r,server,0,0,CAPI_TCP);assert l.code==CAPI_OK
+  let a=capi_accept(r,l.handle,0);assert a.code==CAPI_OK;let .Some(accepted)=r.resource_entry(a.handle) else{assert false;return}
+  assert r.retire_and_wait(l.handle)==CAPI_OK&&r.is_live(a.handle)&&capi_local_transfer(b,accepted.native_id)
+  let d=capi_dial(r,client,0,7,CAPI_TCP);assert d.code==CAPI_OK;let .Some(dialed)=r.resource_entry(d.handle) else{assert false;return};assert capi_local_transfer(b,dialed.native_id)
+  let before=b.count();let dropped=capi_dial(r,client,token,9,CAPI_TCP);assert dropped.code==CAPI_CANCELLED&&b.count()==before
+  assert r.retire_and_wait(server)==CAPI_OK&&!r.is_live(a.handle);assert r.retire_and_wait(client)==CAPI_OK&&!r.is_live(d.handle)&&b.count()==0
+ }
+}
+test "C API runtime registry dispatch transfers actual in-memory pipes and closes ownership tree"{
+ provide {TimerDependency,PipeFixture,ConnectionDependency,RendezvousDependency,BoundedIO,NativeConnIO,std.tasks.Tasks=std.tasks.PoolTasks}{
+  let b=CapiLocalBackend.new();let r=CapiRegistry.new();let server=r.register("server",0,CAPI_OK);let client=r.register("client",0,CAPI_OK);let token=r.new_token_at(-1,TimerDependency.now_ns())
+  capi_local_test(b,r,server.handle,client.handle,token.handle);CapiRegistry.dispose(move r);CapiLocalBackend.dispose(move b)
+ }
+}

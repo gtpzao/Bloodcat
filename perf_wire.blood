@@ -1,0 +1,35 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Tailcat perf wire primitives and validation. No traffic generation here.
+namespace bloodcat
+pub const PERF_PORT:u16=5201
+pub const PERF_UDP_HEADER_LEN:u64=32
+pub const PERF_MAX_STREAMS:i64=128
+pub const PERF_MAX_DURATION_NS:i64=600000000000
+pub struct PerfParams{pub proto:str,pub direction:str,pub duration:i64,pub bytes:i64,pub streams:i64,pub length:i64,pub bitrate:i64,pub interval:i64}
+priv fn perf_duration(n:i64)->str needs {NetParseDependency}{w_text(net_parse("duration_text","","$n","",""),"text")}
+pub fn perf_validate(p:PerfParams,max_streams:i64,max_duration:i64)->str needs {NetParseDependency}{
+ let proto=p.proto.clone();let direction=p.direction.clone();let streams=p.streams;let length=p.length
+ if proto!="tcp"&&proto!="udp"{let q=w_text(net_parse("quote","",proto,"",""),"quote");return "unknown protocol $q"}
+ if direction!="up"&&direction!="down"&&direction!="both"{let q=w_text(net_parse("quote","",direction,"",""),"quote");return "unknown direction $q"}
+ if p.bytes<0{return "negative byte count"};if p.bytes==0&&p.duration<=0{return "a duration or byte count is required"};if max_duration>0&&p.bytes==0&&p.duration>max_duration{let a=perf_duration(p.duration);let b=perf_duration(max_duration);return "duration $a exceeds the server's limit of $b"}
+ if streams<1{return "at least one stream is required"};if max_streams>0&&streams>max_streams{return "$streams streams exceeds the server's limit of $max_streams"};if length<1{return "a positive length is required"}
+ if proto=="tcp"&&length>1048576{return "TCP length $length exceeds 1048576"};if proto=="udp"&&length<32{return "UDP length $length is smaller than the 32-byte header"};if proto=="udp"&&length>65507{return "UDP length $length exceeds 65507"}
+ if p.bitrate<0{return "negative bitrate"};if p.interval!=0&&p.interval<100000000{let a=perf_duration(p.interval);return "interval $a is shorter than 100ms"};""
+}
+pub struct PerfUDPHeader{pub id:Vec<u8>,pub stream:u16,pub flags:u8,pub seq:u64,pub send_time:i64}
+priv fn perf_put_u64(mut out:Vec<u8>,offset:u64,n:u64){for i in 0..8{out[offset+i]=((n>>((7-i)*8))&255).to_u8()}}
+priv fn perf_get_u64(b:Vec<u8>,offset:u64)->u64{let n=0u64;for i in 0..8{n=(n<<8)|(b.get(offset+i)??0).to_u64()};n}
+pub fn perf_header_write(mut b:Vec<u8>,h:PerfUDPHeader)->bool{if h.id.len()!=8||b.len()<32{return false};for i in 0..8{b[i]=h.id.get(i)??0};b[8]=(h.stream>>8).to_u8();b[9]=(h.stream&255u16).to_u8();b[10]=h.flags;for i in 11..16{b[i]=0u8};perf_put_u64(mut b,16,h.seq);let bits=if h.send_time>=0{h.send_time.to_u64()}else{std.u64.MAX-(-1i64-h.send_time).to_u64()};perf_put_u64(mut b,24,bits);true}
+pub fn perf_header_encode(h:PerfUDPHeader)->Option<Vec<u8>>{let b:Vec<u8>=Vec.filled(32,0u8);if perf_header_write(mut b,h){.Some(b)}else{.None}}
+pub fn perf_header_parse(b:Vec<u8>)->Option<PerfUDPHeader>{if b.len()<32{return .None};let id:Vec<u8>=[];for i in 0..8{id.push(b.get(i)??0)};let stream=((b.get(8)??0).to_u16()<<8)|(b.get(9)??0).to_u16();let n=perf_get_u64(b,24);let time=if n<=9223372036854775807u64{n.to_i64()}else{-1i64-(std.u64.MAX-n).to_i64()};.Some(PerfUDPHeader{id:id,stream:stream,flags:b.get(10)??0,seq:perf_get_u64(b,16),send_time:time})}
+test "Perf UDP wire header and boundary duration"{
+ let h=PerfUDPHeader{id:[1u8,2,3,4,5,6,7,8],stream:65535,flags:3,seq:std.u64.MAX,send_time: -9223372036854775807i64-1};let .Some(b)=perf_header_encode(h) else{assert false;return};assert b.len()==32&&b[8]==255&&b[9]==255&&b[10]==3;let .Some(r)=perf_header_parse(b) else{assert false;return};assert r.send_time== -9223372036854775807i64-1&&r.seq==std.u64.MAX;assert perf_header_parse([0u8]) is .None
+}
+
+// Pure fixture entry point, called only against the frozen reference oracle.
+pub fn perf_wire_case(v:std.json.Value)->str needs {NetParseDependency}{
+ let op=w_text(v,"op");let o=std.json.object()
+ if op=="validate"{let q=v.get("params")??.Null;let p=PerfParams{proto:w_text(q,"proto"),direction:w_text(q,"dir"),duration:w_int(q,"duration"),bytes:w_int(q,"bytes"),streams:w_int(q,"streams"),length:w_int(q,"length"),bitrate:w_int(q,"bitrate"),interval:w_int(q,"interval")};let e=perf_validate(p,w_int(v,"max_streams"),w_int(v,"max_duration"));o.push("error",.Str{value:e});return std.json.encode(o.finish())}
+ if op=="encode"{let h=v.get("header")??.Null;let p=PerfUDPHeader{id:std.text.from_hex(w_text(h,"id"))??[],stream:w_int(h,"stream").to_u16(),flags:w_int(h,"flags").to_u8(),seq:std.num.parse_u64(w_text(h,"seq"))??0,send_time:w_int(h,"send_time")};let b=perf_header_encode(p)??[];o.push("hex",.Str{value:std.text.to_hex(b)});return std.json.encode(o.finish())}
+ let b=std.text.from_hex(w_text(v,"hex"))??[];if perf_header_parse(b) is .Some(h){let q=std.json.object();let seq=h.seq;q.push("id",.Str{value:std.text.to_hex(h.id)});q.push("stream",std.json.Value.from_i64(h.stream.to_i64()));q.push("flags",std.json.Value.from_i64(h.flags.to_i64()));q.push("seq",.Str{value:"$seq"});q.push("send_time",std.json.Value.from_i64(h.send_time));o.push("header",q.finish());o.push("ok",.Bool{value:true})}else{o.push("ok",.Bool{value:false})};std.json.encode(o.finish())
+}

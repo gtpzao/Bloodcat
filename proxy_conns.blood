@@ -1,0 +1,70 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Generic stream/datagram copy and close policy. All policy in Blood;
+// pinned dependency provides connection I/O and gVisor waiter access.
+namespace bloodcat
+shareable extern service ProxyShutdownDependency{
+ fn write(h:u64)->i32="bc_conn_shutdown_write";
+ fn subscribe(h:u64)->u64="bc_conn_drain_subscribe";
+ fn pending(h:u64)->i32="bc_conn_drain_pending";
+ fn wait(h:u64,ns:i64)->i32="bc_conn_drain_wait";
+ fn unsubscribe(h:u64)->i32="bc_conn_drain_unsubscribe";
+}
+pub fn proxy_stream_pump(dst:u64,src:u64) needs {NativeConnIO,ProxyShutdownDependency,ConnectionDependency}{
+ let buf:Vec<u8>=Vec.filled(32768,0u8)
+ while true{
+  let r=native_conn_read(src,mut buf)
+  if r.count>0{
+   let len=r.count.to_u64();let status:[i32;1]=[4]
+   let n=NativeConnIO.io(dst,1,mut buf.view_of_mut(),len,mut status)
+   if status[0]!=0||n!=r.count{break}
+  }
+  if r.status!=0||r.count<0{break}
+ }
+ if ProxyShutdownDependency.write(dst)==0{let _=ConnectionDependency.close(dst)}
+}
+pub fn proxy_close_timeout(h:u64,timeout:i64) needs {ProxyShutdownDependency,ConnectionDependency,TimerDependency}{
+ let sub=ProxyShutdownDependency.subscribe(h)
+ if sub!=0{
+  let end=TimerDependency.now_ns()+timeout
+  while ProxyShutdownDependency.pending(sub)==1{
+   let remaining=end-TimerDependency.now_ns()
+   if remaining<=0{break}
+   if ProxyShutdownDependency.wait(sub,remaining)!=1{break}
+  }
+  let _=ProxyShutdownDependency.unsubscribe(sub)
+ }
+ let _=ConnectionDependency.close(h)
+}
+pub fn proxy_conns(a:u64,b:u64) needs {std.tasks.Tasks,NativeConnIO,ProxyShutdownDependency,ConnectionDependency,TimerDependency}{
+ scope(max_concurrency=2){
+  let ab=fork{proxy_stream_pump(a,b)};let ba=fork{proxy_stream_pump(b,a)}
+  std.tasks.Task.join_ok(move ab);std.tasks.Task.join_ok(move ba)
+ }
+ scope(max_concurrency=2){
+  let ac=fork{proxy_close_timeout(a,5000000000i64)};let bc=fork{proxy_close_timeout(b,5000000000i64)}
+  std.tasks.Task.join_ok(move ac);std.tasks.Task.join_ok(move bc)
+ }
+}
+priv fn proxy_packet_pump(dst:u64,src:u64) needs {NativeConnIO}{
+ let buf:Vec<u8>=Vec.filled(65535,0u8)
+ while true{
+  let r=native_conn_read(src,mut buf)
+  if r.status!=0||r.count<0{break}
+  let len=r.count.to_u64();let status:[i32;1]=[4]
+  let _=NativeConnIO.io(dst,1,mut buf.view_of_mut(),len,mut status)
+  if status[0]!=0{break}
+ }
+}
+priv fn proxy_packet_finish(a:u64,b:u64,done:std.sync.Mutex<bool>) needs {ConnectionDependency}{
+ let first=done.with(|mut d:bool|->bool{if d{return false};d=true;true})
+ if first{let _=ConnectionDependency.close(a);let _=ConnectionDependency.close(b)}
+}
+pub fn proxy_packet_conns(a:u64,b:u64) needs {std.tasks.Tasks,NativeConnIO,ConnectionDependency}{
+ let done=std.sync.Mutex.new(false)
+ scope(max_concurrency=2){
+  let ab=fork{proxy_packet_pump(a,b);proxy_packet_finish(a,b,done)}
+  let ba=fork{proxy_packet_pump(b,a);proxy_packet_finish(a,b,done)}
+  std.tasks.Task.join_ok(move ab);std.tasks.Task.join_ok(move ba)
+ }
+ let _=std.sync.Mutex.into_inner(move done)
+}

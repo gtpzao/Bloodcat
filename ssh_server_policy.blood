@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: BSD-3-Clause
+namespace bloodcat
+pub struct SSHServerPolicy{pub shell:bool,pub forced:Vec<str>,pub files:Option<FileService>,pub auth:SSHKeyHandler}
+pub fn ssh_server_policy(opts:SSHOptions)->SSHServerPolicy needs {SSHKeyDependency}{
+ let forced=opts.exec??[];let exec=forced.len()>0;SSHServerPolicy{shell:opts.shell&&!exec,forced:forced.clone(),files:if exec{.None}else{opts.files.clone()},auth:ssh_public_key_handler(opts.authorized_keys)}
+}
+pub fn ssh_server_sftp(p:SSHServerPolicy)->bool{p.shell||p.files is .Some(_)}
+pub fn ssh_server_forward(p:SSHServerPolicy,host:str,port:u64)->bool needs {NetParseDependency}{if !p.shell||port==0||port>65535{return false};let v=net_parse("ip","","",host,"");w_bool(v,"legacy_loopback")}
+pub fn ssh_accept_env_pair(kv:str)->bool{let at=0u64;while at<kv.len()&&kv.byte(at)!=61u8{at+=1};if at==kv.len(){return false};let key=kv[0..at].clone();key=="TERM"||key=="LANG"||key.starts_with("LC_")}
+pub enum SSHSessionPlan{Shell{command:str,environment:Vec<str>,motd:bool},Forced{argv:Vec<str>,environment:Vec<str>},FileOnly,Unauthorized{error:str}}
+pub fn ssh_session_plan(p:SSHServerPolicy,raw:str,remote_env:Vec<str>,peer:Vec<str>,pty:bool)->SSHSessionPlan{
+ if p.auth is .Invalid{error}{return .Unauthorized{error:error.clone()}};let environment:Vec<str>=[];if p.forced.len()>0{for kv in peer{environment.push(kv.clone())}};for kv in remote_env{if ssh_accept_env_pair(kv){environment.push(kv.clone())}};if p.forced.len()>0{if raw!=""{environment.push("SSH_ORIGINAL_COMMAND=$raw")};return .Forced{argv:p.forced.clone(),environment:environment}};if !p.shell{return .FileOnly};for kv in peer{if kv.starts_with("TAILCAT_PEER_KEY="){environment.push(kv.clone())}};.Shell{command:raw.clone(),environment:environment,motd:pty&&raw==""}
+}
+test "SSH server capability policy forced exec denies shell SFTP and forwarding"{provide {SSHKeyDependency,NetParseDependency}{let p=ssh_server_policy(SSHOptions{shell:true,exec:.Some(["fixture"]),authorized_keys:.None,files:.Some(FileService{dir:"fixture",mode:file_serve_rw()})});assert !p.shell&&!ssh_server_sftp(p)&&!ssh_server_forward(p,"127.0.0.1",22);let .Forced{argv,environment}=ssh_session_plan(p,"client",["LANG=C","PATH=bad","LC_TIME=C"],["TAILCAT_PEER_KEY=fixture"],false) else{assert false;return};assert argv==["fixture"];assert environment==["TAILCAT_PEER_KEY=fixture","LANG=C","LC_TIME=C","SSH_ORIGINAL_COMMAND=client"];let shell=ssh_server_policy(SSHOptions{shell:true,exec:.None,authorized_keys:.None,files:.None});assert ssh_server_sftp(shell)&&ssh_server_forward(shell,"127.0.0.1",22)&&!ssh_server_forward(shell,"localhost",22)&&!ssh_server_forward(shell,"192.0.2.1",22);assert ssh_accept_env_pair("TERM=x")&&!ssh_accept_env_pair("TERM")}}

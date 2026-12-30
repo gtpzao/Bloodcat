@@ -1,0 +1,19 @@
+namespace bloodcat
+test "Filter port policy keeps nil versus empty and listener scopes"{
+ let base="fd7a:115c:a1e0::1/128"
+ let c=ServerFilterConfig {addr_prefix:base.clone(),tcp_ports:.None,udp_ports:.None,tcp_listeners:[9000],udp_listeners:[],on_udp:false,tcp_forward:false,udp_forward:false}
+ let a=server_filter_plan(c)
+ assert a.matches.len()==1&&a.local.len()==1&&a.log_ula
+ let m=a.matches.get(0)??FilterMatch {proto:0,srcs:[],dsts:[]}
+ assert m.proto==6&&m.dsts.len()==1
+ let (net,pr)=m.dsts.get(0)??("",PortRange {first:1,last:0})
+ assert net==base&&pr.first==0&&pr.last==65535
+ let d=ServerFilterConfig {addr_prefix:base.clone(),tcp_ports:.Some([]),udp_ports:.Some([PortRange {first:80,last:80}]),tcp_listeners:[9000],udp_listeners:[9001],on_udp:false,tcp_forward:false,udp_forward:false}
+ let b=server_filter_plan(d)
+ assert b.matches.len()==2
+ let t=b.matches.get(0)??FilterMatch {proto:0,srcs:[],dsts:[]}
+ let u=b.matches.get(1)??FilterMatch {proto:0,srcs:[],dsts:[]}
+ let (_,tp)=t.dsts.get(0)??("",PortRange {first:0,last:0});let (_,up)=u.dsts.get(0)??("",PortRange {first:0,last:0})
+ assert t.dsts.len()==1&&u.dsts.len()==1&&tp.first==9000&&up.first==9001
+}
+

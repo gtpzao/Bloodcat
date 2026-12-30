@@ -1,0 +1,11 @@
+namespace bloodcat
+test "Serve CLI native argument lists merge and preserve one-shot and server flags"{
+ provide {NetParseDependency,ProcPipeDependency}{
+ let .Ready{config}=parse_serve_cli(["--derpmap-url=http://127.0.0.1:1","serve","--key","new","80,no-auth-ssh","8000-8999"]) else{assert false;return}
+ assert config.plan.ports.contains(80u16)&&config.plan.ports.contains(8999u16)&&config.plan.services.contains("no-auth-ssh")&&config.key_name=="new"
+ assert parse_serve_cli(["--derpmap-url=http://127.0.0.1:1","serve","--serve=80","443"]) is .Invalid{..}
+ let .Ready{config:one}=parse_serve_cli(["serve","--derpmap-url=http://127.0.0.1:1","--json","--psk=false","--allow","none"]) else{assert false;return}
+ assert one.plan.ports.len()==0&&one.plan.services.len()==0&&one.json&&one.disable_psk&&!one.allowlist.unrestricted&&one.allowlist.keys.len()==0
+ let .Ready{config:legacy}=parse_serve_cli(["--serve","80","--derpmap-url=http://127.0.0.1:1"]) else{assert false;return};assert legacy.plan.ports.contains(80u16)
+ }
+}

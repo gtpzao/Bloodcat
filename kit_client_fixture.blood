@@ -1,0 +1,23 @@
+// Isolated original-server oracle for the native Kit client surface.
+namespace bloodcat
+pub fn kit_client_fixture(v:std.json.Value)->str needs {IdentityDependency,CryptoDependency,CborBridge,EngineEndpointStatusDependency,DerpJSONDependency,HTTPBytesDependency,BoundedIO,NetcheckDependency,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,NetworkMapDependency,EngineTransportDependency,PeerCallbacksDependency,DERPQueueDependency,FlowQueueDependency,TimerDependency,NetParseDependency,RendezvousDependency,ConnectionDependency,NativeConnIO,ContextStatusDependency,BroadcastLatchDependency,std.tasks.Tasks,std.sys.Threads,EngineDiscoDependency,EngineContextDial,EngineDrainDependency,CLILogDependency}{
+ let cache=DerpCache.new();let result=kit_client_fixture_inner(v,cache);DerpCache.close(move cache);result
+}
+priv fn kit_client_fixture_inner(v:std.json.Value,cache:DerpCache)->str needs {IdentityDependency,CryptoDependency,CborBridge,EngineEndpointStatusDependency,DerpJSONDependency,HTTPBytesDependency,BoundedIO,NetcheckDependency,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,NetworkMapDependency,EngineTransportDependency,PeerCallbacksDependency,DERPQueueDependency,FlowQueueDependency,TimerDependency,NetParseDependency,RendezvousDependency,ConnectionDependency,NativeConnIO,ContextStatusDependency,BroadcastLatchDependency,std.tasks.Tasks,std.sys.Threads,EngineDiscoDependency,EngineContextDial,EngineDrainDependency,CLILogDependency}{
+ provide {DerpStore.Memory(cache),ServerEngine.HostedFallback}{
+  let .Some(k)=NodePrivate.from_raw32(disco_json_bytes(v.get("key")??.Null)) else{return "null"};let .Some(pubkey)=k.public() else{return "null"};let .Some(psk)=new_preshared_key() else{return "null"}
+  let o=std.json.object();o.push("private_key",.Str{value:node_private_text(k)});o.push("public_key",.Str{value:pubkey.text()});o.push("preshared_key",.Str{value:psk.marshal_text()})
+  let .Ready{identity}=kit_identity(std.json.encode(o.finish())) else{return "null"};let .Some(address)=kit_address(w_text(v,"address")) else{return "null"}
+  let s=CapiLiveStore.new();let .Ready{client}=kit_client_new(s,address,.Some(identity),.None,.Blackhole) else{CapiLiveStore.dispose(move s);return "null"}
+  let key=client.public_key(s,0);let key_text=if key is .Ready{key}{key.raw.clone()}else{""}
+  let pre=client.drain(s,0);let token=s.registry.new_token_at(3000000000i64,TimerDependency.now_ns())
+  let conn=client.connect_with_timeout(s,.Nanoseconds{value:3000000000i64},w_int(v,"tcp_port").to_u16());let tcp_code=1i64;let echo=false
+  match move conn{.Ready{connection}=>{tcp_code=0;let payload=disco_json_bytes(v.get("payload")??.Null);let out=connection.send(s,token.handle,payload);let got:Vec<u8>=[];while got.len()<payload.len(){let r=connection.receive(s,token.handle,(payload.len()-got.len()).to_i64());if r is .Ready{bytes}{if bytes.len()==0{break};for b in bytes{got.push(b)}}else{break}};echo=out is .Complete&&got==payload;connection.close(s);KitConnection.dispose(move connection)},.Invalid{error}=>()}
+  let _=s.close(token.handle);let ping_ok=false;let path_ok=false;let drain_ok=false
+  if tcp_code==0{let t=s.registry.new_token_at(3000000000i64,TimerDependency.now_ns());ping_ok=client.ping(s,t.handle) is .Ready{..};let _=s.close(t.handle);let t=s.registry.new_token_at(3000000000i64,TimerDependency.now_ns());path_ok=client.path(s,t.handle) is .Ready{..};let _=s.close(t.handle);let t=s.registry.new_token_at(2000000000i64,TimerDependency.now_ns());drain_ok=client.drain(s,t.handle) is .None;let _=s.close(t.handle)}
+  let shared=std.sync.Shared.new(move s);let h=KitOwnedHandle.new(client.handle);let rc=kit_close_owned(h,shared);KitOwnedHandle.dispose(move h);let closed=shared.with(|store:CapiLiveStore|->bool{client.close(store);rc==0&&store.client_count()==0&&client.public_key(store,0) is .Invalid{..}});std.sync.Shared.release_with(move shared,|move store:CapiLiveStore|{CapiLiveStore.dispose(move store)})
+  let out=std.json.object();out.push("key",.Str{value:key_text});out.push("tcp_code",w_json_int(tcp_code));out.push("tcp_echo",.Bool{value:echo});out.push("ping_code",w_json_int(if ping_ok{0}else{1}));out.push("drain_code",w_json_int(if drain_ok{0}else{1}));out.push("pre_drain_code",w_json_int(if pre is .None{0}else{1}));out.push("path_ok",.Bool{value:path_ok});out.push("closed",.Bool{value:closed});std.json.encode(out.finish())
+ }
+}
+
+

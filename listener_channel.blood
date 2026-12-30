@@ -1,0 +1,48 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Listener handle/AcceptContext control flow. Go runtime supplies only a
+// generic unbuffered rendezvous primitive; actual transport handles follow.
+namespace bloodcat
+shareable extern service RendezvousDependency {
+ fn new()->u64="bc_rendezvous_new";
+ fn close(h:u64)->i32="bc_rendezvous_close";
+ fn send(h:u64,token:u64)->i32="bc_rendezvous_send";
+ fn recv(h:u64,ctx:u64)->i64="bc_rendezvous_recv";
+}
+pub enum ListenerAccept {Accepted {token:u64},Invalid {error:str}}
+pub enum ListenerDelivery {Delivered,CloseConnection {token:u64}}
+pub fn listener_channel_new()->u64 needs {RendezvousDependency}{RendezvousDependency.new()}
+pub fn listener_channel_close(h:u64)->str needs {RendezvousDependency}{
+ if RendezvousDependency.close(h)==0{""}else{"use of closed network connection"}
+}
+// Sender retains ownership when the rendezvous fails; caller must close
+// the connection in that branch. Successful Accept transfers ownership.
+pub fn listener_deliver(h:u64,token:u64)->ListenerDelivery needs {RendezvousDependency}{
+ if RendezvousDependency.send(h,token)==0{.Delivered}else{.CloseConnection {token:token}}
+}
+pub fn listener_accept_context(h:u64,ctx:u64)->ListenerAccept needs {RendezvousDependency}{
+ let result=RendezvousDependency.recv(h,ctx)
+ if result>0{return .Accepted {token:result.to_u64()}}
+ let error=if result== -1{"use of closed network connection"}else if result== -2{"context canceled"}else if result== -3{"context deadline exceeded"}else{"invalid rendezvous or context handle"}
+ .Invalid {error:error}
+}
+pub fn listener_accept(h:u64)->ListenerAccept needs {RendezvousDependency}{listener_accept_context(h,0)}
+// Offline fixture: returns actual dependency result, policy disposition and
+// cancellation precedence. No connection can be dialed by this harness.
+pub fn rendezvous_case(v:std.json.Value)->str needs {RendezvousDependency,BoundedIO}{
+ let h=listener_channel_new();let ctx=BoundedIO.context_new();let mode=w_text(v,"mode")
+ let out=std.json.object()
+ if mode=="closed"||mode=="closed-cancelled"{
+  out.push("close",.Str {value:listener_channel_close(h)})
+  out.push("close_again",.Str {value:listener_channel_close(h)})
+ }
+ if mode=="cancelled"||mode=="closed-cancelled"{let _=BoundedIO.context_cancel(ctx)}
+ let ac=if mode=="timeout"{
+  let timeout=BoundedIO.context_timeout(ctx,2);let a=listener_accept_context(h,timeout);let _=BoundedIO.context_close(timeout);a
+ }else{listener_accept_context(h,ctx)}
+ if ac is .Invalid {error}{out.push("accept_error",.Str {value:error.clone()})}
+ if mode=="cancelled"||mode=="timeout"{out.push("close",.Str {value:listener_channel_close(h)});out.push("close_again",.Str {value:listener_channel_close(h)})}
+ let d=listener_deliver(h,w_int(v,"token").to_u64())
+ if d is .CloseConnection {token}{out.push("close_token",w_json_int(token.to_i64()))}
+ let _=BoundedIO.context_close(ctx);std.json.encode(out.finish())
+}
+

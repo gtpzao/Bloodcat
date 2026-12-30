@@ -1,0 +1,16 @@
+// Original endpoint advertisement policy over the pinned discovery codec.
+// Test runtime guard only allows literal loopback endpoints and known peers.
+namespace bloodcat
+pub fn advertise_peer_endpoints(h:u64,node:NodePrivate,region_id:i64,peers:Vec<PeerRecord>,eps:Vec<str>)->i64 needs {IdentityDependency,DiscoSealDependency,DERPQueueDependency}{
+ if eps.len()==0||peers.len()==0{return 0}
+ for ep in eps{if !runtime_endpoint_allowed(ep){return 0}}
+ let .Some(d)=disco_private_for_node(node) else{return 0}
+ let sent=0i64
+ for peer in peers{
+  if d.call_me_maybe(peer.disco,eps) is .Some(packet){
+   let key=peer.key.raw_bytes()
+   if DERPQueueDependency.send(h,region_id,key.view_of(),32,packet.view_of(),packet.len())==0{sent=sent+1}
+  }
+ }
+ sent
+}

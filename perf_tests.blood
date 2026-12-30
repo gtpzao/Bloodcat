@@ -1,0 +1,33 @@
+// SPDX-License-Identifier: BSD-3-Clause
+namespace bloodcat
+test "Perf validates upstream good, bad and bytes-only parameters" {
+ provide {NetParseDependency}{
+  let good=PerfParams{proto:"tcp",direction:"up",duration:1000000000,bytes:0,streams:1,length:1000,bitrate:0,interval:0}
+  assert perf_validate(good,0,0)==""
+  for i in 0..11{
+   let p=good.clone()
+   if i==0{p.proto="sctp"}else if i==1{p.direction="sideways"}else if i==2{p.duration=0}else if i==3{p.bytes= -1}else if i==4{p.streams=0}else if i==5{p.length=0}else if i==6{p.length=1048577}else if i==7{p.proto="udp";p.length=31}else if i==8{p.proto="udp";p.length=65508}else if i==9{p.bitrate= -1}else{p.interval=1000000}
+   assert perf_validate(p,0,0)!=""
+  }
+  let p=good.clone();p.duration=0;p.bytes=1;assert perf_validate(p,0,0)==""
+ }
+}
+test "Perf original UDP header round trip and short header"{
+ let h=PerfUDPHeader{id:[1u8,2,3,4,5,6,7,8],stream:513,flags:2,seq:1099511627776u64,send_time: -5};let b=perf_header_encode(h)??[];let .Some(g)=perf_header_parse(b) else{assert false;return};assert std.text.to_hex(g.id)=="0102030405060708"&&g.stream==513&&g.flags==2&&g.seq==1099511627776u64&&g.send_time== -5;assert perf_header_parse(Vec.filled(31,0u8)) is .None
+}
+priv fn perf_deliver_fixture(mut s:PerfRecvStats,seq:u64,sent:i64,arrived:i64,flags:u8,id:Vec<u8>)->bool{
+ let b=perf_header_encode(PerfUDPHeader{id:id.clone(),stream:0,flags:flags,seq:seq,send_time:1000000000000i64+sent})??[];while b.len()<100{b.push(0)};s.process(b,1000000000000i64+arrived)
+}
+test "Perf original receiver jitter, reorder, ignored opener and foreign id" {
+ let id=Vec.filled(8,0u8);let s=PerfRecvStats.new(id)
+ for i in 0..10{let d=i.to_i64()*10000000;assert !perf_deliver_fixture(mut s,i,d,d+50000000,0,id)}
+ assert s.jitter==0.0
+ for i in 10..200{let d=i.to_i64()*10000000;let transit=if i%2==0{58000000}else{50000000};assert !perf_deliver_fixture(mut s,i,d,d+transit,0,id)}
+ assert s.jitter>=7000000.0&&s.jitter<=8000000.0
+ assert !perf_deliver_fixture(mut s,5,0,1000000000,0,id)
+ assert s.reordered==1&&s.datagrams==201
+ assert !perf_deliver_fixture(mut s,0,0,0,1,id)
+ assert !perf_deliver_fixture(mut s,1,0,0,0,[9u8,0,0,0,0,0,0,0])
+ assert s.datagrams==201
+ assert perf_deliver_fixture(mut s,0,0,0,2,id)
+}

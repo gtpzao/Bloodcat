@@ -1,0 +1,31 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Native engine configuration uses pinned wgengine.Config. No live startup
+// exported through this harness: actual enginecore tested in isolated Linux.
+namespace bloodcat
+extern service EngineConfigDependency{
+ fn set(h:u64,@ptr key:[u8],n:u64,@ptr app:[u8],appn:u64,port:u16)->i32="bc_engine_config";
+ fn check(h:u64,@ptr public_key:[u8],n:u64,@ptr app:[u8],appn:u64,port:u16)->i32="bc_engine_config_check";
+}
+pub fn engine_app_name(server:bool)->str{if server{"tailcat-server"}else{"tailcat-client"}}
+pub fn prepare_engine_config(h:u64,node:NodePrivate,server:bool)->bool needs {IdentityDependency,EngineConfigDependency}{
+ let .Some(d)=disco_private_for_node(node) else{return false}
+ let name=wire_request(engine_app_name(server))
+ engine_config_set_private(h,d,name)
+}
+pub fn check_engine_config(h:u64,node:NodePrivate,server:bool)->bool needs {IdentityDependency,EngineConfigDependency}{
+ let .Some(d)=disco_public_for_node(node) else{return false}
+ let pubkey=d.raw_bytes();let name=wire_request(engine_app_name(server))
+ EngineConfigDependency.check(h,pubkey.view_of(),32,name.view_of(),name.len(),0)==0
+}
+pub fn engine_config_case(v:std.json.Value)->str needs {IdentityDependency,SystemDependency,EngineConfigDependency}{
+ let .Some(k)=NodePrivate.from_raw32(disco_json_bytes(v.get("key")??.Null)) else{return "null"}
+ let server=w_bool(v,"server")
+ let .Ready {handle}=system_prepare_static() else{return "null"}
+ let ok=prepare_engine_config(handle,k,server)
+ let checked=check_engine_config(handle,k,server)
+ let wrong=check_engine_config(handle,k,!server)
+ system_close(handle)
+ let o=std.json.object();o.push("prepared",.Bool {value:ok});o.push("checked",.Bool {value:checked});o.push("wrong_role",.Bool {value:wrong});o.push("app",.Str {value:engine_app_name(server)})
+ std.json.encode(o.finish())
+}
+

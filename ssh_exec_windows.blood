@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: BSD-3-Clause
+namespace bloodcat
+extern service InheritedProcessDependency{
+ fn spawn(@ptr input:[u8],n:u64,@ptr mut out:[u8],cap:u64)->i64="bc_spawn_inherit";
+ fn exit_full(code:i64)="bc_process_exit_full";
+}
+pub fn ssh_exec_windows(path:str,argv:Vec<str>)->Option<str> needs {InheritedProcessDependency}{
+ let args:Vec<str>=[];for i in 1..argv.len(){args.push((argv.get(i)??"").clone())}
+ let req=std.json.object();req.push("Path",.Str{value:path.clone()});req.push("Args",std.json.decode<std.json.Value>(std.json.encode(args))??.Null)
+ let input=wire_request(std.json.encode(req.finish()));let out:Vec<u8>=Vec.filled(8192,0u8)
+ let n=InheritedProcessDependency.spawn(input.view_of(),input.len(),mut out.view_of_mut(),8192)
+ if n<=0{return .Some("process launch failed")}
+ let raw:Vec<u8>=[];for i in 0..n.to_u64(){raw.push(out.get(i)??0)}
+ let value=std.json.decode<std.json.Value>(std.text.from_utf8(raw)??"null")??.Null
+ if !w_bool(value,"started"){return .Some(w_text(value,"error"))}
+ InheritedProcessDependency.exit_full(w_int(value,"code"))
+ .None
+}

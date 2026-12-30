@@ -1,0 +1,26 @@
+namespace bloodcat
+test "Server flow listener precedes callbacks and protocol namespaces differ"{
+ provide {NetParseDependency,RendezvousDependency}{
+  let r=ListenerRegistry.new();let a=r.open_at("tcp",false,80,0)
+  let both=FlowPolicy {local_callback:true,forward_callback:true}
+  assert select_flow(r,false,"fd00::1","[fd00:0::1]:80",both) is .Listener{..}
+  assert select_flow(r,true,"fd00::1","[fd00::1]:80",both) is .Local {port:80}
+  if a is .Opened{binding}{let _=r.close_binding(binding)}
+  let no=FlowPolicy {local_callback:false,forward_callback:false}
+  assert select_flow(r,false,"fd00::1","[fd00::1]:80",no) is .Drop
+  assert select_flow(r,false,"fd00::1","[64:ff9b::c000:201]:80",no) is .Drop
+  ListenerRegistry.dispose(move r)
+ }
+}
+test "Server flow NAT64 conversion is only on explicit forwarding and UDP wraps only handlers"{
+ provide {NetParseDependency,RendezvousDependency}{
+  let r=ListenerRegistry.new();let f=FlowPolicy {local_callback:false,forward_callback:true}
+  let a=select_flow(r,true,"fd00::1","[64:ff9b::c000:201]:53",f)
+  if a is .Forward {destination}{assert destination=="192.0.2.1:53"}else{assert false}
+  assert flow_idle_wrap(true,a,true)&&!flow_idle_wrap(true,a,false)&&!flow_idle_wrap(false,a,true)
+  let b=select_flow(r,false,"fd00::1","[64:ff9b::c000:201%zone]:443",f)
+  if b is .Forward {destination}{assert destination=="[64:ff9b::c000:201%zone]:443"}else{assert false}
+  ListenerRegistry.dispose(move r)
+ }
+}
+

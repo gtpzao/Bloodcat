@@ -1,0 +1,19 @@
+namespace bloodcat
+test "PSK binary width, canonical text, hybrid and constant-time compare"{
+ provide {CryptoDependency}{
+  let z=PresharedKey.zero();assert z.is_zero()
+  let .Some(k)=PresharedKey.from_binary(Vec.filled(32,255u8)) else{assert false;return}
+  assert !k.is_zero();assert !k.equal(z);assert k.equal(k)
+  let .Some(t)=PresharedKey.from_text(k.marshal_text()) else{assert false;return};assert k.equal(t)
+  assert PresharedKey.from_binary(Vec.filled(16,0u8)) is .None
+  assert PresharedKey.from_text("PSK:00") is .None
+  let h=k.for_hybrid().marshal_binary()
+  for i in 0..32{assert (h.get(i)??0)==if i<16{255}else{0}}
+ }
+}
+test "PSK randomness is nonzero; key never printed"{
+ provide {CryptoDependency}{
+  let .Some(k)=new_preshared_key() else{assert false;return}
+  assert !k.is_zero()
+ }
+}

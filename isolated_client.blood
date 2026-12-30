@@ -1,0 +1,47 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Isolated native client start/Meow fixture. Caller supplies resolved server
+// descriptors, never fetches or contacts external relays in this test.
+namespace bloodcat
+pub fn isolated_client_start(h:u64,node:NodePrivate,server:NodePublic,server_disco:DiscoPublic,derp_json:str,region_id:i64,psk:PresharedKey,hybrid:bool,queue:u64)->str needs {IdentityDependency,EngineConfigDependency,EngineLifecycleDependency,NetworkMapDependency,EngineTransportDependency,PeerCallbacksDependency,DERPQueueDependency}{
+ if node_public_zero(server){return "missing server"}
+ let error=native_client_init(h,node,queue);if error!=""{return error.clone()}
+ native_client_begin(h,node,server,server_disco,derp_json,region_id,psk,hybrid)
+}
+pub fn isolated_client_ping(h:u64,q:u64,node:NodePrivate,server:NodePublic,region_id:i64,timeout:i64)->bool needs {IdentityDependency,DERPQueueDependency,TimerDependency}{
+ let .Some(k)=node.public() else{return false}
+ let .Some(d)=disco_public_for_node(node) else{return false}
+ let dest=server.raw_bytes();let pkt=encode_meow_ping(k,d)
+ let start=TimerDependency.now_ns();let stop=start+timeout;let next_send=start
+ while TimerDependency.now_ns()<stop{
+  let now=TimerDependency.now_ns()
+  if now>=next_send{let _=DERPQueueDependency.send(h,region_id,dest.view_of(),32,pkt.view_of(),pkt.len());next_send=now+1000000000}
+  if derp_queue_next(q,50) is .Some(ev){
+   let meow=is_meow_packet(ev.packet)
+   let result=DERPQueueDependency.respond(q,ev.id,if meow{1}else{0})
+   // Original client consumes all Meow packets; only Meowed releases wait.
+   if result==0&&is_meowed_packet(ev.packet){return true}
+  }
+ }
+ false
+}
+pub fn isolated_client_case(v:std.json.Value)->str needs {IdentityDependency,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,NetworkMapDependency,EngineTransportDependency,PeerCallbacksDependency,DERPQueueDependency,TimerDependency,EngineDialDependency,PipeFixture,ConnectionDependency}{
+ let .Some(node)=NodePrivate.from_raw32(disco_json_bytes(v.get("key")??.Null)) else{return "null"}
+ let .Some(server)=NodePublic.parse(w_text(v,"server")) else{return "null"}
+ let .Some(sd)=DiscoPublic.from_raw32(disco_json_bytes(v.get("server_disco")??.Null)) else{return "null"}
+ let .Some(psk)=PresharedKey.from_binary(disco_json_bytes(v.get("psk")??.Null)) else{return "null"}
+ let q=derp_queue_new();if q==0{return "null"}
+ let .Ready {handle}=system_prepare_static() else{let _=DERPQueueDependency.close(q);return "null"}
+ let region_id=w_int(v,"region")
+ let err=isolated_client_start(handle,node,server,sd,std.json.encode(v.get("derp")??.Null),region_id,psk,w_bool(v,"hybrid"),q)
+ let timeout=w_int(v,"timeout_ns");let timeout=if timeout<1||timeout>10000000000i64{10000000000i64}else{timeout}
+ let ok=if err==""{isolated_client_ping(handle,q,node,server,region_id,timeout)}else{false}
+ let port=w_int(v,"tcp_port").to_u16();let echo=if ok&&port>0{isolated_tcp_echo(handle,server,port,disco_json_bytes(v.get("payload")??.Null))}else{false}
+ let udp_port=w_int(v,"udp_port").to_u16();let udp_echo=if ok&&udp_port>0{isolated_udp_echo(handle,server,udp_port,disco_json_bytes(v.get("udp_payload")??.Null))}else{false}
+ let _=DERPQueueDependency.close(q);isolated_engine_close(handle)
+ let o=std.json.object();o.push("error",.Str {value:err.clone()});o.push("acked",.Bool {value:ok});o.push("tcp_echo",.Bool {value:echo});o.push("udp_echo",.Bool {value:udp_echo});o.push("closed",.Bool {value:SystemDependency.step(handle,10)== -1})
+ std.json.encode(o.finish())
+}
+
+
+
+

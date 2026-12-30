@@ -1,0 +1,35 @@
+// Typed option reducer: original option ordering and failure semantics.
+// External cache implementation is selected by the caller via DerpStore
+// layer, not passed as untyped Go interface.
+namespace bloodcat
+pub enum DerpOption {URL {url:str},ForServer,Map {json:Option<str>},Unknown {type_name:str}}
+pub struct DerpOptions {pub url:str,pub mode:str,pub map_json:Option<str>}
+pub enum DerpOptionsResult {Ok {options:DerpOptions},Invalid {error:str}}
+pub fn derp_options(opts:Vec<DerpOption>,expanding:bool)->DerpOptionsResult{
+ let url="https://tailcat.dev/derpmap.json";let mode="client";let map_json:Option<str>=.None
+ for opt in opts{
+  if opt is .URL {url:u}{url=u.clone()}
+  if opt is .ForServer{mode="server"}
+  if opt is .Map {json}{
+   if !expanding{return .Invalid {error:"unknown FetchDERPMap option type *tailcfg.DERPMap"}}
+   if json is .Some(m){map_json=.Some(m.clone())}else{map_json=.None}
+  }
+  if opt is .Unknown {type_name}{
+   let operation=if expanding{"Expand"}else{"FetchDERPMap"}
+   return .Invalid {error:"unknown $operation option type $type_name"}
+  }
+ }
+ .Ok {options:DerpOptions {url:url,mode:mode,map_json:move map_json}}
+}
+pub fn fetch_derp_options(ctx:u64,opts:Vec<DerpOption>)->DerpFetch needs {HTTPBytesDependency,DerpJSONDependency,DerpStore}{
+ let parsed=derp_options(opts,false)
+ if parsed is .Invalid {error}{return .Invalid {error:error.clone()}}
+ let .Ok {options}=parsed else{return .Invalid {error:"invalid options"}}
+ fetch_derp_map_using_store(ctx,options.url,options.mode)
+}
+pub fn expand_derp_options(ctx:u64,id:i64,existing:Vec<str>,opts:Vec<DerpOption>,verbose:bool,local_only:bool)->ExpandResult needs {HTTPBytesDependency,DerpJSONDependency,DerpStore,BoundedIO,NetcheckDependency}{
+ let parsed=derp_options(opts,true)
+ if parsed is .Invalid {error}{return .Invalid {error:error.clone()}}
+ let .Ok {options}=parsed else{return .Invalid {error:"invalid options"}}
+ expand_regions_using_store(ctx,id,existing,options.map_json,options.url,options.mode,verbose,local_only)
+}

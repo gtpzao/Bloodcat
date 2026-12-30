@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Flow selection mirrors Tailcat server callbacks. No transport, no dialing.
+// The caller must execute the selected handler, if present, and wrap UDP.
+namespace bloodcat
+pub enum FlowRoute {Drop,Listener {binding:ListenerBinding},Local {port:u16},Forward {destination:str}}
+pub struct FlowPolicy {pub local_callback:bool,pub forward_callback:bool}
+pub fn select_flow(r:ListenerRegistry,udp:bool,server_addr:str,destination:str,policy:FlowPolicy)->FlowRoute needs {NetParseDependency}{
+ let d=net_parse("flow","","$destination","",server_addr)
+ if !w_bool(d,"valid"){return .Drop}
+ let port=w_int(d,"port").to_u16()
+ if w_bool(d,"same"){
+  if r.lookup(if udp{"udp"}else{"tcp"},port) is .Some(binding){return .Listener {binding:binding}}
+  if policy.local_callback{return .Local {port:port}}
+  return .Drop
+ }
+ if !policy.forward_callback{return .Drop}
+ let dest=w_text(d,"destination")
+ // netip.Prefix.Contains rejects zoned IPv6 addresses. Prefix is 64:ff9b::/96.
+ if w_bool(d,"is6")&&w_text(d,"zone")==""{
+  let raw=disco_json_bytes(d.get("bytes")??.Null)
+  if raw.len()==16{
+   let prefix:Vec<u8>=[0,100,255,155,0,0,0,0,0,0,0,0]
+   let matches_prefix=true
+   for i in 0..12{if (raw.get(i)??0)!=(prefix.get(i)??0){matches_prefix=false;break}}
+   if matches_prefix{dest="${raw.get(12)??0}.${raw.get(13)??0}.${raw.get(14)??0}.${raw.get(15)??0}:$port"}
+  }
+ }
+ .Forward {destination:dest}
+}
+// Every outcome intercepts; nil callback handler remains drop/RST.
+// Runtime must never call transport if the callback returned no handler.
+pub fn flow_handler_available(route:FlowRoute,callback_returned_handler:bool)->bool{
+ if route is .Listener{..}{return true}
+ if route is .Drop{return false}
+ callback_returned_handler
+}
+pub fn flow_idle_wrap(udp:bool,route:FlowRoute,callback_returned_handler:bool)->bool{udp&&flow_handler_available(route,callback_returned_handler)}
+pub fn flow_case(v:std.json.Value)->str needs {NetParseDependency,RendezvousDependency}{
+ let r=ListenerRegistry.new()
+ let udp=w_bool(v,"udp")
+ let d=net_parse("flow","",w_text(v,"destination"),"",w_text(v,"self"))
+ let p=w_int(d,"port").to_u16()
+ // Listener on port 0 cannot be explicit (original uses dynamic port).
+ if w_bool(v,"listener")&&p!=0{let _=r.open_at(if udp{"udp"}else{"tcp"},udp,p,0)}
+ if w_bool(v,"other_listener")&&p!=0{let _=r.open_at(if udp{"tcp"}else{"udp"},!udp,p,0)}
+ let route=select_flow(r,udp,w_text(v,"self"),w_text(v,"destination"),FlowPolicy {local_callback:w_bool(v,"local"),forward_callback:w_bool(v,"forward")})
+ let kind="drop";let invocation=""
+ if route is .Listener{..}{kind="listener"}else if route is .Local{port}{kind="local";invocation="$port"}else if route is .Forward{destination}{kind="forward";invocation=destination.clone()}
+ let o=std.json.object()
+ o.push("kind",.Str {value:kind.clone()});o.push("invocation",.Str {value:invocation.clone()})
+ o.push("handler",.Bool {value:flow_handler_available(route,w_bool(v,"returns_handler"))})
+ o.push("intercept",.Bool {value:true})
+ o.push("idle_wrap",.Bool {value:flow_idle_wrap(udp,route,w_bool(v,"returns_handler"))})
+ ListenerRegistry.dispose(move r)
+ std.json.encode(o.finish())
+}
+
+

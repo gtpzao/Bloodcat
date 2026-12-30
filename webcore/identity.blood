@@ -1,0 +1,49 @@
+// Tailcat v0.8.0 identity slice (tailcat.go). Private material is never logged.
+namespace bloodcat_web
+shareable extern service IdentityDependency{
+ fn node_new(@ptr mut out:[u8])->i32="bc_node_new";
+ fn node_public(@ptr private_key:[u8],@ptr mut out:[u8])->i32="bc_node_public";
+ fn disco_public(@ptr private_key:[u8],@ptr mut out:[u8])->i32="bc_disco_public";
+ fn hmac(@ptr secret:[u8],n:u64,@ptr msg:[u8],m:u64,@ptr mut out:[u8])->i32="bc_hmac_sha256";
+}
+pub struct NodePrivate {priv bytes:Vec<u8>}
+pub struct DiscoPrivate {priv bytes:Vec<u8>}
+pub struct PrivateKey {priv private_key:NodePrivate,priv connection:ConnInfo}
+priv fn array32_vec(a:[u8;32])->Vec<u8>{let v:Vec<u8>=[];for i in 0..32{v.push(a[i])};v}
+pub fn NodePrivate.from_raw32(v:Vec<u8>)->Option<NodePrivate>{if v.len()!=32{.None}else{.Some(NodePrivate {bytes:v.clone()})}}
+pub fn new_node_private()->Option<NodePrivate> needs {IdentityDependency}{
+ let a:[u8;32]=[0;32];if IdentityDependency.node_new(mut a)!=0{return .None};NodePrivate.from_raw32(array32_vec(a))
+}
+pub fn NodePrivate.public(k:NodePrivate)->Option<NodePublic> needs {IdentityDependency}{
+ let a:[u8;32]=[0;32];if IdentityDependency.node_public(k.bytes.view_of(),mut a)!=0{return .None}
+ NodePublic.from_raw32(array32_vec(a))
+}
+pub fn disco_private_for_node(k:NodePrivate)->Option<DiscoPrivate> needs {IdentityDependency}{
+ let msg=b"github.com/tailscale/tailcat disco key v1";let a:[u8;32]=[0;32]
+ if IdentityDependency.hmac(k.bytes.view_of(),32,msg,msg.len,mut a)!=0{return .None}
+ // Original Tailcat canonicalizes the scalar before handing it to Tailscale.
+ a[0]=a[0]&248;a[31]=(a[31]&127)|64
+ .Some(DiscoPrivate {bytes:array32_vec(a)})
+}
+pub fn DiscoPrivate.public(k:DiscoPrivate)->Option<DiscoPublic> needs {IdentityDependency}{
+ let a:[u8;32]=[0;32];if IdentityDependency.disco_public(k.bytes.view_of(),mut a)!=0{return .None}
+ DiscoPublic.from_raw32(array32_vec(a))
+}
+pub fn disco_public_for_node(k:NodePrivate)->Option<DiscoPublic> needs {IdentityDependency}{
+ if disco_private_for_node(k) is .Some(d){d.public()}else{.None}
+}
+pub fn NodePublic.equal(a:NodePublic,b:NodePublic)->bool{a.hex==b.hex}
+pub fn DiscoPublic.equal(a:DiscoPublic,b:DiscoPublic)->bool{a.key.equal(b.key)}
+pub fn new_private_key()->Option<PrivateKey> needs {IdentityDependency,CryptoDependency}{
+ let .Some(k)=new_node_private() else{return .None}
+ let .Some(n)=k.public() else{return .None}
+ let .Some(d)=disco_public_for_node(k) else{return .None}
+ let .Some(p)=new_preshared_key() else{return .None}
+ let ci=ConnInfo {server_public:move n,server_disco_public:move d,psk:p.marshal_binary(),hybrid:false,regions:[],region_id:0}
+ .Some(PrivateKey {private_key:move k,connection:move ci})
+}
+pub fn identity_self_check(k:PrivateKey)->bool needs {IdentityDependency,CryptoDependency}{
+ let .Some(n)=k.private_key.public() else{return false}
+ let .Some(d)=disco_public_for_node(k.private_key) else{return false}
+ n.equal(k.connection.server_public)&&d.equal(k.connection.server_disco_public)&&!psk_vec_is_zero(k.connection.psk)&&k.connection.regions.len()==0&&k.connection.region_id==0&&!k.connection.hybrid
+}

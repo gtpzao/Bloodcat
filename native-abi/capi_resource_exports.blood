@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Experimental resource definitions in the process-local ABI registry.
+// No server start, dial, or external service access occurs here.
+namespace bloodcat
+priv struct CapiAbiResult{pub code:i64,pub handle:u64,pub text:str,pub error:str}
+priv fn capi_abi_resource_fail(code:i64,error:str)->CapiAbiResult{CapiAbiResult{code:code,handle:0,text:"",error:error.clone()}}
+priv fn capi_abi_normalize_resource(kind:str,raw:str)->CapiAbiResult needs {NetParseDependency,CborBridge,CryptoDependency,IdentityDependency,DerpJSONDependency}{
+ let o=std.json.object();o.push("kind",.Str{value:kind.clone()})
+ if kind=="client"{
+  let res=capi_define_client(raw);if res is .Invalid{error}{return capi_abi_resource_fail(CAPI_INVALID_ARGUMENT,error)}
+  let .Ready{config}=res else{return capi_abi_resource_fail(CAPI_FAILURE,"client setup failed")};let .Some(k)=config.configured_key.clone() else{return capi_abi_resource_fail(CAPI_FAILURE,"client key setup failed")};let .Some(pub)=k.public() else{return capi_abi_resource_fail(CAPI_FAILURE,"client key setup failed")}
+  o.push("key",.Str{value:node_private_text(k)});o.push("public_key",.Str{value:pub.text()});o.push("address",.Str{value:config.server.clone()});o.push("derp_map_url",.Str{value:config.derp_url.clone()})
+ }else{
+  let res=capi_define_server(raw);if res is .Invalid{error}{return capi_abi_resource_fail(CAPI_INVALID_ARGUMENT,error)}
+  let .Ready{definition}=res else{return capi_abi_resource_fail(CAPI_FAILURE,"server setup failed")};let cfg=definition.config;let .Some(k)=cfg.key.clone() else{return capi_abi_resource_fail(CAPI_FAILURE,"server key setup failed")};let .Some(pub)=k.public() else{return capi_abi_resource_fail(CAPI_FAILURE,"server key setup failed")}
+  o.push("key",.Str{value:node_private_text(k)});o.push("public_key",.Str{value:pub.text()});o.push("psk",.Str{value:cfg.psk.marshal_text()});o.push("region",if cfg.region_json is .Some(raw_region){std.json.decode<std.json.Value>(raw_region)??.Null}else{.Null});o.push("region_id",w_json_int(cfg.region_id));o.push("udp_idle_ns",w_json_int(cfg.udp_idle_ns));o.push("derp_map_url",.Str{value:cfg.derp_url.clone()})
+  let keys:Vec<str>=[];for k in definition.allowed{keys.push(k.text())};o.push("allowed_clients",std.json.decode<std.json.Value>(std.json.encode(keys))??.Null)
+ };CapiAbiResult{code:0,handle:0,text:std.json.encode(o.finish()),error:""}
+}
+priv fn capi_abi_new_resource(kind:str,raw:str)->CapiAbiResult needs {NetParseDependency,CborBridge,CryptoDependency,IdentityDependency,DerpJSONDependency,CapiStateSlot}{
+ let normalized=capi_abi_normalize_resource(kind,raw);if normalized.code!=0{return normalized}
+ for attempt in 0..128{
+  let slot=capi_abi_slot_read();if slot.code==-2{continue};if slot.code!=0{return capi_abi_resource_fail(CAPI_FAILURE,"registry operation failed")}
+  let .Some(envelope)=capi_abi_unpack(slot.raw) else{return capi_abi_resource_fail(CAPI_FAILURE,"registry operation failed")}
+  let .Some(r)=CapiRegistry.restore(envelope.registry_raw) else{return capi_abi_resource_fail(CAPI_FAILURE,"registry operation failed")}
+  let h=r.register(kind,0,CAPI_OK);let rows=envelope.resources.clone();if h.code==0{rows.insert(h.handle,normalized.text.clone())}
+  let next=capi_abi_pack(r,rows);CapiRegistry.dispose(move r);if h.code!=0{return capi_abi_resource_fail(h.code,"registry operation failed")}
+  let committed=capi_abi_slot_commit(slot.version,next);if committed==0{return CapiAbiResult{code:0,handle:h.handle,text:"",error:""}};if committed!=1{return capi_abi_resource_fail(CAPI_FAILURE,"registry operation failed")}
+ };capi_abi_resource_fail(CAPI_FAILURE,"registry operation failed")
+}
+priv fn capi_abi_use_error(code:i64)->str{if code==CAPI_INVALID_ARGUMENT{"incorrect tailcat handle type"}else if code==CAPI_TIMEOUT{"context deadline exceeded"}else if code==CAPI_CANCELLED{"context canceled"}else{capi_abi_state_error(code)}}
+priv fn capi_abi_info_read(h:u64,token:u64)->CapiAbiResult needs {CapiStateSlot,TimerDependency}{
+ for attempt in 0..128{
+  let slot=capi_abi_slot_read();if slot.code==-2{continue};if slot.code!=0{return capi_abi_resource_fail(CAPI_FAILURE,"registry operation failed")}
+  let .Some(envelope)=capi_abi_unpack(slot.raw) else{return capi_abi_resource_fail(CAPI_FAILURE,"registry operation failed")}
+  let .Some(r)=CapiRegistry.restore(envelope.registry_raw) else{return capi_abi_resource_fail(CAPI_FAILURE,"registry operation failed")}
+  let result=capi_abi_info_from(r,envelope.resources,h,token,TimerDependency.now_ns());CapiRegistry.dispose(move r);return result
+ };capi_abi_resource_fail(CAPI_FAILURE,"registry operation failed")
+}
+priv fn capi_abi_info_from(r:CapiRegistry,rows:Map<u64,str>,h:u64,token:u64,now:i64)->CapiAbiResult{
+ let .Some(entry)=r.borrow(h) else{return capi_abi_resource_fail(CAPI_CLOSED,"invalid or closed tailcat handle")}
+ let _=r.release(h);let q=r.token_context_at(token,now);let code=if q.code!=0{q.code}else{q.context};if code!=0{return capi_abi_resource_fail(code,capi_abi_use_error(code))}
+ if entry.kind=="server"{return capi_abi_resource_fail(CAPI_INVALID_ARGUMENT,"invalid argument: server has not started")}
+ if entry.kind!="client"{return capi_abi_resource_fail(CAPI_INVALID_ARGUMENT,"incorrect tailcat handle type")}
+ let raw=rows.get(h)??"";let v=std.json.decode<std.json.Value>(raw)??.Null;let pubkey=w_text(v,"public_key");if pubkey==""{return capi_abi_resource_fail(CAPI_FAILURE,"registry operation failed")}
+ let o=std.json.object();o.push("public_key",.Str{value:pubkey});CapiAbiResult{code:0,handle:0,text:std.json.encode(o.finish()),error:""}
+}
+priv fn capi_abi_write_new(kind:str,raw:Option<std.ffi.CStr>,out:Option<std.ffi.MutPtr<u64>>,err:Option<std.ffi.MutPtr<std.ffi.MutPtr<u8>>>)->i32 needs {CapiHeap,NetParseDependency,CborBridge,CryptoDependency,IdentityDependency,DerpJSONDependency,CapiStateSlot,std.Unsafe}{
+ capi_slot_clear(err);let .Some(h)=out else{return capi_abi_fail(err,CAPI_INVALID_ARGUMENT,"invalid argument")};h.write(0)
+ let config=if raw is .Some(c){c.to_str()??""}else{""};let res=capi_abi_new_resource(kind,config);if res.code!=0{return capi_abi_fail(err,res.code,res.error)};h.write(res.handle);0
+}
+@export("bloodcat_snapshot_client_new") pub fn tc_client_new(config:Option<std.ffi.CStr>,out:Option<std.ffi.MutPtr<u64>>,err:Option<std.ffi.MutPtr<std.ffi.MutPtr<u8>>>)->i32{
+ provide {CapiHeap,NetParseDependency,CborBridge,CryptoDependency,IdentityDependency,DerpJSONDependency,CapiStateSlot,std.Unsafe}{capi_abi_write_new("client",config,out,err)}
+}
+@export("bloodcat_snapshot_server_new") pub fn tc_server_new(config:Option<std.ffi.CStr>,out:Option<std.ffi.MutPtr<u64>>,err:Option<std.ffi.MutPtr<std.ffi.MutPtr<u8>>>)->i32{
+ provide {CapiHeap,NetParseDependency,CborBridge,CryptoDependency,IdentityDependency,DerpJSONDependency,CapiStateSlot,std.Unsafe}{capi_abi_write_new("server",config,out,err)}
+}
+@export("bloodcat_snapshot_info") pub fn tc_info(h:u64,token:u64,out:Option<std.ffi.MutPtr<std.ffi.MutPtr<u8>>>,err:Option<std.ffi.MutPtr<std.ffi.MutPtr<u8>>>)->i32{
+ provide {CapiHeap,CapiStateSlot,TimerDependency,std.Unsafe}{
+  capi_slot_clear(err);if out is .None{return capi_abi_fail(err,CAPI_INVALID_ARGUMENT,"invalid argument")};capi_slot_clear(out)
+  let res=capi_abi_info_read(h,token);if res.code!=0{return capi_abi_fail(err,res.code,res.error)}
+  if !capi_slot_store(out,res.text){return capi_abi_fail(err,CAPI_FAILURE,"allocation failure")};0
+ }
+}
+priv fn capi_abi_allow_server(h:u64,token:u64,text:str)->CapiAbiResult needs {CapiStateSlot,TimerDependency}{
+ let .Some(k)=capi_public_key(text) else{return capi_abi_resource_fail(CAPI_INVALID_ARGUMENT,"invalid argument")}
+ for attempt in 0..128{
+  let slot=capi_abi_slot_read();if slot.code==-2{continue};if slot.code!=0{return capi_abi_resource_fail(CAPI_FAILURE,"registry operation failed")}
+  let .Some(envelope)=capi_abi_unpack(slot.raw) else{return capi_abi_resource_fail(CAPI_FAILURE,"registry operation failed")}
+  let .Some(r)=CapiRegistry.restore(envelope.registry_raw) else{return capi_abi_resource_fail(CAPI_FAILURE,"registry operation failed")}
+  let lease=r.begin_lease_at(h,token,"server",TimerDependency.now_ns())
+  if lease is .Invalid{code}{CapiRegistry.dispose(move r);return capi_abi_resource_fail(code,capi_abi_use_error(code))}
+  let .Ready{lease:active}=lease else{CapiRegistry.dispose(move r);return capi_abi_resource_fail(CAPI_FAILURE,"registry operation failed")}
+  let rows=envelope.resources.clone();let v=std.json.decode<std.json.Value>(rows.get(h)??"")??.Null
+  let o=std.json.object();let allowed:Vec<str>=[]
+  if (v.get("allowed_clients")??.Null) is .List{items}{for i in 0..items.len(){allowed.push(items.get(i).as_str()??"")}}
+  let seen=false;for key in allowed{if key==k.text(){seen=true}};if !seen{allowed.push(k.text())}
+  if v is .Object{keys,values}{for i in 0..keys.len(){let name=keys.get(i);if name!="allowed_clients"{o.push(name.clone(),values.get(i).clone())}}}
+  o.push("allowed_clients",std.json.decode<std.json.Value>(std.json.encode(allowed))??.Null);rows.insert(h,std.json.encode(o.finish()));let _=r.end_lease(active,CAPI_OK)
+  let next=capi_abi_pack(r,rows);CapiRegistry.dispose(move r);let committed=capi_abi_slot_commit(slot.version,next);if committed==0{return CapiAbiResult{code:0,handle:0,text:"",error:""}};if committed!=1{return capi_abi_resource_fail(CAPI_FAILURE,"registry operation failed")}
+ };capi_abi_resource_fail(CAPI_FAILURE,"registry operation failed")
+}
+@export("bloodcat_snapshot_server_allow_client") pub fn tc_server_allow_client(h:u64,token:u64,key_text:Option<std.ffi.CStr>,err:Option<std.ffi.MutPtr<std.ffi.MutPtr<u8>>>)->i32{
+ provide {CapiHeap,CapiStateSlot,TimerDependency,std.Unsafe}{
+  capi_slot_clear(err);let text=if key_text is .Some(c){c.to_str()??""}else{""};let r=capi_abi_allow_server(h,token,text);if r.code!=0{return capi_abi_fail(err,r.code,r.error)};0
+ }
+}
+priv fn capi_abi_drain_prestart(h:u64,token:u64)->CapiAbiResult needs {CapiStateSlot,TimerDependency}{
+ for attempt in 0..128{
+  let slot=capi_abi_slot_read();if slot.code==-2{continue};if slot.code!=0{return capi_abi_resource_fail(CAPI_FAILURE,"registry operation failed")}
+  let .Some(envelope)=capi_abi_unpack(slot.raw) else{return capi_abi_resource_fail(CAPI_FAILURE,"registry operation failed")}
+  let .Some(r)=CapiRegistry.restore(envelope.registry_raw) else{return capi_abi_resource_fail(CAPI_FAILURE,"registry operation failed")}
+  let .Some(entry)=r.borrow(h) else{CapiRegistry.dispose(move r);return capi_abi_resource_fail(CAPI_CLOSED,"invalid or closed tailcat handle")}
+  let _=r.release(h);let q=r.token_context_at(token,TimerDependency.now_ns());let code=if q.code!=0{q.code}else{q.context};CapiRegistry.dispose(move r)
+  if code!=0{return capi_abi_resource_fail(code,capi_abi_use_error(code))}
+  if entry.kind!="client"&&entry.kind!="server"{return capi_abi_resource_fail(CAPI_INVALID_ARGUMENT,"incorrect tailcat handle type")}
+  return CapiAbiResult{code:0,handle:0,text:"",error:""}
+ };capi_abi_resource_fail(CAPI_FAILURE,"registry operation failed")
+}
+@export("bloodcat_snapshot_drain") pub fn tc_drain(h:u64,token:u64,err:Option<std.ffi.MutPtr<std.ffi.MutPtr<u8>>>)->i32{
+ provide {CapiHeap,CapiStateSlot,TimerDependency,std.Unsafe}{
+  capi_slot_clear(err);let r=capi_abi_drain_prestart(h,token);if r.code!=0{return capi_abi_fail(err,r.code,r.error)};0
+ }
+}

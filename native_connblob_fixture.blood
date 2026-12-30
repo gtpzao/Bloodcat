@@ -1,0 +1,26 @@
+// Compatibility aliases against a real started guarded native server.
+namespace bloodcat
+pub fn native_connblob_case(v:std.json.Value)->str needs {IdentityDependency,CryptoDependency,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,NetworkMapDependency,EngineTransportDependency,PeerCallbacksDependency,DERPQueueDependency,FlowQueueDependency,CborBridge,EngineEndpointStatusDependency,DerpJSONDependency,HTTPBytesDependency,BoundedIO,NetcheckDependency,RendezvousDependency,NetParseDependency}{
+ let cache=DerpCache.new();let q=derp_queue_new();if q==0{DerpCache.close(move cache);return "null"}
+ let owner=NativeServerOwner.new(q,0)
+ let out=native_connblob_inner(v,owner,cache)
+ NativeServerOwner.dispose(move owner);DerpCache.close(move cache);let _=DERPQueueDependency.close(q);out
+}
+priv fn native_connblob_inner(v:std.json.Value,owner:NativeServerOwner,cache:DerpCache)->str needs {IdentityDependency,CryptoDependency,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,NetworkMapDependency,EngineTransportDependency,PeerCallbacksDependency,DERPQueueDependency,FlowQueueDependency,CborBridge,EngineEndpointStatusDependency,DerpJSONDependency,HTTPBytesDependency,BoundedIO,NetcheckDependency,RendezvousDependency,NetParseDependency}{
+ provide {ServerEngine.NativeIsolated(owner),DerpStore.Memory(cache)}{
+  let node=NodePrivate.from_raw32(disco_json_bytes(v.get("key")??.Null));let psk=PresharedKey.from_binary(disco_json_bytes(v.get("psk")??.Null))??PresharedKey.zero()
+  let cfg=ServerStartConfig {started:false,udp_idle_ns:0,key:node,psk:psk,disable_psk:false,hybrid:w_bool(v,"hybrid"),region_json:.Some(std.json.encode(v.get("region")??.Null)),region_id:1,derp_url:""}
+  let f=ServerFilterConfig {addr_prefix:"",tcp_ports:.Some([]),udp_ports:.Some([]),tcp_listeners:[],udp_listeners:[],on_udp:false,tcp_forward:false,udp_forward:false}
+  let runtime=ServerRuntime.new();let error=runtime.start(0,cfg,f,true)
+  let addr=runtime.tailcat_addr()??"";let blob=runtime.conn_blob()??""
+  let raw_equal=false;let parsed_equal=false;let conn_blob=""
+  if addr!=""{
+   if parse_addr_raw(addr) is .Some(a){if parse_conn_blob_raw(blob) is .Some(b){raw_equal=std.json.encode(wire_conn_raw_json(a))==std.json.encode(wire_conn_raw_json(b))}}
+   if parse_addr(addr) is .Ok {conn:a}{if parse_conn_blob(blob) is .Ok {conn:b}{parsed_equal=std.json.encode(conn_json(a))==std.json.encode(conn_json(b));conn_blob=conn_info_conn_blob(b)??""}}
+  }
+  let h=owner.handle();runtime.close();let closed=h!=0&&SystemDependency.step(h,10)== -1
+  ServerRuntime.dispose(move runtime)
+  let o=std.json.object();o.push("error",.Str {value:error.clone()});o.push("addr",.Str {value:addr.clone()});o.push("blob",.Str {value:blob.clone()});o.push("conn_blob",.Str {value:conn_blob.clone()});o.push("raw_equal",.Bool {value:raw_equal});o.push("parsed_equal",.Bool {value:parsed_equal});o.push("closed",.Bool {value:closed});std.json.encode(o.finish())
+ }
+}
+

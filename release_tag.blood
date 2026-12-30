@@ -1,0 +1,34 @@
+// SPDX-License-Identifier: BSD-3-Clause
+namespace bloodcat
+pub fn release_tag_version(raw:str)->Option<str>{
+ let s=if raw.starts_with("v"){raw[1..raw.len()].clone()}else{raw.clone()}
+ let dash=s.len();for i in 0..s.len(){if s.byte(i)==45u8{dash=i;break}}
+ let base=s[0..dash].clone();let parts=std.text.split(base,".");if parts.len()!=3{return .None}
+ for p in parts{if p.len()==0{return .None};for i in 0..p.len(){let c=p.byte(i);if c<48u8||c>57u8{return .None}}}
+ if dash<s.len(){if dash+1==s.len(){return .None};for i in dash+1..s.len(){let c=s.byte(i);if !((c>=48u8&&c<=57u8)||(c>=65u8&&c<=90u8)||(c>=97u8&&c<=122u8)||c==45u8||c==46u8){return .None}}}
+ .Some("v$s")
+}
+pub enum ReleaseGitResult{Ready{stdout:str},Invalid}
+pub fn release_git(args:Vec<str>)->ReleaseGitResult needs {std.sys.Process}{
+ let c=std.sys.command("git");for a in args{std.sys.arg(mut c,a)}
+ try{let output=std.sys.Process.run(c)?;.Ready{stdout:output.stdout.clone()}}catch{_=>.Invalid}
+}
+pub fn execute_release_tag(args:Vec<str>)->str needs {std.sys.Process,std.sys.Stdio}{
+ let values:Vec<str>=[];for a in args{if a!="release-tag"{values.push(a.clone())}}
+ if values.len()!=1{return "usage: bloodcat release-tag <version> (e.g. v0.1.0)"}
+ let raw=values.get(0)??"";let .Some(tag)=release_tag_version(raw) else{return "release-tag: invalid version; want something like v0.1.0"}
+ if release_git(["config","--get","user.signingkey"]) is .Invalid{return "release-tag: git user.signingkey is not set"}
+ let ref="refs/tags/$tag";std.sys.Stdio.write_out("Checking whether $tag already exists on origin...\n")??()
+ let remote=release_git(["ls-remote","--tags","origin",ref.clone()]);if remote is .Invalid{return "release-tag: unable to check origin"}
+ if remote is .Ready{stdout}{if std.text.trim(stdout)!=""{return "release-tag: tag $tag already exists on origin"}}
+ if release_git(["rev-parse","-q","--verify",ref]) is .Ready{..}{std.sys.Stdio.write_out("Replacing existing unpushed local tag $tag.\n")??()}
+ if release_git(["-c","gpg.format=ssh","tag","-s","-f","-m","bloodcat $tag",tag.clone()]) is .Invalid{return "release-tag: signed tag creation failed"}
+ std.sys.Stdio.write_out("Created signed tag $tag. To push it and start the release:\n  git push origin $tag\n")??();""
+}
+test "Release tag native parser preserves original semver and prerelease validation"{
+ for v in ["0.1.0","v0.1.0","v01.0.3","1.2.3-rc.1","1.2.3-a-b"]{assert release_tag_version(v) is .Some(_)}
+ for v in ["","v","vv1.2.3","1.2","1.2.3+build","1.2.3-","1.2.3-rc_1","1..3","1.2.3/evil"]{assert release_tag_version(v) is .None}
+ assert release_tag_version("0.1.0")==.Some("v0.1.0")
+}
+
+

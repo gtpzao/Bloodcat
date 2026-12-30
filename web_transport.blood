@@ -1,0 +1,36 @@
+// Native web handler request dispatcher on a generic HTTP transport.
+namespace bloodcat
+extern service WebHTTPDependency{fn request(@ptr in_data:[u8],n:u64,@ptr mut out_data:[u8],cap:u64)->i64="bc_web_transport";}
+pub fn web_transport(v:std.json.Value)->std.json.Value needs {WebHTTPDependency}{
+ let input=wire_request(std.json.encode(v));let cap=65536u64;let out:Vec<u8>=Vec.filled(cap,0u8);let n=WebHTTPDependency.request(input.view_of(),input.len(),mut out.view_of_mut(),cap)
+ if n<0||n>out.len().to_i64(){return .Null}
+ std.json.decode<std.json.Value>(std.text.from_utf8(out.slice(0,n.to_u64()))??"")??.Null
+}
+pub fn web_transport_stat(root:str)->Option<WebDistSizes> needs {WebHTTPDependency}{
+ let q=std.json.object();q.push("Op",.Str{value:"stat"});q.push("Root",.Str{value:root.clone()});q.push("Files",std.json.decode<std.json.Value>("[\"index.html\",\"app.js\",\"wasm_exec.js\",\"main.wasm\",\"main.wasm.zst\",\"main.wasm.gz\"]")??.Null)
+ let v=web_transport(q.finish());web_dist_sizes(v.get("sizes")??.Null)
+}
+pub fn web_transport_open(root:str,listen:str)->std.json.Value needs {WebHTTPDependency}{let q=std.json.object();q.push("Op",.Str{value:"open"});q.push("Root",.Str{value:root.clone()});q.push("Listen",.Str{value:listen.clone()});web_transport(q.finish())}
+pub fn web_transport_next(server:i64)->std.json.Value needs {WebHTTPDependency}{let q=std.json.object();q.push("Op",.Str{value:"next"});q.push("Server",w_json_int(server));web_transport(q.finish())}
+pub fn web_transport_reply(server:i64,request:i64,plan:WebAssetPlan)->std.json.Value needs {WebHTTPDependency}{
+ let q=std.json.object();q.push("Op",.Str{value:"reply"});q.push("Server",w_json_int(server));q.push("Request",w_json_int(request));q.push("Status",w_json_int(plan.status));q.push("File",.Str{value:plan.file.clone()});q.push("Headers",plan.headers.clone());web_transport(q.finish())
+}
+pub fn web_transport_close(server:i64)->std.json.Value needs {WebHTTPDependency}{let q=std.json.object();q.push("Op",.Str{value:"close"});q.push("Server",w_json_int(server));web_transport(q.finish())}
+pub fn run_web_dist_fixture(data:str) needs {WebHTTPDependency,std.sys.Stdio,TimerDependency}{
+ let v=std.json.decode<std.json.Value>(data)??.Null;let root=w_text(v,"root");let listen=w_text(v,"listen");let count=w_int(v,"count")
+ if count<=0||count>256{std.sys.Stdio.write_out("invalid request budget\n")??();return}
+ let .Some(sizes)=web_transport_stat(root) else{std.sys.Stdio.write_out("webdemo: incomplete dist\n")??();return}
+ let opened=web_transport_open(root,listen);let server=w_int(opened,"server");if server<=0{std.sys.Stdio.write_out("webdemo: listener failed\n")??();return}
+ let address=w_text(opened,"address");std.sys.Stdio.write_out("ready $address\n")??()
+ let completed=0i64;let until=TimerDependency.now_ns()+20000000000i64
+ while completed<count&&TimerDependency.now_ns()<until{let req=web_transport_next(server);let id=w_int(req,"request");if id<=0{if w_text(req,"error")!=""{break};continue}
+  let plan=web_asset_plan(sizes,w_text(req,"method"),w_text(req,"path"),w_text(req,"accept_encoding"));let q=web_transport_reply(server,id,plan);if w_bool(q,"ok"){completed+=1}
+ }
+ let _=web_transport_close(server);std.sys.Stdio.write_out("done $completed\n")??()
+}
+
+
+
+pub fn web_transport_proxy(server:i64,request:i64,url:str,mode:str)->std.json.Value needs {WebHTTPDependency}{
+ let q=std.json.object();q.push("Op",.Str{value:"reply"});q.push("Server",w_json_int(server));q.push("Request",w_json_int(request));q.push("UpstreamURL",.Str{value:url.clone()});q.push("UpstreamMode",.Str{value:mode.clone()});web_transport(q.finish())
+}

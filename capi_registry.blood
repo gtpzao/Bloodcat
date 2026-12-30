@@ -1,0 +1,171 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// C API registry state and lifetime policy. Resource IO and cancellation adapters separate.
+namespace bloodcat
+pub const CAPI_OK:i64=0
+pub const CAPI_INVALID_ARGUMENT:i64=1
+pub const CAPI_CLOSED:i64=2
+pub const CAPI_TIMEOUT:i64=3
+pub const CAPI_CANCELLED:i64=4
+pub const CAPI_FAILURE:i64=5
+pub const CAPI_EOF:i64=6
+pub struct CapiEntry{pub id:u64,pub parent:u64,pub kind:str,pub context_status:i64,pub active:u64,pub deadline:i64,pub has_deadline:bool,pub native_id:u64,pub network:i64}
+priv struct CapiRegistryState{pub next:u64,pub entries:Map<u64,CapiEntry>,pub retired:Map<u64,CapiEntry>}
+pub struct CapiRegistry{priv state:std.sync.Mutex<CapiRegistryState>}
+pub fn CapiRegistry.new()->CapiRegistry{CapiRegistry{state:std.sync.Mutex.new(CapiRegistryState{next:0,entries:Map.new(),retired:Map.new()})}}
+pub struct CapiHandleResult{pub handle:u64,pub code:i64}
+pub fn capi_error_code(kind:str)->i64{
+ if kind=="ok"{return CAPI_OK};if kind=="eof"||kind=="wrapped_eof"{return CAPI_EOF}
+ if kind=="argument"||kind=="type"{return CAPI_INVALID_ARGUMENT};if kind=="handle"||kind=="closed"||kind=="wrapped_handle"{return CAPI_CLOSED}
+ if kind=="timeout"||kind=="net_timeout"{return CAPI_TIMEOUT};if kind=="cancelled"{return CAPI_CANCELLED};CAPI_FAILURE
+}
+pub fn CapiRegistry.register(r:CapiRegistry,kind:str,parent:u64,status:i64)->CapiHandleResult {r.register_native(kind,parent,status,0,0)}
+pub fn CapiRegistry.register_native(r:CapiRegistry,kind:str,parent:u64,status:i64,native_id:u64,network:i64)->CapiHandleResult {
+ r.state.with(|mut s:CapiRegistryState|->CapiHandleResult{
+  if parent!=0&&!s.entries.contains(parent){return CapiHandleResult{handle:0,code:CAPI_CLOSED}}
+  if s.next==std.u64.MAX{return CapiHandleResult{handle:0,code:CAPI_FAILURE}}
+  s.next+=1;let id=s.next;s.entries.insert(id,CapiEntry{id:id,parent:parent,kind:kind.clone(),context_status:status,active:0,deadline:0,has_deadline:false,native_id:native_id,network:network})
+  CapiHandleResult{handle:id,code:CAPI_OK}
+ })
+}
+pub fn CapiRegistry.new_token_at(r:CapiRegistry,timeout:i64,now:i64)->CapiHandleResult{
+ if timeout< -1{return CapiHandleResult{handle:0,code:CAPI_INVALID_ARGUMENT}};let h=r.register("token",0,if timeout==0{CAPI_TIMEOUT}else{CAPI_OK});if h.code==0&&timeout>=0{r.state.with(|mut s:CapiRegistryState|{if s.entries.get_cloned(h.handle) is .Some(e){e.has_deadline=true;e.deadline=now.saturating_add(timeout);s.entries.insert(h.handle,e)};()})};h
+}
+pub fn CapiRegistry.new_token(r:CapiRegistry,timeout:i64)->CapiHandleResult{r.new_token_at(timeout,0)}
+pub fn CapiRegistry.borrow(r:CapiRegistry,id:u64)->Option<CapiEntry>{
+ r.state.with(|mut s:CapiRegistryState|->Option<CapiEntry>{let .Some(e)=s.entries.get_cloned(id) else{return .None};e.active+=1;s.entries.insert(id,e.clone());.Some(e)})
+}
+pub fn CapiRegistry.release(r:CapiRegistry,id:u64)->bool{
+ r.state.with(|mut s:CapiRegistryState|->bool{
+  if s.entries.get_cloned(id) is .Some(e){if e.active==0{return false};e.active-=1;s.entries.insert(id,e);return true}
+  if s.retired.get_cloned(id) is .Some(e){if e.active==0{return false};e.active-=1;s.retired.insert(id,e);return true};false
+ })
+}
+pub fn CapiRegistry.cancel_at(r:CapiRegistry,id:u64,now:i64)->i64{
+ r.state.with(|mut s:CapiRegistryState|->i64{let .Some(e)=s.entries.get_cloned(id) else{return CAPI_CLOSED};if e.kind!="token"{return CAPI_INVALID_ARGUMENT};if e.context_status==CAPI_OK{e.context_status=if e.has_deadline&&now>=e.deadline{CAPI_TIMEOUT}else{CAPI_CANCELLED};s.entries.insert(id,e)};CAPI_OK})
+}
+pub fn CapiRegistry.cancel(r:CapiRegistry,id:u64)->i64{r.cancel_at(id,0)}
+pub struct CapiContextResult{pub code:i64,pub context:i64}
+pub fn CapiRegistry.token_context_at(r:CapiRegistry,id:u64,now:i64)->CapiContextResult{
+ if id==0{return CapiContextResult{code:CAPI_OK,context:CAPI_OK}}
+ r.state.with(|mut s:CapiRegistryState|->CapiContextResult{let .Some(e)=s.entries.get_cloned(id) else{return CapiContextResult{code:CAPI_CLOSED,context:0}};if e.kind!="token"{return CapiContextResult{code:CAPI_INVALID_ARGUMENT,context:0}};CapiContextResult{code:CAPI_OK,context:if e.context_status==CAPI_OK&&e.has_deadline&&now>=e.deadline{CAPI_TIMEOUT}else{e.context_status}}})
+}
+pub fn CapiRegistry.token_context(r:CapiRegistry,id:u64)->CapiContextResult{r.token_context_at(id,0)}
+pub fn CapiRegistry.use_check(r:CapiRegistry,id:u64,token:u64,kind:str)->i64{
+ let .Some(e)=r.borrow(id) else{return CAPI_CLOSED};let code=if e.kind!=kind{CAPI_INVALID_ARGUMENT}else{let q=r.token_context(token);if q.code!=0{q.code}else{q.context}};let _=r.release(id);code
+}
+pub fn CapiRegistry.retire_tree(r:CapiRegistry,id:u64)->Vec<CapiEntry>{
+ r.state.with(|mut s:CapiRegistryState|->Vec<CapiEntry>{
+  let retired:Vec<CapiEntry>=[];if !s.entries.contains(id){return retired};let pending:Vec<u64>=[id]
+  // Discover descendants while holding one lock; no callbacks under that lock.
+  let j=0u64;while j<pending.len(){let parent=pending.get(j)??0;for e in s.entries.values(){if e.parent==parent{pending.push(e.id)}};j+=1}
+  let n=pending.len();while n>0{n-=1;let h=pending.get(n)??0;if s.entries.remove(h) is .Some(e){s.retired.insert(h,e.clone());retired.push(e)}}
+  retired
+ })
+}
+pub fn CapiRegistry.finalize_retired(r:CapiRegistry,id:u64)->bool{
+ r.state.with(|mut s:CapiRegistryState|->bool{let .Some(e)=s.retired.get_cloned(id) else{return false};if e.active!=0{return false};let _=s.retired.remove(id);true})
+}
+pub fn CapiRegistry.close_idle_tree(r:CapiRegistry,id:u64)->i64{
+ let entries=r.retire_tree(id);if entries.len()==0{return CAPI_CLOSED}
+ for e in entries{if !r.finalize_retired(e.id){return CAPI_FAILURE}};CAPI_OK
+}
+pub fn CapiRegistry.dispose(move r:CapiRegistry){let _=std.sync.Mutex.into_inner(move r.state)}
+priv fn capi_fixture_handle(labels:Map<u64,u64>,label:u64)->u64{if label==0{0}else{labels.get(label)??std.u64.MAX}}
+pub fn capi_registry_case(v:std.json.Value)->str{capi_registry_case_mode(v,false)}
+pub fn capi_registry_snapshot_case(v:std.json.Value)->str{capi_registry_case_mode(v,true)}
+priv fn capi_registry_case_mode(v:std.json.Value,persist:bool)->str{
+ if w_text(v,"op")=="error"{let n=w_int(v,"kind");let kinds:Vec<str>=["ok","eof","argument","type","handle","closed","timeout","cancelled","failure","wrapped_eof","wrapped_handle"];return std.json.encode(std.json.Value.from_i64(capi_error_code(kinds.get(n.to_u64())??"failure")))}
+ let r=CapiRegistry.new();let labels:Map<u64,u64>=Map.new();let rows:Vec<std.json.Value>=[]
+ if (v.get("ops")??.Null) is .List{items}{for i in 0..items.len(){let q=items.get(i);let op=w_text(q,"op");let id=capi_fixture_handle(labels,w_int(q,"id").to_u64());let parent=capi_fixture_handle(labels,w_int(q,"parent").to_u64());let token=capi_fixture_handle(labels,w_int(q,"token").to_u64());let o=std.json.object();let code=0i64
+  if op=="resource"||op=="token"{let x=if op=="resource"{r.register("dummy",parent,CAPI_OK)}else{r.new_token(w_int(q,"timeout"))};code=x.code;if code==0{let label=w_int(q,"label");labels.insert(label.to_u64(),x.handle);o.push("label",std.json.Value.from_i64(label))}}
+  else if op=="cancel"{code=r.cancel(id)}else if op=="close"{code=r.close_idle_tree(id)}else if op=="use"||op=="use_wrong"{code=r.use_check(id,token,if op=="use"{"dummy"}else{"wrong"})}
+  else if op=="token_ctx"{let x=r.token_context(id);code=x.code;if code==0{o.push("context",std.json.Value.from_i64(x.context))}}else if op=="borrow"{if r.borrow(id) is .Some{..}{let _=r.release(id);code=CAPI_OK}else{code=CAPI_CLOSED}}
+  o.push("code",std.json.Value.from_i64(code));rows.push(o.finish());if persist{let raw=r.snapshot();CapiRegistry.dispose(move r);let .Some(next)=CapiRegistry.restore(raw) else{return "null"};r=move next}
+ }};CapiRegistry.dispose(move r);std.json.encode(rows)
+}
+
+// Blocking gate and two-phase retirement. Callbacks run outside the registry lock.
+pub struct CapiGate{priv held:std.sync.Mutex<bool>}
+pub fn CapiGate.new()->CapiGate{CapiGate{held:std.sync.Mutex.new(false)}}
+pub fn CapiGate.try_lock(g:CapiGate)->bool{g.held.with(|mut b:bool|->bool{if b{return false};b=true;true})}
+pub fn CapiGate.is_held(g:CapiGate)->bool{g.held.with(|mut b:bool|->bool{b})}
+pub fn CapiGate.unlock(g:CapiGate){g.held.with(|mut b:bool|{b=false;()})}
+pub fn CapiGate.dispose(move g:CapiGate){let _=std.sync.Mutex.into_inner(move g.held)}
+priv fn capi_context_code(ctx:u64)->i64 needs {ContextStatusDependency}{
+ let x=ContextStatusDependency.status(ctx);if x==0{CAPI_OK}else if x==1{CAPI_CANCELLED}else if x==2{CAPI_TIMEOUT}else{CAPI_CLOSED}
+}
+pub fn CapiGate.lock(g:CapiGate,ctx:u64)->i64 needs {ContextStatusDependency,TimerDependency}{
+ while true{let s=capi_context_code(ctx);if s!=CAPI_OK{return s};if g.try_lock(){let after=capi_context_code(ctx);if after!=CAPI_OK{g.unlock()};return after};let timer=TimerDependency.new(1000000);if timer==0{return CAPI_FAILURE};let _=TimerDependency.wait(timer);let _=TimerDependency.stop(timer)};CAPI_FAILURE
+}
+pub service CapiRetireHooks{fn cancel(e:CapiEntry)->();fn preclose(e:CapiEntry)->();fn finish(e:CapiEntry)->i64;}
+pub fn CapiRegistry.retire_and_wait(r:CapiRegistry,id:u64)->i64 needs {CapiRetireHooks,TimerDependency}{
+ let retired=r.retire_tree(id);if retired.len()==0{return CAPI_CLOSED}
+ for e in retired{CapiRetireHooks.cancel(e);CapiRetireHooks.preclose(e)}
+ let code=CAPI_OK
+ for e in retired{while !r.finalize_retired(e.id){let t=TimerDependency.new(1000000);if t==0{return CAPI_FAILURE};let _=TimerDependency.wait(t);let _=TimerDependency.stop(t)};let next=CapiRetireHooks.finish(e);code=capi_join_error_codes(code,next)}
+ code
+}
+priv layer CapiRetireHooks.Empty:CapiRetireHooks{fn cancel(e:CapiEntry)->(){()}fn preclose(e:CapiEntry)->(){()}fn finish(e:CapiEntry)->i64{CAPI_OK}}
+test "C API native gate respects cancellation and retirement runs outside the registry lock"{
+ provide {ContextStatusDependency,BoundedIO,TimerDependency,CapiRetireHooks.Empty}{
+  let g=CapiGate.new();let c=BoundedIO.context_timeout(0,1000);assert c!=0;assert g.lock(c)==CAPI_OK;let _=BoundedIO.context_cancel(c);assert g.lock(c)==CAPI_CANCELLED;g.unlock();assert g.try_lock();g.unlock();let _=BoundedIO.context_close(c);CapiGate.dispose(move g)
+  let r=CapiRegistry.new();let p=r.register("dummy",0,CAPI_OK);let child=r.register("dummy",p.handle,CAPI_OK)
+  assert r.retire_and_wait(p.handle)==CAPI_OK;assert r.borrow(child.handle) is .None;assert r.borrow(p.handle) is .None;CapiRegistry.dispose(move r)
+ }
+}
+
+priv fn capi_error_priority(code:i64)->i64{
+ if code==CAPI_EOF{6}else if code==CAPI_INVALID_ARGUMENT{5}else if code==CAPI_CLOSED{4}else if code==CAPI_TIMEOUT{3}else if code==CAPI_CANCELLED{2}else if code==CAPI_FAILURE{1}else{0}
+}
+pub fn capi_join_error_codes(a:i64,b:i64)->i64{if capi_error_priority(a)>=capi_error_priority(b){a}else{b}}
+test "C API joined close errors use original error classification priority"{
+ assert capi_join_error_codes(CAPI_FAILURE,CAPI_INVALID_ARGUMENT)==CAPI_INVALID_ARGUMENT
+ assert capi_join_error_codes(CAPI_CANCELLED,CAPI_TIMEOUT)==CAPI_TIMEOUT
+ assert capi_join_error_codes(CAPI_TIMEOUT,CAPI_CLOSED)==CAPI_CLOSED
+ assert capi_join_error_codes(CAPI_INVALID_ARGUMENT,CAPI_EOF)==CAPI_EOF
+ assert capi_join_error_codes(CAPI_OK,CAPI_FAILURE)==CAPI_FAILURE
+}
+pub service CapiResourceHooks{
+ fn cancel_entry(e:CapiEntry)->();fn cancel_token(e:CapiEntry)->();
+ fn close_connection(e:CapiEntry)->();fn close_listener(e:CapiEntry)->();
+ fn wait_connection(e:CapiEntry)->();fn close_client(e:CapiEntry)->i64;fn close_server(e:CapiEntry)->i64;
+}
+pub layer CapiRetireHooks.Typed:CapiRetireHooks needs {CapiResourceHooks}{
+ fn cancel(e:CapiEntry)->(){CapiResourceHooks.cancel_entry(e);if e.kind=="token"{CapiResourceHooks.cancel_token(e)}}
+ fn preclose(e:CapiEntry)->(){if e.kind=="connection"{CapiResourceHooks.close_connection(e)}else if e.kind=="listener"{CapiResourceHooks.close_listener(e)}}
+ fn finish(e:CapiEntry)->i64{if e.kind=="connection"{CapiResourceHooks.wait_connection(e);CAPI_OK}else if e.kind=="client"{CapiResourceHooks.close_client(e)}else if e.kind=="server"{CapiResourceHooks.close_server(e)}else{CAPI_OK}}
+}
+priv struct CapiHookTrace{priv events:std.sync.Mutex<Vec<str>>}
+priv fn CapiHookTrace.new()->CapiHookTrace{CapiHookTrace{events:std.sync.Mutex.new([])}}
+priv fn CapiHookTrace.add(t:CapiHookTrace,text:str){t.events.with(|mut rows:Vec<str>|{rows.push(text.clone());()})}
+priv fn CapiHookTrace.rows(t:CapiHookTrace)->Vec<str>{t.events.with(|mut rows:Vec<str>|->Vec<str>{rows.clone()})}
+priv fn CapiHookTrace.dispose(move t:CapiHookTrace){let _=std.sync.Mutex.into_inner(move t.events)}
+priv layer CapiResourceHooks.Trace(t:CapiHookTrace):CapiResourceHooks{
+ fn cancel_entry(e:CapiEntry)->(){t.add("cancel:${e.kind}")}
+ fn cancel_token(e:CapiEntry)->(){t.add("token:${e.kind}")}
+ fn close_connection(e:CapiEntry)->(){t.add("pre:${e.kind}")}
+ fn close_listener(e:CapiEntry)->(){t.add("pre:${e.kind}")}
+ fn wait_connection(e:CapiEntry)->(){t.add("finish:${e.kind}")}
+ fn close_client(e:CapiEntry)->i64{t.add("finish:${e.kind}");CAPI_INVALID_ARGUMENT}
+ fn close_server(e:CapiEntry)->i64{t.add("finish:${e.kind}");CAPI_FAILURE}
+}
+test "C API typed retirement closes connection and listener before finishing client and server"{
+ provide {TimerDependency}{
+  let r=CapiRegistry.new();let t=CapiHookTrace.new();let server=r.register("server",0,CAPI_OK);let client=r.register("client",server.handle,CAPI_OK);let connection=r.register("connection",client.handle,CAPI_OK);let listener=r.register("listener",server.handle,CAPI_OK);let token=r.register("token",server.handle,CAPI_OK)
+  let code=capi_trace_close(t,r,server.handle);assert code==CAPI_INVALID_ARGUMENT
+  for h in [server.handle,client.handle,connection.handle,listener.handle,token.handle]{assert !r.is_live(h)}
+  let rows=t.rows();assert rows.len()==11
+  let finish_started=false;let by_kind:Map<str,u64>=Map.new()
+  for i in 0..rows.len(){let text=rows.get(i)??"";assert !by_kind.contains(text);by_kind.insert(text.clone(),i);if text.starts_with("finish:"){finish_started=true}else{assert !finish_started}}
+  assert (by_kind.get("pre:connection")??99)<(by_kind.get("finish:connection")??0)
+  assert (by_kind.get("finish:connection")??99)<(by_kind.get("finish:client")??0)
+  assert (by_kind.get("finish:client")??99)<(by_kind.get("finish:server")??0)
+  assert by_kind.contains("token:token")&&by_kind.contains("pre:listener")
+  CapiHookTrace.dispose(move t);CapiRegistry.dispose(move r)
+ }
+}
+pub fn capi_join_case(v:std.json.Value)->str{std.json.encode(std.json.Value.from_i64(capi_join_error_codes(w_int(v,"a"),w_int(v,"b"))))}
+
+priv fn capi_trace_close(t:CapiHookTrace,r:CapiRegistry,h:u64)->i64 needs {TimerDependency}{provide {CapiResourceHooks.Trace(t),CapiRetireHooks.Typed}{r.retire_and_wait(h)}}
+
+pub fn CapiRegistry.resource_entry(r:CapiRegistry,h:u64)->Option<CapiEntry>{r.state.with(|mut s:CapiRegistryState|->Option<CapiEntry>{s.entries.get_cloned(h)})}

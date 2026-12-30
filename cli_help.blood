@@ -1,0 +1,56 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Native command tree, help routes and single-line version output.
+namespace bloodcat
+pub const BLOODCAT_VERSION:str="0.0.1"
+pub const TAILCAT_BASE_VERSION:str="0.8.0"
+pub fn bloodcat_version_line()->str{"bloodcat 0.0.1 (Tailcat 0.8.0)\n"}
+pub fn cli_help_target(args:Vec<str>)->Option<str>{
+ if args.len()==0{return .None}
+ if args.len()==1&&(args.get(0)??"")=="--serve"{return .Some("serve")}
+ let first=args.get(0)??"";if first=="help"{let next=args.get(1)??"root";return .Some(next)}
+ let command=cli_primary_command(args);let started=false;let skip=false
+ for a in args{
+  if skip{skip=false;continue};if a=="--"{break}
+  if a=="--key"||a=="--derpmap-url"||a=="--allow"||a=="--files"||a=="--listen"||a=="--ssh-authorized-keys"||a=="--region"||a=="--timeout"{skip=true;continue}
+  if a=="-h"||a=="--help"{return .Some(if command==""{"root"}else{command.clone()})}
+  if a.starts_with("-"){continue}
+  if !started{started=true;if command==""{break};continue}
+  if command=="ssh"||command=="socks"||command=="cp"{break}
+ }
+ .None
+}
+pub fn cli_help_text(command:str)->str{
+ if command=="root"{
+ return "Bloodcat - encrypted peer connectivity\nCompatible with Tailcat 0.8.0\n\nUSAGE\n  bloodcat [flags] <tc-addr> [port]\n  bloodcat [flags] <subcommand>\n\nSUBCOMMANDS\n  serve      expose ports or services\n  recv       receive files in a drop box\n  ping       probe connection and path\n  perf       measure throughput and latency\n  socks      start a SOCKS5 proxy\n  ssh        open a secure shell or command\n  cp         transfer files\n  ls         list files\n  forward    forward ports\n  browse     open a browser through a tunnel\n  parse      decode a connection address\n  resolve    resolve a connection address\n  genkey     generate or manage identity keys\n  printpub   print the selected public key\n  version    print version\n  readme     show project documentation\n  webdist    build the browser distribution\n  help       show help\n\nFLAGS\n  -h, --help        show help\n  --serve           legacy server mode\n  --key=<name>      selected identity (new = ephemeral)\n  --derpmap-url     DERP map URL\n  --verbose         verbose output\n  --json            JSON output where supported\n"
+ }
+ if command=="webdist"{return "Usage: bloodcat webdist -o <dir> [--web-dir <dir>] [--wasm <file>] [--runtime-js <file>] [--compiler <path>]\n"}
+ if command=="serve"{return "USAGE\n  bloodcat serve [flags] [ports or services] [-- command]\n\nSERVICES\n  all, exit-node, ssh, no-auth-ssh, files, exec, perf\n\nFLAGS\n  --allow              accepted client public keys (none denies all)\n  --full-address       embed relay details in address\n  --qr                 display connection QR\n  --files              directory:ro, :rw, :wo, or :wo+\n  --ssh-authorized-keys SSH public key sources\n  --psk                require pre-shared key\n  --hybrid             hybrid connection key agreement\n  --log                connection and peer logging\n  --key=<name>         identity\n  --derpmap-url        relay map URL\n  -h, --help           show help\n"}
+ if command=="perf"{return "USAGE\n  bloodcat perf [flags] <tc-addr>\n\nFLAGS\n  --udp\n  --reverse\n  --bidir\n  --time\n  --bytes\n  --parallel\n  --length\n  --bitrate\n  --interval\n  --timeout\n  --via-derp\n  --json\n\nThroughput over shared public relays is refused.\n"}
+ if command=="genkey"{return "USAGE\n  bloodcat genkey --key=<name> [flags]\n\nFLAGS\n  --key=<name>\n  --client\n  --region\n  --fixed-region\n  --embed-derp-map\n  --force\n  --delete\n  --list\n"}
+ if command=="socks"{return "USAGE\n  bloodcat socks [flags] [tc-addr] [command ...]\n\nFLAGS\n  --listen\n  --key\n  --derpmap-url\n\nA fixed server is optional for destinations whose hostname is a connection address.\n"}
+ if command=="ping"{return "USAGE\n  bloodcat ping [flags] <tc-addr>\n\nFLAGS\n  --until-direct\n  --timeout\n"}
+ if command=="recv"{return "USAGE\n  bloodcat recv [flags] [directory]\n\nFLAGS\n  --accept-dirs\n  --allow\n  --key\n  --qr\n"}
+ if command=="ssh"{return "USAGE\n  bloodcat ssh [flags] <tc-addr> [ssh arguments ...]\n"}
+ if command=="cp"{return "USAGE\n  bloodcat cp [-r] <source> <target>\n"}
+ if command=="ls"{return "USAGE\n  bloodcat ls [-l] <tc-addr>[:path]\n"}
+ if command=="forward"{return "USAGE\n  bloodcat forward [flags] <tc-addr> <mapping ...>\n"}
+ if command=="browse"{return "USAGE\n  bloodcat browse [flags] <tc-addr> [port]\n"}
+ if command=="parse"||command=="resolve"{return "USAGE\n  bloodcat $command <tc-addr>\n"}
+ if command=="printpub"{return "USAGE\n  bloodcat printpub --key=<name>\n"}
+ if command=="version"||command=="readme"{return "USAGE\n  bloodcat $command\n"}
+ "Unknown command $command; use bloodcat help.\n"
+}
+pub fn cli_help_entry(args:Vec<str>)->bool needs {std.sys.Stdio}{
+ if args.len()==1{let a=args.get(0)??"";if a=="version"||a=="--version"{std.sys.Stdio.write_out(bloodcat_version_line())??();return true}}
+ if cli_help_target(args) is .Some(command){std.sys.Stdio.write_out(cli_help_text(command))??();return true};false
+}
+test "CLI native help keeps server flags scoped and remote trailing arguments intact"{
+ assert cli_help_target(["-h"])==.Some("root")&&cli_help_target(["--serve"])==.Some("serve")
+ assert cli_help_target(["ssh","tcFixture","echo","--help"]) is .None
+ assert cli_help_target(["serve","exec","--","echo","--help"]) is .None
+ let root=cli_help_text("root");assert root.contains("SUBCOMMANDS")&&root.contains("perf")&&root.contains("--derpmap-url")&&!root.contains("\n  --allow")
+ let serve=cli_help_text("serve");assert serve.contains("bloodcat serve [flags]")&&serve.contains("--ssh-authorized-keys")&&serve.contains("--psk")
+ assert bloodcat_version_line().contains("0.8.0")
+}
+
+

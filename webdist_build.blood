@@ -1,0 +1,51 @@
+// SPDX-License-Identifier: BSD-3-Clause
+namespace bloodcat
+pub struct WebDistCompressed{pub gzip:Vec<u8>,pub zstd:Vec<u8>}
+pub fn webdist_compress(wasm:Vec<u8>)->WebDistCompressed{
+ WebDistCompressed{gzip:std.compress.gzip.compress(wasm.view_of()),zstd:std.compress.zstd.compress(wasm.view_of())}
+}
+pub fn webdist_join(base:str,leaf:str)->str{if base.ends_with("/")||base.ends_with("\\"){"$base$leaf"}else{"$base/$leaf"}}
+pub struct WebDistInput{pub web_dir:str,pub wasm:str,pub runtime_js:str,pub output_dir:str}
+pub fn webdist_is_wasm(bytes:Vec<u8>)->bool{
+ bytes.len()>=8&&(bytes.get(0)??255u8)==0u8&&(bytes.get(1)??0u8)==97u8&&(bytes.get(2)??0u8)==115u8&&(bytes.get(3)??0u8)==109u8&&(bytes.get(4)??0u8)==1u8
+}
+pub fn webdist_write_from_artifacts(c:WebDistInput)->bool needs {std.sys.Fs} {
+ if c.output_dir==""{return false}
+ try{
+  let wasm=std.sys.Fs.read(c.wasm)?;if !webdist_is_wasm(wasm){return false}
+  let index=std.sys.Fs.read(webdist_join(c.web_dir,"index.html"))?
+  let app=std.sys.Fs.read(webdist_join(c.web_dir,"app.js"))?
+  let runtime=std.sys.Fs.read(c.runtime_js)?
+  let compressed=webdist_compress(wasm)
+  std.sys.Fs.make_dir_all(c.output_dir)?
+  std.sys.Fs.write(webdist_join(c.output_dir,"main.wasm"),wasm)?
+  std.sys.Fs.write(webdist_join(c.output_dir,"main.wasm.zst"),compressed.zstd)?
+  std.sys.Fs.write(webdist_join(c.output_dir,"main.wasm.gz"),compressed.gzip)?
+  std.sys.Fs.write(webdist_join(c.output_dir,"wasm_exec.js"),runtime)?
+  std.sys.Fs.write(webdist_join(c.output_dir,"index.html"),index)?
+  std.sys.Fs.write(webdist_join(c.output_dir,"app.js"),app)?
+  for name in ["core.wasm","core_host.mjs","browser_transport.mjs","host_adapter.mjs"]{let file=webdist_join(c.web_dir,name);if std.sys.Fs.exists(file)?{std.sys.Fs.write(webdist_join(c.output_dir,name),std.sys.Fs.read(file)?)?}}
+  true
+ }catch{_=>false}
+}
+pub fn webdist_compile_blood(program:str,entry:str,output:str)->bool needs {std.sys.Process}{
+ // Compiler is explicit; no shell interpolation, no hidden dependency download.
+ let c=std.sys.command(program);for a in ["build",entry.clone(),"--release","--target","wasm32-unknown-unknown","--emit","cdylib","-o",output.clone()]{std.sys.arg(mut c,a)}
+ try{let _=std.sys.Process.run(c)?;true}catch{_=>false}
+}
+test "Web dist uses native gzip and zstd and retains the original WASM bytes"{
+ let x:Vec<u8>=[0u8,97u8,115u8,109u8,1u8,0u8,0u8,0u8];assert webdist_is_wasm(x)
+ let z=webdist_compress(x);let a=std.compress.gzip.decompress(z.gzip.view_of(),1024)??[];let b=std.compress.zstd.decompress(z.zstd.view_of(),1024)??[]
+ assert a==x&&b==x;assert !webdist_is_wasm([1u8,2u8,3u8]);assert webdist_join("web","app.js")=="web/app.js"
+}
+
+
+pub fn run_webdist_build_fixture(data:str) needs {std.sys.Fs,std.sys.Stdio,std.sys.Process}{
+ let v=std.json.decode<std.json.Value>(data)??.Null
+ let wasm=w_text(v,"wasm");let compiler=w_text(v,"compiler");let entry=w_text(v,"entry")
+ if compiler!=""{if entry==""||!webdist_compile_blood(compiler,entry,wasm){std.sys.Stdio.write_out("webdist compilation failed\n")??();return}}
+ let c=WebDistInput{web_dir:w_text(v,"web_dir"),wasm,runtime_js:w_text(v,"runtime_js"),output_dir:w_text(v,"out")}
+ let ok=webdist_write_from_artifacts(c);std.sys.Stdio.write_out(if ok{"built dist\n"}else{"webdist build failed\n"})??()
+}
+
+

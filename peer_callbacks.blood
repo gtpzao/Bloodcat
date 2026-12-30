@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Blood supplies exact authorized peer configs; pinned Go callbacks perform
+// lookup from the published snapshot. No implicit admission.
+namespace bloodcat
+shareable extern service PeerCallbacksDependency{
+ fn set(h:u64,@ptr raw:[u8],n:u64,@ptr psk:[u8],pskn:u64,live:i32)->i32="bc_peer_callbacks_set";
+ fn query(h:u64,@ptr raw:[u8],n:u64,@ptr mut out:[u8],cap:u64)->i64="bc_peer_callbacks_query";
+}
+pub fn peer_callbacks_publish(h:u64,m:PeerNetworkMap,psk:PresharedKey,hybrid:bool,default_peer:Option<NodePublic>,live:bool)->bool needs {PeerCallbacksDependency}{
+ let o=std.json.object();o.push("map",std.json.decode<std.json.Value>(network_map_json(m))??.Null)
+ let rows:Vec<str>=[]
+ for p in m.peers{
+  let row=std.json.object();row.push("key",.Str {value:p.key.text()});row.push("allowed",prefixes_json(p.allowed_ips));row.push("hybrid",.Bool {value:hybrid});rows.push(std.json.encode(row.finish()))
+ }
+ o.push("configs",std.json.decode<std.json.Value>("[${std.text.join(rows,",")}]")??.Null)
+ o.push("default_peer",.Str {value:if default_peer is .Some(k){k.text()}else{""}})
+ let raw=wire_request(std.json.encode(o.finish()));let secret=psk.marshal_binary()
+ PeerCallbacksDependency.set(h,raw.view_of(),raw.len(),secret.view_of(),secret.len(),if live{1}else{0})==0
+}
+pub layer PeerMapPublish.Native(h:u64,key:NodePublic,disco:DiscoPublic,region_id:i64,psk:PresharedKey,hybrid:bool,live:bool):PeerMapPublish needs {PeerCallbacksDependency}{
+ fn publish(peers:Vec<PeerRecord>)->bool{peer_callbacks_publish(h,server_network_map(key,disco,region_id,peers),psk,hybrid,.None,live)}
+}
+priv layer PeerApproval.CallbackFixture(allowed:bool):PeerApproval{fn allow(key:NodePublic)->bool{allowed}}
+priv fn callbacks_query(h:u64,k:NodePublic,ip:str,psk:PresharedKey)->std.json.Value needs {PeerCallbacksDependency}{
+ let o=std.json.object();o.push("Key",.Str {value:k.text()});o.push("IP",.Str {value:ip.clone()});o.push("PSK",std.json.decode<std.json.Value>(std.json.encode(psk.marshal_binary()))??.Null)
+ let raw=wire_request(std.json.encode(o.finish()));let probe:[u8;1]=[0];let n=PeerCallbacksDependency.query(h,raw.view_of(),raw.len(),mut probe,0)
+ if n<0{return .Null}
+ let out:Vec<u8>=Vec.filled(n.to_u64(),0u8)
+ if PeerCallbacksDependency.query(h,raw.view_of(),raw.len(),mut out.view_of_mut(),n.to_u64())!=n{return .Null}
+ std.json.decode<std.json.Value>(std.text.from_utf8(out)??"null")??.Null
+}
+priv fn callback_addr(k:NodePublic)->str{
+ let a=tc_addr_for_key(k);let s=""
+ for i in 0..8{if i>0{s="$s:"};let v=(a.get(i*2)??0).to_u64()*256+(a.get(i*2+1)??0).to_u64();std.text.push_hex_u64(mut s,v,1)}
+ s
+}
+// Only synthetic keys/PSK; fixture can inspect the exact callbacks.
+pub fn peer_callbacks_case(v:std.json.Value)->str needs {SystemDependency,PeerCallbacksDependency}{
+ let .Some(k)=NodePublic.parse(w_text(v,"self")) else{return "null"}
+ let .Some(d)=DiscoPublic.from_raw32(disco_json_bytes(v.get("self_disco")??.Null)) else{return "null"}
+ let psk=PresharedKey.from_binary(disco_json_bytes(v.get("psk")??.Null))??PresharedKey.zero()
+ let .Ready {handle}=system_prepare_static() else{return "null"}
+ let r=PeerRegistry.new(w_int(v,"region"),true)
+ let _=peer_callbacks_publish(handle,server_network_map(k,d,w_int(v,"region"),[]),psk,w_bool(v,"hybrid"),.None,false)
+ let rows:Vec<str>=[]
+ if (v.get("ops")??.Null) is .List {items}{
+  for i in 0..items.len(){let op=items.get(i)
+   if NodePublic.parse(w_text(op,"key")) is .Some(peer){if DiscoPublic.from_raw32(disco_json_bytes(op.get("disco")??.Null)) is .Some(pd){
+    let accepted=provide {PeerApproval.CallbackFixture(w_bool(op,"allowed")),PeerMapPublish.Native(handle,k,d,w_int(v,"region"),psk,w_bool(v,"hybrid"),false)}{
+     if w_text(op,"op")=="disconnect"{r.disconnect(peer)}else{r.on_meow(peer,pd)}
+    }
+    let ip=if w_bool(op,"self_ip"){callback_addr(k)}else{callback_addr(peer)}
+    let result=callbacks_query(handle,peer,ip,psk)
+    let o=std.json.object();o.push("accepted",.Bool {value:accepted});o.push("lookup",result);rows.push(std.json.encode(o.finish()))
+   }}
+  }
+ }
+ PeerRegistry.dispose(move r);system_close(handle)
+ "[${std.text.join(rows,",")}]"
+}
+test "Callback snapshot is updated only by accepted Blood registry decisions"{
+ provide {SystemDependency,PeerCallbacksDependency}{
+  let .Some(k)=NodePublic.from_raw32(Vec.filled(32,1u8)) else{assert false;return}
+  let .Some(d)=DiscoPublic.from_raw32(Vec.filled(32,2u8)) else{assert false;return}
+  let .Some(p)=NodePublic.from_raw32(Vec.filled(32,3u8)) else{assert false;return}
+  let .Ready {handle}=system_prepare_static() else{assert false;return}
+  let r=PeerRegistry.new(1,true);let psk=PresharedKey.zero()
+  assert peer_callbacks_publish(handle,server_network_map(k,d,1,[]),psk,false,.None,false)
+  provide {PeerApproval.CallbackFixture(false),PeerMapPublish.Native(handle,k,d,1,psk,false,false)}{assert !r.on_meow(p,d)}
+  assert (callbacks_query(handle,p,callback_addr(p),psk).get("config")??.Null) is .Null
+  provide {PeerApproval.CallbackFixture(true),PeerMapPublish.Native(handle,k,d,1,psk,false,false)}{assert r.on_meow(p,d)}
+  assert w_text(callbacks_query(handle,p,callback_addr(p),psk),"packet_peer")==p.text()
+  provide {PeerApproval.CallbackFixture(false),PeerMapPublish.Native(handle,k,d,1,psk,false,false)}{assert r.disconnect(p)}
+  assert w_text(callbacks_query(handle,p,callback_addr(p),psk),"packet_peer")==""
+  PeerRegistry.dispose(move r);system_close(handle)
+ }
+}
+
+
+// Real guarded engine fixture: accepts only supplied synthetic admissions.
+// No DERP meow or traffic handling enabled yet; the backend filter is closed.
+pub fn isolated_backend_peers_case(v:std.json.Value)->str needs {SystemDependency,IdentityDependency,EngineConfigDependency,EngineLifecycleDependency,NetworkMapDependency,EngineTransportDependency,PeerCallbacksDependency,DERPQueueDependency,FlowQueueDependency}{
+ let .Some(node)=NodePrivate.from_raw32(disco_json_bytes(v.get("key")??.Null)) else{return "null"}
+ let .Some(k)=node.public() else{return "null"}
+ let .Some(d)=disco_public_for_node(node) else{return "null"}
+ let psk=PresharedKey.from_binary(disco_json_bytes(v.get("psk")??.Null))??PresharedKey.zero()
+ let region_id=w_int(v,"region");let hybrid=w_bool(v,"hybrid")
+ let .Ready {handle}=system_prepare_static() else{return "null"}
+ let err=isolated_backend_start(handle,node,std.json.encode(v.get("derp")??.Null),region_id,psk,hybrid,0)
+ let results:Vec<str>=[]
+ if err==""{
+  let r=PeerRegistry.new(region_id,true)
+  if (v.get("ops")??.Null) is .List {items}{
+   for i in 0..items.len(){let op=items.get(i)
+    if NodePublic.parse(w_text(op,"key")) is .Some(peer){if DiscoPublic.from_raw32(disco_json_bytes(op.get("disco")??.Null)) is .Some(pd){
+     let accepted=provide {PeerApproval.CallbackFixture(w_bool(op,"allowed")),PeerMapPublish.Native(handle,k,d,region_id,psk,hybrid,true)}{
+      if w_text(op,"op")=="disconnect"{r.disconnect(peer)}else{r.on_meow(peer,pd)}
+     }
+     let o=std.json.object();o.push("accepted",.Bool {value:accepted});o.push("lookup",callbacks_query(handle,peer,callback_addr(peer),psk));results.push(std.json.encode(o.finish()))
+    }}
+   }
+  }
+  PeerRegistry.dispose(move r)
+ }
+ isolated_engine_close(handle)
+ let o=std.json.object();o.push("error",.Str {value:err.clone()});o.push("closed",.Bool {value:SystemDependency.step(handle,10)== -1});o.push("rows",std.json.decode<std.json.Value>("[${std.text.join(results,",")}]")??.Null)
+ std.json.encode(o.finish())
+}
+
+
+
+

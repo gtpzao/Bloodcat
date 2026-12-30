@@ -1,0 +1,21 @@
+namespace bloodcat
+test "C API blocked write cancellation joins watcher and does not poison subsequent write"{
+ provide {PipeFixture,ConnectionDependency,NativeConnIO,TimerDependency,std.tasks.Tasks=std.tasks.PoolTasks}{
+  let ids:[u64;2]=[0,0];assert PipeFixture.pair(mut ids,2)==0
+  let r=CapiRegistry.new();let g=CapiGate.new();let h=r.register("connection",0,CAPI_OK);let tok=r.new_token_at(-1,TimerDependency.now_ns())
+  assert capi_deadline_write_fixture(r,g,ids[0],ids[1],h.handle,tok.handle)
+  let _=ConnectionDependency.close(ids[0]);let _=ConnectionDependency.close(ids[1]);CapiGate.dispose(move g);CapiRegistry.dispose(move r)
+ }
+}
+test "C API UDP zero-length read consumes datagram and oversize write rejects before send"{
+ provide {PacketPairFixtureDependency,ConnectionDependency,NativeConnIO,TimerDependency,std.tasks.Tasks=std.tasks.PoolTasks}{
+  let ids:[u64;2]=[0,0];assert PacketPairFixtureDependency.new(mut ids,2)==0
+  let r=CapiRegistry.new();let g=CapiGate.new();let h=r.register("connection",0,CAPI_OK)
+  let .Ready{lease}=r.begin_lease_at(h.handle,0,"connection",TimerDependency.now_ns()) else{assert false;return}
+  assert native_conn_write(ids[1],[1u8,2u8,3u8]).status==0;assert native_conn_write(ids[1],[9u8]).status==0
+  let one=capi_deadline_io(g,r,lease,ids[0],false,[],0,CAPI_UDP);let two=capi_deadline_io(g,r,lease,ids[0],false,[],5,CAPI_UDP)
+  assert one.code==CAPI_OK&&one.count==0&&two.code==CAPI_OK&&two.count==1&&(two.bytes.get(0)??0)==9u8
+  let rejected=capi_deadline_io(g,r,lease,ids[0],true,Vec.filled(1233,0u8),0,CAPI_UDP);assert rejected.code==CAPI_INVALID_ARGUMENT
+  let _=r.end_lease(lease,CAPI_OK);let _=ConnectionDependency.close(ids[0]);let _=ConnectionDependency.close(ids[1]);CapiGate.dispose(move g);CapiRegistry.dispose(move r)
+ }
+}

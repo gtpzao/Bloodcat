@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: BSD-3-Clause
+namespace bloodcat
+test "Deprecated ConnBlob API original region-only roundtrip"{
+ provide {IdentityDependency,CryptoDependency,CborBridge}{
+  let .Some(priv_key)=new_node_private() else{assert false;return}
+  let .Some(pub_key)=priv_key.public() else{assert false;return}
+  let ci=ConnInfo{server_public:pub_key,server_disco_public:zero_disco(),psk:Vec.filled(32,0u8),hybrid:false,regions:[],region_id:1}
+  let .Some(addr)=ci.conn_blob() else{assert false;return}
+  assert parse_conn_blob(addr) is .Ok{..}
+  assert parse_conn_blob_raw(addr) is .Some(_)
+ }
+}

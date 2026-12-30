@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Original parse/resolve command policy; no DNS requests in the isolated preview.
+namespace bloodcat
+extern service CodecDisplayDependency{fn format(op:i32,@ptr input:[u8],n:u64,@ptr mut out:[u8],cap:u64)->i64="bc_codec_display";}
+priv fn codec_display(op:i32,raw:str)->str needs {CodecDisplayDependency}{let b=wire_request(raw);let out:Vec<u8>=Vec.filled(1048576,0u8);let cap=out.len();let n=CodecDisplayDependency.format(op,b.view_of(),b.len(),mut out.view_of_mut(),cap);if n<0{return ""};let bytes:Vec<u8>=[];for i in 0..n.to_u64(){bytes.push(out.get(i)??0)};std.text.from_utf8(bytes)??""}
+pub enum ParseDisplayResult{Ready{json:str},Invalid{error:str}}
+pub fn parse_cli_display(addr:str)->ParseDisplayResult needs {CborBridge,CodecDisplayDependency}{
+ if !addr.starts_with("tc"){return .Invalid{error:"tailcat address doesn't start with \"tc\""}}
+ let .Some(raw)=address_bytes(addr) else{let e=codec_display(1,addr[2..addr.len()]);return .Invalid{error:"base64 decode: $e"}}
+ let hex=std.text.to_hex(raw);let .Some(w)=wire_native_decode(hex) else{let req="[${wire_schema()},${std.json.encode(hex)}]";let e=codec_display(2,req);return .Invalid{error:"CBOR unmarshal: $e"}}
+ let json=std.json.encode(wire_conn_raw_json(w));let pretty=codec_display(0,json);if pretty==""{return .Invalid{error:"JSON formatting failed"}};.Ready{json:pretty}
+}
+pub fn is_address_cli(args:Vec<str>)->bool{for a in args{if a=="parse"||a=="resolve"{return true}};false}
+pub fn execute_address_cli(args:Vec<str>)->str needs {std.sys.Stdio,CborBridge,CryptoDependency,CodecDisplayDependency,HTTPBytesDependency,DerpJSONDependency,BoundedIO,NetcheckDependency,NetParseDependency}{
+ let command="";let url="";let values:Vec<str>=[];let want_url=false
+ for a in args{if want_url{url=a.clone();want_url=false;continue};if a=="parse"||a=="resolve"{command=a.clone();continue};if a=="--derpmap-url"{want_url=true;continue};if a.starts_with("--derpmap-url="){url=a[14..a.len()].clone();continue};if a=="--verbose"||a=="--key=new"{continue};values.push(a.clone())}
+ if values.len()!=1{return "$command requires one <tc-addr> argument"};let a=values.get(0)??""
+ if command=="parse"{let r=parse_cli_display(a);if r is .Invalid{error}{return error.clone()};if r is .Ready{json}{std.sys.Stdio.write_out("$json\n")??();return ""};return "invalid parse"}
+ if classify_cli_address(a) is .Invalid{error}{return error.clone()};if classify_cli_address(a) is .DNS{..}{return "DNS lookup not enabled in isolated preview"}
+ let parsed=parse_addr(a);if parsed is .Ok{conn}{if conn.regions.len()>0{std.sys.Stdio.write_out("$a\n")??();return ""}}
+ if !runtime_map_allowed(url){return "isolated DERP map required"};let ctx=BoundedIO.context_timeout(0,10000);let cache=DerpCache.new();let r=resolve_expanded_addr(ctx,a,.None,url,"client",cache);DerpCache.close(move cache);let _=BoundedIO.context_close(ctx);if r is .Invalid{error}{return error.clone()};if r is .Ok{address}{std.sys.Stdio.write_out("$address\n")??();return ""};"resolve failed"
+}

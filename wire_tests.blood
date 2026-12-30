@@ -1,0 +1,32 @@
+namespace bloodcat
+test "wire psk display exact bytes"{
+ assert wire_psk_text([])=="psk:"
+ assert wire_psk_text([0,15,16,255])=="psk:000f10ff"
+}
+test "wire region drops unused fields and STUN-only nodes"{
+ let v=std.json.decode<std.json.Value>("{\"RegionID\":10,\"RegionCode\":\"sea\",\"RegionName\":\"Seattle\",\"Latitude\":47.6,\"Avoid\":true,\"Nodes\":[{\"Name\":\"10b\",\"RegionID\":10,\"HostName\":\"derp.example.test\",\"CertName\":\"cert.example.test\",\"STUNPort\":3478,\"DERPPort\":8443,\"CanPort80\":true},{\"Name\":\"stun\",\"STUNOnly\":true},{\"Name\":\"custom\",\"IPv6\":\"none\",\"STUNPort\":-1,\"InsecureForTests\":true}]}")?
+ let r=wire_region_of(v); assert r.region_id==10;assert r.nodes.len()==2
+ let .Some(n)=r.nodes.get(0)? else{assert false;return};assert n.cert_name=="cert.example.test"
+ let .Some(q)=r.nodes.get(1)? else{assert false;return};assert q.stun_port == -1;assert q.insecure_for_tests
+}
+test "wire original field names locked and unique"{
+ let names=wire_field_names();assert names.len()==17
+ let shorts:Set<str>=Set.new();let longs:Set<str>=Set.new()
+ for pair in names{shorts.insert(pair.0.clone());longs.insert(pair.1.clone())};assert shorts.len()==17;assert longs.len()==17
+ let schema=wire_schema()
+ for pair in names{let key=pair.0;assert schema.contains("\"$key\"")}
+ assert schema.contains("[\"p\",\"bytes\"]")
+ assert schema.contains("[\"k\",[\"ptr\",\"bytes\"]]")
+ assert schema.contains("[\"N\",[\"slice\",[\"ptr\"")
+}
+test "wire actual CBOR native roundtrip preserves null nodes and regions"{
+ provide {CborBridge}{
+  let .Some(w)=wire_native_decode("a1617282f6a1614e81f6") else{assert false;return}
+  assert w.regions.len()==2;assert w.regions.get(0)? is .None
+  let .Some(r)=w.regions.get(1)? else{assert false;return};assert r.nodes.len()==1;assert r.nodes.get(0)? is .None
+  assert wire_native_decode("a161704101") is .None
+  let .Some(h)=wire_native_encode(wire_conn_descriptor(w)) else{assert false;return}
+  let .Some(v)=wire_native_decode(h) else{assert false;return}
+  assert std.json.encode(wire_conn_raw_json(v))==std.json.encode(wire_conn_raw_json(w))
+ }
+}

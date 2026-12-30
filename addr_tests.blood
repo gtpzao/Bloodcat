@@ -1,0 +1,27 @@
+namespace bloodcat
+test "addr original just key exact and roundtrip"{
+ provide {CborBridge,CryptoDependency}{
+  let k:Vec<u8>=Vec.filled(32,0u8);k.set(1,1)?;k.set(2,2)?;k.set(31,31)?
+  let .Some(n)=NodePublic.from_raw32(k) else{assert false;return}
+  let c=ConnInfo {server_public:move n,server_disco_public:zero_disco(),psk:Vec.filled(32,0u8),hybrid:false,regions:[],region_id:0}
+  let .Some(a)=conn_info_addr(c) else{assert false;return}
+  assert a=="tcoWFwWCAAAQIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHw"
+  if parse_addr(a) is .Ok {conn}{assert conn.server_public.raw_bytes()==k;assert !has_nonzero(conn.psk)}else{assert false}
+ }
+}
+test "addr hybrid PSK truncated and zero-padded on parse"{
+ provide {CborBridge,CryptoDependency}{
+  let .Some(k)=NodePublic.from_raw32(Vec.filled(32,5u8)) else{assert false;return}
+  let c=ConnInfo {server_public:move k,server_disco_public:zero_disco(),psk:Vec.filled(32,9u8),hybrid:true,regions:[],region_id:0}
+  let .Some(a)=conn_info_addr(c) else{assert false;return}
+  if parse_addr(a) is .Ok {conn}{assert conn.hybrid;for i in 0..32{assert (conn.psk.get(i)??1)==if i<16{9}else{0}}}else{assert false}
+ }
+}
+test "addr rejects null region and node from untrusted input"{
+ provide {CborBridge,CryptoDependency}{
+  let b=std.text.from_hex("a1617281f6")?;let a="tc${std.enc.base64_str(b.view_of(),.UrlNoPad)}"
+  if parse_addr(a) is .Invalid {error}{assert error=="invalid tailcat address: region 0 is null"}else{assert false}
+  let n=std.text.from_hex("a1617281a1614e81f6")?;let a2="tc${std.enc.base64_str(n.view_of(),.UrlNoPad)}"
+  if parse_addr(a2) is .Invalid {error}{assert error=="invalid tailcat address: region 0 node 0 is null"}else{assert false}
+ }
+}

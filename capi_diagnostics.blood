@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// C API diagnostic results and typed adapters over the native Blood runtime.
+namespace bloodcat
+pub struct CapiDiagnosticResult{pub code:i64,pub ping_ms:i32,pub text:str}
+pub struct CapiClientDiagnostics{priv state:std.sync.Mutex<bool>}
+pub fn CapiClientDiagnostics.new()->CapiClientDiagnostics{CapiClientDiagnostics{state:std.sync.Mutex.new(false)}}
+pub fn CapiClientDiagnostics.ready(c:CapiClientDiagnostics)->bool{c.state.with(|mut b:bool|->bool{b})}
+pub fn CapiClientDiagnostics.mark_ready(c:CapiClientDiagnostics){c.state.with(|mut b:bool|{b=true;()})}
+pub fn CapiClientDiagnostics.dispose(move c:CapiClientDiagnostics){let _=std.sync.Mutex.into_inner(move c.state)}
+priv fn capi_diagnostic_error(code:i64)->CapiDiagnosticResult{CapiDiagnosticResult{code:code,ping_ms:0,text:""}}
+priv fn capi_diagnostic_code(error:str)->i64{if error==""{CAPI_OK}else if error=="context canceled"{CAPI_CANCELLED}else if error=="context deadline exceeded"{CAPI_TIMEOUT}else if error=="use of closed network connection"{CAPI_CLOSED}else{CAPI_FAILURE}}
+pub fn capi_disco_result(v:std.json.Value)->CapiDiagnosticResult{
+ let e=w_text(v,"error");if e!=""{return capi_diagnostic_error(capi_diagnostic_code(e))}
+ let q=v.get("result")??.Null;if !(q is .Object{..}){return capi_diagnostic_error(CAPI_FAILURE)}
+ let o=std.json.object();o.push("derp_region_code",.Str{value:w_text(q,"DERPRegionCode")});o.push("derp_region_id",w_json_int(w_int(q,"DERPRegionID")));o.push("endpoint",.Str{value:w_text(q,"Endpoint")});o.push("latency",q.get("LatencySeconds")??w_json_int(0));CapiDiagnosticResult{code:CAPI_OK,ping_ms:0,text:std.json.encode(o.finish())}
+}
+pub layer CapiContextCall.ClientDiagnostic(c:NativeClientRuntime,ready:CapiClientDiagnostics,disco:bool,out:std.sync.Mutex<CapiDiagnosticResult>):CapiContextCall needs {IdentityDependency,CryptoDependency,SystemDependency,EngineConfigDependency,EngineLifecycleDependency,EngineTransportDependency,DERPQueueDependency,BroadcastLatchDependency,CborBridge,HTTPBytesDependency,DerpJSONDependency,BoundedIO,NetcheckDependency,DerpStore,PeerCallbacksDependency,NetworkMapDependency,TimerDependency,ContextStatusDependency,EngineDiscoDependency}{
+ fn run(ctx:u64)->i64{
+  let v=if disco{capi_disco_result(c.disco_ping(ctx))}else{let p=c.ping(ctx);if p is .Ok{latency_ns}{CapiDiagnosticResult{code:0,ping_ms:(latency_ns/1000000).to_i32(),text:""}}else if p is .Invalid{error}{capi_diagnostic_error(capi_diagnostic_code(error))}else{capi_diagnostic_error(CAPI_FAILURE)}}
+  if v.code==0{ready.mark_ready()};out.with(|mut s:CapiDiagnosticResult|{s=v.clone();()});v.code
+ }
+}
+pub layer CapiContextCall.ClientDrain(c:NativeClientRuntime,ready:CapiClientDiagnostics):CapiContextCall needs {EngineDrainDependency}{fn run(ctx:u64)->i64{if !ready.ready(){return CAPI_OK};capi_diagnostic_code(c.drain_tcp(ctx))}}
+pub layer CapiContextCall.ServerDrain(s:ServerRuntime):CapiContextCall needs {EngineDrainDependency}{fn run(ctx:u64)->i64{if s.addr() is .None{return CAPI_OK};capi_diagnostic_code(s.drain_tcp(ctx))}}
+test "C API diagnostic JSON projection and result readiness"{
+ let q=std.json.decode<std.json.Value>("{\"result\":{\"LatencySeconds\":0.0123,\"Endpoint\":\"fixture\",\"DERPRegionID\":2,\"DERPRegionCode\":\"test\",\"Unused\":5}}")??.Null;let r=capi_disco_result(q);assert r.code==0;let v=std.json.decode<std.json.Value>(r.text)??.Null;assert (v.get("latency")??.Null).as_f64()==.Some(0.0123);assert w_text(v,"endpoint")=="fixture"&&w_int(v,"derp_region_id")==2&&w_text(v,"derp_region_code")=="test";assert (v.get("Unused")??.Null).is_null();assert capi_disco_result(.Null).code==CAPI_FAILURE
+ let state=CapiClientDiagnostics.new();assert !state.ready();state.mark_ready();assert state.ready();CapiClientDiagnostics.dispose(move state)
+}

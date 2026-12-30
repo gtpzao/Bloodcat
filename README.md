@@ -1,0 +1,51 @@
+# Bloodcat 🩸
+
+Encrypted peer-to-peer connectivity, reimplemented in **Blood**.
+
+Bloodcat is an independent BSD-3-Clause port of [Tailscale Tailcat v0.8.0](https://github.com/tailscale/tailcat/tree/v0.8.0). Blood owns the application protocol, policy, CLI, native Kit and desktop orchestration; pinned Go dependencies provide the cryptographic and networking primitives, platform services and C ABI bridge. It is not an official Tailscale product.
+
+## Download and run
+
+Download the Windows x64 portable archive from [Releases](https://github.com/gtpzao/Bloodcat/releases), extract the whole directory, and open **Bloodcat-GUI.exe**. No installer, automatic startup or firewall modification is required by the package. Keep the DLLs and web assets beside the executable.
+
+No connection starts automatically. Only share a pairing address with an intended, authorized peer. The address can contain secret key material.
+
+## CLI quick start
+
+In a terminal in the extracted directory:
+
+| Command | Purpose |
+| --- | --- |
+| `bloodcat version` | Show version |
+| `bloodcat help` | Show available commands |
+| `bloodcat serve 8080` | Share an explicitly selected local service |
+| `bloodcat ping <address>` | Check an authorized peer |
+| `bloodcat recv ./inbox` | Receive files into a selected folder |
+| `bloodcat cp report.pdf <address>:` | Send the named file to a receiver |
+| `bloodcat ls <address>` | List permitted remote files |
+| `bloodcat ssh <address>` | Connect to a properly authorized SSH service |
+| `bloodcat forward <address> 18080:8080` | Map a remote service to local loopback |
+| `bloodcat browse <address>` | Open an authorized web service |
+| `bloodcat perf <address>` | Measure permitted connection performance |
+| `bloodcat genkey --key=my-key` | Generate a persistent identity |
+| `bloodcat parse <address>` | Inspect an address locally |
+
+Use `bloodcat help <command>` for arguments. On Windows invoke `.loodcat.exe` from PowerShell. The graphical application presents the same commands without shell interpolation. For advanced flags, use the CLI.
+
+## Build, contribute and verify
+
+- [Installation and reproducible builds](INSTALL.md)
+- [Architecture and compatibility](docs/ARCHITECTURE.md)
+- [Validation and platform status](docs/VALIDATION.md)
+- [Contributor guidelines](CONTRIBUTING.md) and [agent guidance](AGENTS.md)
+- [Security policy](SECURITY.md)
+- [Release process](RELEASING.md)
+- [Changelog](CHANGELOG.md)
+
+### Release status
+
+Initial version **0.0.1**. Windows x64 desktop, CLI and web assets have been built and verified locally. Native Linux interoperability and browser tests passed in isolated networks; physical Apple devices/SDK and external peer-to-peer operation have not yet been certified. See validation details before use outside a test environment.
+
+## License and attribution
+
+BSD 3-Clause. Original copyright © Tailscale Inc and contributors; see [LICENSE](LICENSE). Protocol identifiers, C ABI names, pinned dependencies and upstream references retain their names intentionally for compatibility. Third-party license notices accompany binary distributions.

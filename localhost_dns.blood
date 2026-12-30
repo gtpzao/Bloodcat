@@ -1,0 +1,39 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Localhost-only DNS policy. No forwarding, external resolver, listener, or network.
+namespace bloodcat
+pub fn dns_is_localhost(host:str)->bool{
+ let n=std.text.lower(host);if n.ends_with("."){n=n[0..n.len()-1].clone()};n=="localhost"||n.ends_with(".localhost")
+}
+pub fn localhost_dns_answer(raw:str)->std.json.Value needs {NetParseDependency}{
+ let q=net_parse("dns_query","",raw,"","");let e=w_text(q,"error");if e!=""{let o=std.json.object();o.push("hex",.Str{value:""});o.push("error",.Str{value:e});return o.finish()}
+ let local=dns_is_localhost(w_text(q,"name"));let kind=w_int(q,"type");let mode=if !local{"nxdomain"}else if kind==1{"A"}else if kind==28{"AAAA"}else{"empty"};net_parse("dns_answer","",raw,mode,"")
+}
+pub fn localhost_dns_case(v:std.json.Value)->str needs {NetParseDependency}{
+ if w_text(v,"op")=="host"{let o=std.json.object();o.push("local",.Bool{value:dns_is_localhost(w_text(v,"host"))});return std.json.encode(o.finish())};std.json.encode(localhost_dns_answer(w_text(v,"hex")))
+}
+test "Localhost DNS classification never forwards unrelated names" {
+ for h in ["localhost","LOCALHOST.","sub.localhost","deep.SUB.localhost."]{assert dns_is_localhost(h)}
+ for h in ["localhost.lan","localhost.invalid","notlocalhost","x.localhost..",""]{assert !dns_is_localhost(h)}
+}
+
+// TCP-frame serving over a caller-owned in-memory stream; the codec never dials DNS.
+priv fn dns_read_full(h:u64,n:u64)->Option<Vec<u8>> needs {NativeConnIO}{
+ if n>65535{return .None};let bytes:Vec<u8>=[];while bytes.len()<n{let buf:Vec<u8>=Vec.filled(n-bytes.len(),0u8);let r=native_conn_read(h,mut buf);if r.count>0{for i in 0..r.count.to_u64(){bytes.push(buf.get(i)??0)}};if bytes.len()==n{return .Some(bytes)};if r.status!=0||r.count<=0{return .None}};.Some(bytes)
+}
+pub fn localhost_dns_serve(h:u64) needs {NativeConnIO,ConnectionDependency,NetParseDependency}{
+ while true{
+  let .Some(len)=dns_read_full(h,2) else{break};let n=((len.get(0)??0).to_u64()<<8)|(len.get(1)??0).to_u64()
+  let .Some(query)=dns_read_full(h,n) else{break};let rsp=localhost_dns_answer(std.text.to_hex(query));if w_text(rsp,"error")!=""{break};let bytes=std.text.from_hex(w_text(rsp,"hex"))??[];if bytes.len()==0{break};let r=native_conn_write(h,bytes);if r.status!=0||r.count!=bytes.len().to_i64(){break}
+ };let _=ConnectionDependency.close(h)
+}
+
+shareable extern service DNSResolverFixture{
+ fn start()->u64="bc_dns_fixture_start";
+ fn pop(id:u64)->i64="bc_dns_fixture_pop";
+ fn finish(id:u64,@ptr mut out:[u8],cap:u64)->i64="bc_dns_fixture_finish";
+}
+pub fn localhost_dns_resolver_fixture()->str needs {DNSResolverFixture,NativeConnIO,ConnectionDependency,NetParseDependency}{
+ let id=DNSResolverFixture.start();if id==0{return "{\"error\":\"isolated fixture required\"}"}
+ while true{let h=DNSResolverFixture.pop(id);if h<0{break};if h==0{continue};let c=h.to_u64();let _=NativeConnIO.deadline(c,0,3000000000i64);localhost_dns_serve(c)}
+ let out:Vec<u8>=Vec.filled(4096,0u8);let n=DNSResolverFixture.finish(id,mut out.view_of_mut(),4096);if n<=0{return "{\"error\":\"fixture finish failed\"}"};let b:Vec<u8>=[];for i in 0..n.to_u64(){b.push(out.get(i)??0)};std.text.from_utf8(b)??"null"
+}

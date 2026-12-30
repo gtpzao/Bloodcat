@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Forward lifecycle: Blood owns mapping, opening, dispatch, proxy, shutdown.
+namespace bloodcat
+shareable extern service LocalListenerDependency{
+ fn open(@ptr input:[u8],n:u64,@ptr mut out:[u8],cap:u64)->i64="bc_local_listener_open";
+ fn accept(h:u64,ms:i32)->i64="bc_local_listener_accept";
+ fn close(h:u64)->i32="bc_local_listener_close";
+ fn signal_context()->u64="bc_cli_signal_context";
+}
+pub struct ForwardListener{pub handle:u64,pub actual:str,pub mapping:ForwardMapping}
+pub enum ForwardOpen{Ready{listener:ForwardListener},Invalid{error:str}}
+pub fn open_forward_listener(m:ForwardMapping)->ForwardOpen needs {LocalListenerDependency}{
+ let inb=wire_request(m.listen_addr);let out:Vec<u8>=Vec.filled(2048,0u8);let n=LocalListenerDependency.open(inb.view_of(),inb.len(),mut out.view_of_mut(),2048)
+ if n<=0{return .Invalid{error:"isolated local listener required"}}
+ let b:Vec<u8>=[];for i in 0..n.to_u64(){b.push(out.get(i)??0)};let v=std.json.decode<std.json.Value>(std.text.from_utf8(b)??"null")??.Null
+ let h=w_int(v,"handle").to_u64();if h==0{return .Invalid{error:w_text(v,"error")}}
+ .Ready{listener:ForwardListener{handle:h,actual:w_text(v,"address"),mapping:ForwardMapping{listen_addr:m.listen_addr.clone(),port:m.port,target:m.target.clone()}}}
+}
+pub fn forward_one_connection(c:NativeClientRuntime,ctx:u64,local:u64,m:ForwardMapping) needs {EngineContextDial,EngineLocalDialDependency,NetParseDependency,ConnectionDependency,NativeConnIO,ProxyShutdownDependency,TimerDependency,std.tasks.Tasks}{
+ let r=if m.target!=""{c.dial_ready_ip(ctx,false,m.target)}else{c.dial_ready_port(ctx,false,m.port)}
+ if r is .Opened{handle}{proxy_conns(local,handle)}else{let _=ConnectionDependency.close(local)}
+}

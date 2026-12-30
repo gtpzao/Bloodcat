@@ -1,0 +1,37 @@
+namespace bloodcat
+test "UDP idle policy preserves deadline on failed I/O and stale callbacks"{
+ let s=idle_state_new(0,100)
+ assert idle_touch(mut s,40,false) is .None
+ assert s.deadline_ns==100
+ assert idle_touch(mut s,60,true) is .Reset {delay_ns:100}
+ assert idle_check(mut s,100) is .Reset {delay_ns:60}
+ assert !s.closed
+ assert idle_check(mut s,160) is .Close
+ assert idle_touch(mut s,200,true) is .None
+ assert idle_close(mut s) is .None
+}
+test "UDP idle timer closes owned connection exactly once and stops wait"{
+ provide {TimerDependency,ConnectionDependency,PipeFixture}{
+  let ids:[u64;2]=[0;2];assert PipeFixture.pair(mut ids,2)==0
+  let .Some(c)=IdlePacketControl.new(ids[0],1000000) else{assert false;return}
+  c.run_timer()
+  assert c.is_closed()
+  assert c.close()=="use of closed network connection"
+  assert ConnectionDependency.close(ids[0])!=0
+  let _=ConnectionDependency.close(ids[1])
+  IdlePacketControl.dispose(move c)
+ }
+}
+test "UDP idle explicit close cancels timer and releases owned connection"{
+ provide {TimerDependency,ConnectionDependency,PipeFixture}{
+  let ids:[u64;2]=[0;2];assert PipeFixture.pair(mut ids,2)==0
+  let .Some(c)=IdlePacketControl.new(ids[0],120000000000) else{assert false;return}
+  c.after_io(true);c.after_io(false)
+  assert c.close()==""
+  c.run_timer()
+  assert c.is_closed()&&c.close()=="use of closed network connection"
+  let _=ConnectionDependency.close(ids[1])
+  IdlePacketControl.dispose(move c)
+ }
+}
+

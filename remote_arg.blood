@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// SCP-style endpoint argument grammar only; no resolution, access or execution.
+namespace bloodcat
+pub struct RemoteArg{pub host:str,pub path:str,pub ok:bool}
+pub fn split_remote_arg(arg:str)->RemoteArg{
+ let b=wire_request(arg);let pos=0u64;while pos<b.len()&&(b.get(pos)??0)!=58u8{pos+=1}
+ if pos<=1||pos==b.len(){return RemoteArg{host:"",path:"",ok:false}}
+ for i in 0..pos{let c=b.get(i)??0;if c==47u8||c==92u8{return RemoteArg{host:"",path:"",ok:false}}}
+ RemoteArg{host:arg[0..pos].clone(),path:arg[pos+1..arg.len()].clone(),ok:true}
+}
+pub fn remote_arg_case(v:std.json.Value)->str{
+ let r=split_remote_arg(w_text(v,"arg"));let o=std.json.object();o.push("host",.Str{value:r.host.clone()});o.push("path",.Str{value:r.path.clone()});o.push("ok",.Bool{value:r.ok});std.json.encode(o.finish())
+}
+test "Remote arg preserves Windows local paths and splits only the first colon"{
+ let a=split_remote_arg("tcBLOB:foo.txt");assert a.ok&&a.host=="tcBLOB"&&a.path=="foo.txt"
+ let b=split_remote_arg("example.com:dir/foo");assert b.ok&&b.path=="dir/foo"
+ assert !split_remote_arg("C:\\Users\\foo").ok
+ assert !split_remote_arg("C:/Users/foo").ok
+ assert !split_remote_arg("./dir:with:colons").ok
+ assert !split_remote_arg(":leading-colon").ok
+ let c=split_remote_arg("tcBLOB:");assert c.ok&&c.path==""
+}
