@@ -51,3 +51,5 @@ For the Windows package, place the resulting web-dist directory alongside the ex
 Apple host manifest/Kit source exists, but no Apple package is advertised as certified. See docs/VALIDATION.md.
 Native isolated test suite on Windows: run .\scripts\build-windows.ps1 -Profile isolated -Test -OutputDirectory .\dist\test. It starts only synthetic localhost fixtures and uses the Blood native test engine.
 
+
+Source is organized into src/bloodcat domain directories. Build scripts stage all uniquely named Blood units into a scratch package, so repository layout and the pinned compiler remain independent. Do not manually copy individual modules.

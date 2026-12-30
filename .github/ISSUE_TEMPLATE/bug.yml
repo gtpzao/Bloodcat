@@ -1,0 +1,39 @@
+name: Bug report
+description: Report a reproducible Bloodcat defect (not a security vulnerability).
+title: "[bug] "
+labels: []
+body:
+  - type: markdown
+    attributes:
+      value: Do not include private keys, pairing addresses, credentials, or private host details. Use SECURITY.md for security issues.
+  - type: input
+    id: version
+    attributes:
+      label: Bloodcat version
+      placeholder: 0.0.1
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      options:
+        - Windows x64 desktop
+        - Windows CLI
+        - Linux CLI
+        - Browser / WebAssembly
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction with synthetic data
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs actual behavior
+    validations:
+      required: true

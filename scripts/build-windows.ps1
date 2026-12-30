@@ -10,7 +10,7 @@ $out=[IO.Path]::GetFullPath($OutputDirectory)
 $w=Join-Path ([IO.Path]::GetTempPath()) ("bloodcat-build-"+[guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Force $out,"$w\std","$w\bloodcat"|Out-Null
 Copy-Item "$env:BLOOD_STD_DIR\*" "$w\std" -Recurse -Force
-Copy-Item "$root\*.blood" "$w\bloodcat" -Force
+& "$PSScriptRoot\stage-bloodcat.ps1" -Destination "$w\bloodcat"
 [IO.File]::WriteAllText("$w\workspace.blood",'Workspace { members: ["std","bloodcat"] }')
 $env:CGO_ENABLED="1";$env:CC="$ming\x86_64-w64-mingw32-clang.exe";$env:GOTOOLCHAIN="local"
 $ld="-s -w";if($Profile -eq "release"){$ld+=" -X main.bloodcatRuntimeProfile=release";$f="$w\bloodcat\runtime_profile.blood";$src=[IO.File]::ReadAllText($f).Replace("BLOODCAT_RELEASE_MODE:bool=false","BLOODCAT_RELEASE_MODE:bool=true");[IO.File]::WriteAllText($f,$src)}

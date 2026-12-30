@@ -1,0 +1,16 @@
+name: Feature request
+description: Propose a Bloodcat improvement.
+title: "[feature] "
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior and compatibility considerations
+    validations:
+      required: true

@@ -7,4 +7,4 @@
 - Apple: four compiler wrapper argument contracts verified with synthetic SDK/runner; SwiftPM host manifest equivalent and native Kit behavior tested. Actual macOS/iOS SDK and hardware builds are not certified.
 - External device-to-device connection and long-running public deployments have not been tested. This is not a security certification.
 
-The source/bridge development profile intentionally restricts networking. Public CI exercises bridge tests and builds; full Blood native tests require a separately installed compiler and standard library. CI status does not imply external peer or Apple certification.
+The source/bridge development profile intentionally restricts networking. CI separates bridge-only checks, measured source and staging checks, and a pinned Blood 0.0.25 Linux build for the two candidate-dependent isolated interop tests. Full native tests remain available locally; Windows hosted CI currently validates the bridge, not the desktop runtime. CI status does not imply external peer or Apple certification.

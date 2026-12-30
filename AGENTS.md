@@ -8,3 +8,4 @@
 - Never commit secrets, private pairing addresses, user paths, runtime logs/cache, build binaries or local machine credentials. Retain upstream copyright, BSD license and third-party notices.
 - Do not publish, tag, push, release or change public infrastructure without explicit maintainer authorization. Do not enable network functionality by default in development mode.
 - Update docs and changelog with user-visible changes. Use portable configurable paths rather than workstation-specific paths.
+- Source units are grouped by domain in src/bloodcat. Keep filenames globally unique; staging scripts flatten them for the pinned compiler. Regenerate the measured source chart after source changes with python scripts/source-stats.py.

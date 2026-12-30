@@ -26,7 +26,7 @@ jobs:
       - name: Compile pinned bridge
         run: go build -mod=readonly ./...
       - name: Isolated deterministic bridge tests
-        run: go test -mod=readonly -count=1 -timeout=120s -run "^(TestBloodcatNetcheckLoopbackLifecycle|TestBloodcatPickRegionHarness|TestBloodcatAutoRegionLoopback|TestBloodcatRendezvousLifecycle|TestLoopbackDERPEncodedAddrGuard|TestOriginalFeatureImportsRegistered)$" .
+        run: go test -mod=readonly -count=1 -timeout=120s -run "^(TestBloodcatNetcheckLoopbackLifecycle|TestBloodcatRendezvousLifecycle|TestLoopbackDERPEncodedAddrGuard|TestOriginalFeatureImportsRegistered)$" .
       - name: Queue lifecycle tests
         run: go test -mod=readonly -count=1 -timeout=120s -run "^(TestDERPQueue|TestFlowQueue)" ./enginecore
   wasm-bridge:
@@ -40,3 +40,52 @@ jobs:
           cache-dependency-path: bridge/cbor/go.sum
       - name: Compile pinned WebAssembly dependency bridge
         run: sh bridge/cbor/browserdeps/build.sh /tmp/bloodcat-bridge.wasm
+
+  source-layout:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Verify generated source composition
+        run: python3 scripts/source-stats.py --check
+      - name: Stage the Blood package
+        run: sh scripts/stage-bloodcat.sh "$RUNNER_TEMP/bloodcat-staged"
+  native-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        with:
+          go-version-file: bridge/cbor/go.mod
+          cache-dependency-path: bridge/cbor/go.sum
+      - name: Check out pinned Blood standard library
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: anomalyco/blood
+          ref: 427981f4d5a53da52eaa1f70b75170bd23c2de46
+          path: blood-toolchain-src
+          sparse-checkout: std
+          persist-credentials: false
+      - name: Install verified Blood 0.0.25
+        shell: bash
+        run: |
+          curl --fail --silent --show-error --location --output "$RUNNER_TEMP/blood.tar.gz" https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-linux-x86_64.tar.gz
+          echo "0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84  $RUNNER_TEMP/blood.tar.gz" | sha256sum --check
+          mkdir -p "$RUNNER_TEMP/blood"
+          tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/blood"
+          blood=$(find "$RUNNER_TEMP/blood" -type f -name blood -executable -print -quit)
+          test -n "$blood"
+          echo "BLOOD_BIN=$blood" >> "$GITHUB_ENV"
+          echo "BLOOD_STD_DIR=$GITHUB_WORKSPACE/blood-toolchain-src/std" >> "$GITHUB_ENV"
+          echo "BLOOD_CC=$(command -v clang)" >> "$GITHUB_ENV"
+      - name: Compile isolated Bloodcat
+        run: sh scripts/build-linux.sh isolated "$RUNNER_TEMP/bloodcat-native"
+      - name: Native version and isolated bridge interoperability
+        shell: bash
+        working-directory: bridge/cbor
+        run: |
+          export LD_LIBRARY_PATH="$RUNNER_TEMP/bloodcat-native"
+          export BLOODCAT_CANDIDATE="$RUNNER_TEMP/bloodcat-native/bloodcat"
+          export BLOODCAT_NETCHECK_RESULT="$RUNNER_TEMP/netcheck-result.json"
+          "$BLOODCAT_CANDIDATE" version
+          go test -mod=readonly -count=1 -timeout=120s -run '^(TestBloodcatPickRegionHarness|TestBloodcatAutoRegionLoopback)$' .

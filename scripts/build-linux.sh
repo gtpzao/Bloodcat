@@ -12,7 +12,7 @@ go=${GO_BIN:-go}
 work=$(mktemp -d "${TMPDIR:-/tmp}/bloodcat-build.XXXXXX")
 mkdir -p "$out" "$work/std" "$work/bloodcat"
 cp -a "$BLOOD_STD_DIR/." "$work/std/"
-cp "$root"/*.blood "$work/bloodcat/"
+sh "$root/scripts/stage-bloodcat.sh" "$work/bloodcat"
 printf 'Workspace { members: ["std","bloodcat"] }\n' > "$work/workspace.blood"
 # The original Windows import declaration is retained; provide a Linux library link as well.
 sed -i 's/windows: Link { libs: \["bloodcat-cbor"\] }/windows: Link { libs: ["bloodcat-cbor"] }\n linux: Link { libs: ["bloodcat-cbor"] }/' "$work/bloodcat/package.blood"

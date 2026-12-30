@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="850" height="173" viewBox="0 0 850 173" role="img" aria-label="Source composition: Blood 74.45% by normalized bytes">
+<rect width="100%" height="100%" rx="12" fill="#171821"/>
+<text x="22" y="26" fill="#f7f4fa" font-family="system-ui,sans-serif" font-size="17" font-weight="600">Bloodcat · measured source composition</text>
+<text x="22" y="46" fill="#aaaab9" font-family="system-ui,sans-serif" font-size="12">Tracked source, normalized bytes (includes tests and platform adapters)</text>
+<rect x="22.00" y="59" width="600.03" height="13" fill="#bf1738"/>
+<rect x="622.03" y="59" width="155.00" height="13" fill="#00add8"/>
+<rect x="777.03" y="59" width="31.31" height="13" fill="#f1e05a"/>
+<rect x="808.34" y="59" width="9.20" height="13" fill="#a0a0a0"/>
+<rect x="817.54" y="59" width="3.91" height="13" fill="#3572a5"/>
+<rect x="821.45" y="59" width="2.73" height="13" fill="#4276b7"/>
+<rect x="824.18" y="59" width="2.34" height="13" fill="#89e051"/>
+<rect x="826.52" y="59" width="1.48" height="13" fill="#e34c26"/>
+<circle cx="27" cy="92" r="5" fill="#bf1738"/>
+<text x="38" y="96" fill="#f7f4fa" font-family="system-ui,sans-serif" font-size="13">Blood 74.45% · 274 files</text>
+<circle cx="297" cy="92" r="5" fill="#00add8"/>
+<text x="308" y="96" fill="#f7f4fa" font-family="system-ui,sans-serif" font-size="13">Go 19.23% · 110 files</text>
+<circle cx="567" cy="92" r="5" fill="#f1e05a"/>
+<text x="578" y="96" fill="#f7f4fa" font-family="system-ui,sans-serif" font-size="13">JavaScript 3.88% · 14 files</text>
+<circle cx="27" cy="118" r="5" fill="#a0a0a0"/>
+<text x="38" y="122" fill="#f7f4fa" font-family="system-ui,sans-serif" font-size="13">C 1.14% · 2 files</text>
+<circle cx="297" cy="118" r="5" fill="#3572a5"/>
+<text x="308" y="122" fill="#f7f4fa" font-family="system-ui,sans-serif" font-size="13">Python 0.49% · 3 files</text>
+<circle cx="567" cy="118" r="5" fill="#4276b7"/>
+<text x="578" y="122" fill="#f7f4fa" font-family="system-ui,sans-serif" font-size="13">PowerShell 0.34% · 3 files</text>
+<circle cx="27" cy="144" r="5" fill="#89e051"/>
+<text x="38" y="148" fill="#f7f4fa" font-family="system-ui,sans-serif" font-size="13">Shell 0.29% · 10 files</text>
+<circle cx="297" cy="144" r="5" fill="#e34c26"/>
+<text x="308" y="148" fill="#f7f4fa" font-family="system-ui,sans-serif" font-size="13">HTML 0.18% · 1 files</text>
+</svg>

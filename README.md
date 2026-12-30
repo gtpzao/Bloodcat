@@ -4,6 +4,23 @@ Encrypted peer-to-peer connectivity, reimplemented in **Blood**.
 
 Bloodcat is an independent BSD-3-Clause port of [Tailscale Tailcat v0.8.0](https://github.com/tailscale/tailcat/tree/v0.8.0). Blood owns the application protocol, policy, CLI, native Kit and desktop orchestration; pinned Go dependencies provide the cryptographic and networking primitives, platform services and C ABI bridge. It is not an official Tailscale product.
 
+![Measured language breakdown](docs/assets/source-languages.svg)
+
+> GitHub Linguist does not yet register Blood, so its sidebar omits .blood source files. This independently generated breakdown counts tracked source bytes, including tests and platform adapters. See [source statistics](docs/source-stats.json) and [Linguist documentation](https://github.com/github-linguist/linguist/blob/main/docs/overrides.md#detectable).
+
+## Repository layout
+
+| Directory | Responsibility |
+| --- | --- |
+| src/bloodcat | Blood application, protocol, CLI, API, services and test support |
+| bridge/cbor | Pinned Go network, cryptography and platform adapters |
+| desktop | Native Blood Win32 desktop application and its host adapter |
+| web / webcore | Browser frontend, WebAssembly core and build tooling |
+| native-abi / include | C-compatible SDK and public headers |
+| apple | Apple SDK/toolchain compatibility wrappers |
+| scripts | Reproducible staging, builds, tests and source reporting |
+| docs | Architecture, build and validation information |
+
 ## Download and run
 
 Download the Windows x64 portable archive from [Releases](https://github.com/gtpzao/Bloodcat/releases), extract the whole directory, and open **Bloodcat-GUI.exe**. No installer, automatic startup or firewall modification is required by the package. Keep the DLLs and web assets beside the executable.
