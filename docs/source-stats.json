@@ -1,38 +1,45 @@
 {
   "method": "Tracked source files, including tests and adapters; excludes docs, data and binaries. Bytes normalize CRLF to LF and exclude embedded PNG payloads.",
   "total": {
-    "files": 421,
-    "lines": 25469,
-    "bytes": 1573705
+    "files": 425,
+    "lines": 26006,
+    "bytes": 1592195
   },
   "languages": [
     {
       "language": "Blood",
       "files": 274,
-      "lines": 12107,
-      "bytes": 1163836,
-      "byte_share_pct": 73.96
+      "lines": 12113,
+      "bytes": 1165975,
+      "byte_share_pct": 73.23
     },
     {
       "language": "Go",
-      "files": 111,
-      "lines": 11679,
-      "bytes": 301380,
-      "byte_share_pct": 19.15
+      "files": 114,
+      "lines": 12142,
+      "bytes": 314707,
+      "byte_share_pct": 19.77
     },
     {
       "language": "JavaScript",
       "files": 14,
       "lines": 689,
       "bytes": 60665,
-      "byte_share_pct": 3.85
+      "byte_share_pct": 3.81
     },
     {
       "language": "C",
       "files": 2,
       "lines": 468,
       "bytes": 17815,
-      "byte_share_pct": 1.13
+      "byte_share_pct": 1.12
+    },
+    {
+      "language": "Python",
+      "files": 5,
+      "lines": 277,
+      "bytes": 13698,
+      "byte_share_pct": 0.86
     },
     {
       "language": "PowerShell",
@@ -42,25 +49,18 @@
       "byte_share_pct": 0.68
     },
     {
-      "language": "Python",
-      "files": 4,
-      "lines": 209,
-      "bytes": 10674,
-      "byte_share_pct": 0.68
-    },
-    {
       "language": "Shell",
       "files": 10,
       "lines": 94,
       "bytes": 4526,
-      "byte_share_pct": 0.29
+      "byte_share_pct": 0.28
     },
     {
       "language": "HTML",
       "files": 1,
       "lines": 74,
       "bytes": 4045,
-      "byte_share_pct": 0.26
+      "byte_share_pct": 0.25
     }
   ]
 }
