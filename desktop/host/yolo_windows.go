@@ -33,6 +33,7 @@ type yoloInvitation struct {
 	Address   string          `json:"address"`
 	ClientKey json.RawMessage `json:"node_key"`
 	SSHKey    []byte          `json:"ssh_key"`
+	Visual    *yoloVisual     `json:"visual,omitempty"`
 }
 type yoloState struct {
 	mode       string
@@ -118,7 +119,7 @@ func decodeYolo(code string, now time.Time) (*yoloInvitation, error) {
 	if e = json.Unmarshal(b, &v); e != nil || v.Version != 1 || !strings.HasPrefix(v.Address, "tc") || !isToken(v.Address) || len(v.Address) > 8192 || len(v.ClientKey) > 8192 || len(v.SSHKey) > 8192 {
 		return nil, fmt.Errorf("Convite inválido")
 	}
-	if v.Expires <= now.Unix() || v.Expires > now.Add(yoloLifetime+time.Minute).Unix() {
+	if v.Expires <= now.Unix() || v.Expires > now.Add(yoloLifetime+time.Minute).Unix() || !validVisual(v.Visual) {
 		return nil, fmt.Errorf("Convite expirado ou prazo inválido")
 	}
 	var k struct {
@@ -147,7 +148,20 @@ func localBloodcat() (string, error) {
 	}
 	return path, nil
 }
-func generateYolo() (*runner, error) {
+func generateYolo(visual bool) (*runner, error) {
+	var grant *yoloVisual
+	var companion string
+	var e error
+	if visual {
+		companion, e = visualCompanion()
+		if e != nil {
+			return nil, e
+		}
+		grant, e = newVisualGrant()
+		if e != nil {
+			return nil, e
+		}
+	}
 	root, e := privateYoloDir()
 	if e != nil {
 		return nil, fmt.Errorf("Não foi possível criar armazenamento privado da sessão")
@@ -205,7 +219,13 @@ func generateYolo() (*runner, error) {
 	if e != nil {
 		return nil, e
 	}
-	state := &yoloState{mode: "host", deadline: deadline, invitation: &yoloInvitation{Version: 1, Expires: deadline.Unix(), ClientKey: json.RawMessage(key), SSHKey: sshKey}}
+	if grant != nil {
+		if e = startVisualHost(r, companion, grant); e != nil {
+			r.cleanup()
+			return nil, e
+		}
+	}
+	state := &yoloState{mode: "host", deadline: deadline, invitation: &yoloInvitation{Version: 1, Expires: deadline.Unix(), ClientKey: json.RawMessage(key), SSHKey: sshKey, Visual: grant}}
 	r.attachYolo(state)
 	ok = true
 	return r, nil
@@ -245,12 +265,30 @@ func connectYolo(code string) (*runner, error) {
 	if e = check.Run(); e != nil {
 		return nil, fmt.Errorf("Endereço da sessão inválido")
 	}
-	q := request{Op: "start", Args: []string{"ssh", "--key=" + nodePath, "-i", sshPath, inv.Address}}
+	args := []string{"ssh", "--key=" + nodePath, "-i", sshPath}
+	var companion string
+	var localPort uint16
+	if inv.Visual != nil {
+		companion, e = visualCompanion()
+		if e != nil {
+			return nil, e
+		}
+		localPort, e = ephemeralLoopbackPort()
+		if e != nil {
+			return nil, e
+		}
+		args = append(args, "--visual-forward", visualForwardSpec(localPort, inv.Visual.Port))
+	}
+	args = append(args, inv.Address)
+	q := request{Op: "start", Args: args}
 	r, e := startAt(q, root)
 	if e != nil {
 		return nil, e
 	}
 	r.attachYolo(&yoloState{mode: "client", deadline: time.Unix(inv.Expires, 0), rawAddress: inv.Address})
+	if inv.Visual != nil {
+		go startVisualViewer(r, companion, localPort, inv.Visual)
+	}
 	ok = true
 	return r, nil
 }

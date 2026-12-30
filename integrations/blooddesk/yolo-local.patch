@@ -1,0 +1,139 @@
+diff --git a/native/platform_win32.c b/native/platform_win32.c
+index 47935cb..9664850 100644
+--- a/native/platform_win32.c
++++ b/native/platform_win32.c
+@@ -1391,0 +1392,5 @@ int32_t bd_udp_open(uint16_t port) {
++#ifdef BLOODCAT_TUNNEL_PROFILE
++    // SSH transports the visual session over TCP; do not advertise a separate UDP endpoint.
++    (void)port;
++    return -1;
++#endif
+@@ -1409,0 +1415,3 @@ int32_t bd_udp_open(uint16_t port) {
++#ifdef BLOODCAT_TUNNEL_PROFILE
++    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++#else
+@@ -1410,0 +1419 @@ int32_t bd_udp_open(uint16_t port) {
++#endif
+diff --git a/package.blood b/package.blood
+index 32d7bb5..632ea19 100644
+--- a/package.blood
++++ b/package.blood
+@@ -68 +68 @@ Package {
+-            c_flags: ["-std=c11", "-Oz", "-ffunction-sections", "-fdata-sections", "-D_CRT_SECURE_NO_WARNINGS", "-Wall", "-Wextra"]
++            c_flags: ["-std=c11", "-Oz", "-ffunction-sections", "-fdata-sections", "-D_CRT_SECURE_NO_WARNINGS", "-DBLOODCAT_TUNNEL_PROFILE", "-Wall", "-Wextra"]
+diff --git a/src/cli_tests.blood b/src/cli_tests.blood
+index 0991e86..6c1bbca 100644
+--- a/src/cli_tests.blood
++++ b/src/cli_tests.blood
+@@ -76,0 +77,8 @@ test "resolve_socket_addr handles IP literals and localhost hostnames (#10)" {
++
++test "YOLO companion viewer rejects public and malformed endpoints" {
++    assert valid_yolo_view_target("127.0.0.1:55000")
++    assert !valid_yolo_view_target("0.0.0.0:55000")
++    assert !valid_yolo_view_target("127.0.0.1:55000/path")
++    assert !valid_yolo_view_target("127.0.0.1:80")
++    assert !valid_yolo_view_target("127.0.0.1:65536")
++}
+diff --git a/src/main.blood b/src/main.blood
+index 7b6e4c8..4025ee2 100644
+--- a/src/main.blood
++++ b/src/main.blood
+@@ -77,2 +77 @@ priv fn run_cli() -> u8 needs {
+-        let rc = blooddesk.platform.DeskPlatform.gui_run(true)
+-        if rc < 0 { print_cli_home()? }
++        std.sys.Stdio.eprintln("BloodDesk YOLO companion: start an authorized visual session from Bloodcat.")
+@@ -87,0 +87,4 @@ priv fn run_cli() -> u8 needs {
++    if cmd != "host" && cmd != "view" && cmd != "help" && cmd != "--help" && cmd != "-h" {
++        std.sys.Stdio.eprintln("BloodDesk YOLO companion: use the authorized Bloodcat session, not standalone host or service commands.")
++        return 2
++    }
+@@ -110 +113,6 @@ priv fn run_cli() -> u8 needs {
+-        let pin = parse_str_flag(args, "--pin", "")
++        if !valid_yolo_view_target(target) {
++            std.sys.Stdio.eprintln("BloodDesk YOLO companion: viewer target must be a numeric loopback port.")
++            return 2
++        }
++        let cli_pin = parse_str_flag(args, "--pin", "")
++        let pin = if !cli_pin.is_empty() { cli_pin } else { std.sys.Env.var("BDK_PIN") ?? "" }
+@@ -197 +205 @@ priv fn run_cli() -> u8 needs {
+-        let known = ["--port", "--fps", "--pin", "--password", "--public", "--relay", "--gui-ipc", "--hdr", "--view-only", "--no-keyboard", "--no-clipboard", "--no-files", "--no-takeover"]
++        let known = ["--port", "--fps", "--pin", "--password", "--public", "--relay", "--gui-ipc", "--hdr", "--view-only", "--no-keyboard", "--no-clipboard", "--no-files", "--no-takeover", "--yolo-local"]
+@@ -227 +235,10 @@ priv fn run_cli() -> u8 needs {
+-        let no_takeover = has_flag(args, "--no-takeover")
++        let yolo_local = has_flag(args, "--yolo-local")
++        if !yolo_local {
++            std.sys.Stdio.eprintln("BloodDesk YOLO companion: host requires the local session profile.")
++            return 2
++        }
++        if yolo_local && (!password.is_empty() || !public_host.is_empty() || !relay_addr.is_empty()) {
++            std.sys.Stdio.eprintln("[blooddesk] YOLO local sessions cannot use a permanent password, public address or relay")
++            return 2
++        }
++        let no_takeover = yolo_local || has_flag(args, "--no-takeover")
+@@ -229 +246 @@ priv fn run_cli() -> u8 needs {
+-        let ident = load_or_create_identity()?
++        let ident = if yolo_local { blooddesk.crypto.PeerIdentity.from_seed(std.crypto.ed25519_keygen()?) } else { load_or_create_identity()? }
+@@ -233 +250 @@ priv fn run_cli() -> u8 needs {
+-        let pass_hash = if !password.is_empty() {
++        let pass_hash = if yolo_local { "" } else if !password.is_empty() {
+@@ -256,0 +274 @@ priv fn run_cli() -> u8 needs {
++            yolo_local
+@@ -745,0 +764,10 @@ priv fn parse_u32_flag(args: Vec<str>, flag: str, fallback: u32) -> u32 fails {
++
++// The companion accepts only a localhost endpoint opened by the authenticated SSH tunnel.
++pub fn valid_yolo_view_target(target: str) -> bool {
++  let prefix = "127.0.0.1:"
++  if !target.starts_with(prefix) || target.len() <= prefix.len() { return false }
++  let raw = target[prefix.len()..target.len()]
++  for i in 0..raw.len() { if raw.byte(i) < 48u8 || raw.byte(i) > 57u8 { return false } }
++  let port = std.num.parse_u64(raw) catch { std.Malformed => 0, std.Overflow => 0 }
++  port >= 1024 && port <= 65535
++}
+diff --git a/src/net.blood b/src/net.blood
+index c88aee0..2f5ba16 100644
+--- a/src/net.blood
++++ b/src/net.blood
+@@ -598,0 +599 @@ pub struct HostConfig {
++    pub yolo_local: bool
+@@ -798,0 +800,8 @@ priv fn try_start_takeover(
++pub fn yolo_host_bind(port: u16, local: bool) -> Option<std.sys.SocketAddr> {
++    if !local { return .Some(std.sys.SocketAddr.unspecified(port)) }
++    match try std.sys.SocketAddr.parse("127.0.0.1:$port") {
++        .Ok(a) => .Some(a)
++        .Err(_) => .None
++    }
++}
++
+@@ -824,0 +834,8 @@ pub fn run_host(cfg: HostConfig) needs {
++    if cfg.yolo_local && (!unattended_hash.is_empty() || !public_host.is_empty() || !relay_addr.is_empty()) {
++        std.sys.Stdio.eprintln("[blooddesk] Invalid YOLO local session configuration")
++        return
++    }
++    let addr = match yolo_host_bind(port, cfg.yolo_local) {
++        .Some(a) => a
++        .None => { std.sys.Stdio.eprintln("[blooddesk] Cannot bind local YOLO address"); return }
++    }
+@@ -826 +842,0 @@ pub fn run_host(cfg: HostConfig) needs {
+-    let addr = std.sys.SocketAddr.unspecified(port)
+@@ -830 +846 @@ pub fn run_host(cfg: HostConfig) needs {
+-    let lan_ip = pick_lan_ipv4()
++    let lan_ip = if cfg.yolo_local { std.sys.Ipv4Addr.LOCALHOST } else { pick_lan_ipv4() }
+@@ -835 +851 @@ pub fn run_host(cfg: HostConfig) needs {
+-    let ts_opt = pick_tailscale_ipv4()
++    let ts_opt: Option<std.sys.Ipv4Addr> = if cfg.yolo_local { .None } else { pick_tailscale_ipv4() }
+diff --git a/src/net_tests.blood b/src/net_tests.blood
+index 9f2a636..caec25e 100644
+--- a/src/net_tests.blood
++++ b/src/net_tests.blood
+@@ -156,0 +157,10 @@ test "BloodHTTP extract_query_param parses and URL-decodes parameters" {
++
++// Bloodcat integration profile must bind only the numeric loopback address.
++test "YOLO local bind is loopback and standalone bind is unchanged" {
++    let .Some(local) = yolo_host_bind(21118, true) else { assert false; return }
++    let .Some(normal) = yolo_host_bind(21118, false) else { assert false; return }
++    let expected = std.sys.SocketAddr.parse("127.0.0.1:21118")?
++    assert local == expected
++    assert normal == std.sys.SocketAddr.unspecified(21118)
++    assert local != normal
++}
+\ No newline at end of file

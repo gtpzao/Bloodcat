@@ -1,0 +1,1 @@
+{"upstream":"https://github.com/Dafenxz0/blooddesk","version":"3.4.2","commit":"70a46eb6b8e47b1c393f98cc563d6657af841bbf","license":"MIT","compiler":"0.0.26","compiler_sha256_windows":"99ce754484151e748bb0a02d67c5e2889c25ba56f1b1a805a28bc4d96d3f3cbb","integration":"experimental local session profile; source patch, no upstream binary checked into Git"}

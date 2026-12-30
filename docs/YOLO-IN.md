@@ -23,3 +23,7 @@ Validation: invitation format and private directory tests on Windows, offline GU
 | Ping, Share folder/port, CP, LS, Forward, Browse, SOCKS, Performance, Web | Original explicit Bloodcat controls and CLI remain available; these do not automatically inherit the YOLO In invitation |
 | Administrator | Host must explicitly grant Windows elevation locally |
 | Remote desktop, screen, mouse, keyboard or agent selector | Not implemented |
+
+## BloodDesk visual-session development branch
+
+The optional [BloodDesk companion profile](../integrations/blooddesk/README.md) adds an explicit **Gerar + Tela** invitation to the development build. The native viewer uses the authenticated local SSH tunnel; the host must opt into screen/input access. The stable v0.0.3 release does not include this companion. Do not treat the visual session as verified until the end-to-end tests pass.
