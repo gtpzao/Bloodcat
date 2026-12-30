@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.0.2 — Visual identity and repository organization
+
+- Approved transparent red-eyed cat artwork in Windows executable resources, shortcut icon, README banner and browser favicon; red-black native and browser presentation.
+- Source reorganized by domain with reproducible staging and measured language composition.
+- Pinned native Linux and bridge CI jobs; local Windows GUI and web smoke checks.
+- Windows x64 portable release rebuilt from this version. Apple SDK/hardware and external two-device testing remain outstanding.
+
+
 ## 0.0.1 — Initial Bloodcat port
 
 - Blood-native application logic and command-line interface; pinned Go bridge for networking, crypto and platform services.
