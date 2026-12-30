@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Native command tree, help routes and single-line version output.
 namespace bloodcat
-pub const BLOODCAT_VERSION:str="0.0.3"
+pub const BLOODCAT_VERSION:str="0.0.4"
 pub const TAILCAT_BASE_VERSION:str="0.8.0"
-pub fn bloodcat_version_line()->str{"bloodcat 0.0.3 (Tailcat 0.8.0)\n"}
+pub fn bloodcat_version_line()->str{"bloodcat 0.0.4 (Tailcat 0.8.0)\n"}
 pub fn cli_help_target(args:Vec<str>)->Option<str>{
  if args.len()==0{return .None}
  if args.len()==1&&(args.get(0)??"")=="--serve"{return .Some("serve")}

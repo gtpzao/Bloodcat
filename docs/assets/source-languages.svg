@@ -1,17 +1,17 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="850" height="173" viewBox="0 0 850 173" role="img" aria-label="Source composition: Blood 72.42% by normalized bytes">
+<svg xmlns="http://www.w3.org/2000/svg" width="850" height="173" viewBox="0 0 850 173" role="img" aria-label="Source composition: Blood 72.41% by normalized bytes">
 <rect width="100%" height="100%" rx="12" fill="#151015"/>
 <text x="22" y="26" fill="#f6eef1" font-family="system-ui,sans-serif" font-size="17" font-weight="600">Bloodcat · measured source composition</text>
 <text x="22" y="46" fill="#c1a4ad" font-family="system-ui,sans-serif" font-size="12">Tracked source, normalized bytes (includes tests and platform adapters)</text>
-<rect x="22.00" y="59" width="583.68" height="13" fill="#f02146"/>
-<rect x="605.68" y="59" width="164.28" height="13" fill="#75515d"/>
-<rect x="769.97" y="59" width="30.30" height="13" fill="#9a7783"/>
-<rect x="800.27" y="59" width="8.90" height="13" fill="#bba9b1"/>
-<rect x="809.17" y="59" width="7.01" height="13" fill="#4d4650"/>
+<rect x="22.00" y="59" width="583.65" height="13" fill="#f02146"/>
+<rect x="605.65" y="59" width="164.27" height="13" fill="#75515d"/>
+<rect x="769.92" y="59" width="30.30" height="13" fill="#9a7783"/>
+<rect x="800.22" y="59" width="8.90" height="13" fill="#bba9b1"/>
+<rect x="809.12" y="59" width="7.06" height="13" fill="#4d4650"/>
 <rect x="816.17" y="59" width="6.84" height="13" fill="#594052"/>
 <rect x="823.02" y="59" width="2.96" height="13" fill="#d4c1c8"/>
 <rect x="825.98" y="59" width="2.02" height="13" fill="#864451"/>
 <circle cx="27" cy="92" r="5" fill="#f02146"/>
-<text x="38" y="96" fill="#f6eef1" font-family="system-ui,sans-serif" font-size="13">Blood 72.42% · 274 files</text>
+<text x="38" y="96" fill="#f6eef1" font-family="system-ui,sans-serif" font-size="13">Blood 72.41% · 274 files</text>
 <circle cx="297" cy="92" r="5" fill="#75515d"/>
 <text x="308" y="96" fill="#f6eef1" font-family="system-ui,sans-serif" font-size="13">Go 20.38% · 117 files</text>
 <circle cx="567" cy="92" r="5" fill="#9a7783"/>
@@ -19,7 +19,7 @@
 <circle cx="27" cy="118" r="5" fill="#bba9b1"/>
 <text x="38" y="122" fill="#f6eef1" font-family="system-ui,sans-serif" font-size="13">C 1.10% · 2 files</text>
 <circle cx="297" cy="118" r="5" fill="#4d4650"/>
-<text x="308" y="122" fill="#f6eef1" font-family="system-ui,sans-serif" font-size="13">PowerShell 0.87% · 6 files</text>
+<text x="308" y="122" fill="#f6eef1" font-family="system-ui,sans-serif" font-size="13">PowerShell 0.88% · 6 files</text>
 <circle cx="567" cy="118" r="5" fill="#594052"/>
 <text x="578" y="122" fill="#f6eef1" font-family="system-ui,sans-serif" font-size="13">Python 0.85% · 5 files</text>
 <circle cx="27" cy="144" r="5" fill="#d4c1c8"/>

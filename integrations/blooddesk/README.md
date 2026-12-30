@@ -10,7 +10,7 @@ Build the pinned companion with `integrations/blooddesk/build-companion.ps1 -Sou
 
 Feature goals include screen, mouse, keyboard, and native BloodDesk session features within the explicitly authorized operating-system privileges. Direct WAN/UDP acceleration, unattended services, auto-updates, secure desktop/UAC control and automatic network exposure are not enabled by the YOLO integration. Direct media over TCP, audio, clipboard and files require separate end-to-end validation; do not advertise all of them as verified merely because the upstream project supports them.
 
-Validation gates: source check and native tests; malformed/expired invite and hash mismatch rejection; loopback binding and child-process revocation; offline GUI controls; isolated synthetic connection; finally a real two-device authorized visual session. Until the final gate, this is a development branch, not a new published Bloodcat release.
+Validation gates: source check and native tests; malformed/expired invite and hash mismatch rejection; loopback binding and child-process revocation; offline GUI controls; isolated synthetic connection; finally a real two-device authorized visual session. Until the final gate, this integration is an experimental preview only; do not present it as a validated stable release.
 ## Development validation recorded
 
 - Full upstream BloodDesk: 50/50 native tests passed. Guarded companion profile: 52/52 passed and compiled locally with Blood 0.0.26.

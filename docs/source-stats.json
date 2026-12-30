@@ -2,8 +2,8 @@
   "method": "Tracked source files, including tests and adapters; excludes docs, data and binaries. Bytes normalize CRLF to LF and exclude embedded PNG payloads.",
   "total": {
     "files": 430,
-    "lines": 26614,
-    "bytes": 1613600
+    "lines": 26615,
+    "bytes": 1613704
   },
   "languages": [
     {
@@ -11,7 +11,7 @@
       "files": 274,
       "lines": 12118,
       "bytes": 1168524,
-      "byte_share_pct": 72.42
+      "byte_share_pct": 72.41
     },
     {
       "language": "Go",
@@ -37,9 +37,9 @@
     {
       "language": "PowerShell",
       "files": 6,
-      "lines": 202,
-      "bytes": 14028,
-      "byte_share_pct": 0.87
+      "lines": 203,
+      "bytes": 14132,
+      "byte_share_pct": 0.88
     },
     {
       "language": "Python",

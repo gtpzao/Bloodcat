@@ -12,6 +12,7 @@ $out=[IO.Path]::GetFullPath($Destination)
 if($out.StartsWith($dist+'',[StringComparison]::OrdinalIgnoreCase)){throw 'Destination must not be inside distribution'}
 New-Item -ItemType Directory -Force $out|Out-Null
 $required=@('bloodcat.exe','Bloodcat-GUI.exe','bloodcat-cbor.dll','bloodcat-gui-host.dll','Bloodcat.ico','LICENSE','THIRD-PARTY-NOTICES.txt','LEIA-ME.md','web-dist/main.wasm','web-dist/main.wasm.gz','web-dist/main.wasm.zst','web-dist/core.wasm','web-dist/index.html','web-dist/app.js','web-dist/wasm_exec.js','web-dist/core_host.mjs','web-dist/browser_transport.mjs','web-dist/host_adapter.mjs')
+if($Version -eq '0.0.4'){$required+=@('blooddesk-yolo.exe','BLOODDESK-LICENSE.txt','BLOODDESK-DEV.md')}
 foreach($name in $required){if(!(Test-Path -LiteralPath (Join-Path $dist $name) -PathType Leaf)){throw "Missing package member: $name"}}
 $versionText=(& "$dist\bloodcat.exe" version) -join ''
 if($LASTEXITCODE -ne 0 -or !$versionText.StartsWith("bloodcat $Version ")){throw "Version mismatch: $versionText"}
