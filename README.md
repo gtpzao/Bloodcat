@@ -31,13 +31,13 @@ Bloodcat is an independent BSD-3-Clause port of [Tailscale Tailcat v0.8.0](https
 
 ## Download and run
 
-Download the Windows x64 portable archive from [v0.0.3 Releases](https://github.com/gtpzao/Bloodcat/releases/tag/v0.0.3), extract the whole directory, and open **Bloodcat-GUI.exe**. No installer, automatic startup or firewall modification is required by the package. Keep the DLLs and web assets beside the executable.
+Download the Windows x64 portable archive from [Releases](https://github.com/gtpzao/Bloodcat/releases), extract the whole directory, and open **Bloodcat-GUI.exe**. No installer, automatic startup or firewall modification is required by the package. Keep the DLLs and web assets beside the executable.
 
 No connection starts automatically. Only share a pairing address with an intended, authorized peer. The address can contain secret key material.
 
 ## YOLO In (experimental Windows pairing)
 
-Generate and join a consent-based authenticated session using one temporary invitation. It offers the remote terminal and host SSH capabilities under the host account: no automatic elevation, background startup, or arbitrary port exposure. All original commands remain available through their explicit controls. See [YOLO In](docs/YOLO-IN.md) for the exact capability matrix and validation status.
+Generate and join a consent-based authenticated session using one temporary invitation. It offers the remote terminal and host SSH capabilities under the host account: no automatic elevation, background startup, or arbitrary port exposure. All original commands remain available through their explicit controls. See [YOLO In](docs/YOLO-IN.md) for the exact capability matrix and validation status. The 0.0.4 preview package also includes the optional, consent-based [BloodDesk companion](integrations/blooddesk/README.md).
 
 ## CLI quick start
 
@@ -74,7 +74,7 @@ Use `bloodcat help <command>` for arguments. On Windows invoke `.loodcat.exe` f
 
 ### Release status
 
-Current pre-release **0.0.3**. Windows x64 desktop, CLI and web assets have been built and verified locally. Native Linux interoperability and browser tests passed in isolated networks; physical Apple devices/SDK and external peer-to-peer operation have not yet been certified. See validation details before use outside a test environment.
+The **0.0.4 experimental preview** adds an optional BloodDesk visual companion. The previous v0.0.3 release remains available. Screen, input, audio and clipboard have not been validated between physical Windows devices. Windows x64 desktop, CLI and web assets have been built and verified locally. Native Linux interoperability and browser tests passed in isolated networks; physical Apple devices/SDK and external peer-to-peer operation have not yet been certified. See validation details before use outside a test environment.
 
 ## License and attribution
 

@@ -252,6 +252,10 @@ func startAt(q request, root string) (*runner, error) {
 		}
 		r.done = true
 		if r.yolo != nil {
+			// An ended SSH session must also terminate any attached visual child.
+			if r.job != 0 {
+				_ = windows.TerminateJobObject(r.job, 0)
+			}
 			if r.yolo.timer != nil {
 				r.yolo.timer.Stop()
 			}
@@ -277,7 +281,7 @@ func operate(q request) map[string]any {
 	defer control.Unlock()
 	r := control.r
 	switch q.Op {
-	case "yolo_generate", "yolo_connect":
+	case "yolo_generate", "yolo_generate_visual", "yolo_connect":
 		if r != nil {
 			r.mu.Lock()
 			busy := !r.done
@@ -289,8 +293,8 @@ func operate(q request) map[string]any {
 		}
 		var next *runner
 		var e error
-		if q.Op == "yolo_generate" {
-			next, e = generateYolo()
+		if q.Op == "yolo_generate" || q.Op == "yolo_generate_visual" {
+			next, e = generateYolo(q.Op == "yolo_generate_visual")
 		} else {
 			next, e = connectYolo(q.Text)
 		}

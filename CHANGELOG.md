@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.0.4 — Experimental BloodDesk preview
+
+- Optional consent-based visual invitation and authenticated local companion; the original terminal-only operation remains available.
+- BloodDesk 3.4.2 pinned, MIT notice included. No persistent host service or automatic public tunnel.
+- 215 Bloodcat native tests, 52 companion native tests and an isolated authenticated forwarding test passed. Live visual interoperability is not yet validated.
+
 ## 0.0.3 — YOLO In and security hardening
 
 - Update the pinned Go toolchain and networking/SFTP dependencies in response to known vulnerability advisories; prune unused legacy browser-test dependency pins.

@@ -1,6 +1,6 @@
 Package {
  name: "bloodcat_web"
- version: "0.0.3"
+ version: "0.0.4"
  entry: "bloodcat_web.main"
  ffi: Ffi { symbols: ["bc_web_expand","bc_web_cache_fresh","bc_web_cache_response","bc_web_meow","bc_web_plan","bc_web_key","bc_node_new","bc_node_public","bc_disco_public","bc_hmac_sha256","bc_random","bc_ct_equal","bc_web_addr","bc_cbor_encode","bc_cbor_decode_typed","bc_web_system_command","bc_web_disco_clamp","bc_web_listen_validate","bc_web_dial_validate","bc_web_port","bc_web_key_policy","bc_web_derp_source","bc_web_retry_ms","bc_web_chunk","bc_web_progress_percent","bc_web_read_kind","bc_web_write_validate","bc_web_step","bc_web_cleanup"] }
 }

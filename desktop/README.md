@@ -17,5 +17,5 @@ Validação de desenvolvimento: referência congelada, testes Blood, regressões
 - No computador anfitrião, selecione YOLO In - Gerar e autorize a sessão. Compartilhe o código somente com a pessoa autorizada.
 - No segundo computador, cole o convite e selecione YOLO In - Entrar. O terminal remoto utiliza os privilégios atuais do anfitrião; não eleva automaticamente.
 - O convite vale 15 minutos para novas conexões; a conexão já autenticada não tem prazo fixo. Parar ou fechar a janela encerra o acesso.
-- Recursos originais continuam nos botões normais. Não há abertura automática de todas as portas, acesso silencioso, controle de tela ou seletor de agente.
+- Recursos originais continuam nos botões normais. Não há abertura automática de todas as portas, acesso silencioso ou seletor de agente. Na prévia 0.0.4, Gerar + Tela ativa opcionalmente a sessão visual BloodDesk com autorização explícita. A captura e o controle visual reais ainda precisam ser validados.
 - A conexão entre dois computadores Windows reais ainda precisa ser testada.

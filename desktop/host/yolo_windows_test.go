@@ -41,6 +41,21 @@ func TestYoloInvitationValidation(t *testing.T) {
 	if e != nil || result.Address != v.Address {
 		t.Fatalf("valid synthetic invitation rejected: %v", e)
 	}
+	v.Visual = &yoloVisual{Port: 21118, PIN: "123456"}
+	visualCode, err := encodeYolo(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err = decodeYolo(visualCode, now)
+	if err != nil || result.Visual == nil || result.Visual.Port != 21118 {
+		t.Fatal("valid visual grant rejected")
+	}
+	v.Visual = &yoloVisual{Port: 22, PIN: "123456"}
+	visualCode, _ = encodeYolo(v)
+	if _, err = decodeYolo(visualCode, now); err == nil {
+		t.Fatal("invalid visual grant accepted")
+	}
+	v.Visual = nil
 	if _, e = decodeYolo(code, now.Add(2*time.Minute)); e == nil {
 		t.Fatal("expired invitation accepted")
 	}

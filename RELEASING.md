@@ -8,4 +8,4 @@
 
 Example: gh release create v0.0.1 path/to/verified.zip --title "Bloodcat 0.0.1" --notes-file RELEASE_NOTES.md
 
-Do not describe Apple builds or external networking as validated until tested.
+For the 0.0.4 visual preview, include the audited pinned BloodDesk companion and MIT notice, and label the release experimental. Do not describe visual interoperability, Apple builds or external networking as validated until tested.
