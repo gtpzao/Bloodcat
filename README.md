@@ -69,6 +69,7 @@ Use `bloodcat help <command>` for arguments. On Windows invoke `.loodcat.exe` f
 - [Contributor guidelines](CONTRIBUTING.md) and [agent guidance](AGENTS.md)
 - [Security policy](SECURITY.md)
 - [Release process](RELEASING.md)
+- [Publication baseline](docs/BASELINE.md)
 - [Changelog](CHANGELOG.md)
 
 ### Release status
