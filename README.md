@@ -1,4 +1,12 @@
+<p align="center">
+  <img src="assets/brand-header.svg" alt="Bloodcat — encrypted peer connectivity in Blood" width="100%">
+</p>
+
 # Bloodcat 🩸
+
+**BLACK CAT. RED EYES. ENCRYPTED CONNECTIONS.**
+
+<p align="center"><img alt="Bloodcat mark" src="assets/bloodcat-128.png" width="84"></p>
 
 Encrypted peer-to-peer connectivity, reimplemented in **Blood**.
 

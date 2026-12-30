@@ -20,6 +20,6 @@ try{& $go build -mod=readonly -trimpath -buildmode=c-shared -ldflags '-s -w' -o 
 $env:LIB="$w\bloodcat_gui;$env:LIB"
 Push-Location $w
 try{& $blood --db "$w\cache" build bloodcat_gui.main --release -o "$out\Bloodcat-GUI.exe";if($LASTEXITCODE){throw 'GUI compile failed'}}finally{Pop-Location}
-python "$desktop\bloodcat-gui-icon.py" "$out\Bloodcat.ico";if($LASTEXITCODE){throw 'Icon generation failed'}
+Copy-Item "$desktop\..\assets\Bloodcat.ico" "$out\Bloodcat.ico" -Force; python "$desktop\embed-icon.py" "$out\Bloodcat-GUI.exe" "$out\Bloodcat.ico";if($LASTEXITCODE){throw 'Icon embedding failed'}
 Copy-Item "$desktop\README.md" "$out\LEIA-ME.md" -Force
 Write-Output "GUI compiled in $out."

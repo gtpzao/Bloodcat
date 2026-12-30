@@ -29,5 +29,5 @@ if($Test){
  Push-Location $w
  try{python "$root\scripts\native-test-fixture.py" "$w\stun-fixture.exe" $blood --db "$w\cache" test bloodcat --engine native;if($LASTEXITCODE){throw "Native tests failed"}}finally{Pop-Location}
 }
-Copy-Item "$root\LICENSE" $out -Force
+Copy-Item "$root\assets\Bloodcat.ico" "$out\Bloodcat.ico" -Force; python "$root\desktop\embed-icon.py" "$out\bloodcat.exe" "$out\Bloodcat.ico";if($LASTEXITCODE){throw "CLI icon embedding failed"}; Copy-Item "$root\LICENSE" $out -Force
 Write-Output "Built $Profile Bloodcat in $out (scratch workspace: $w)."
