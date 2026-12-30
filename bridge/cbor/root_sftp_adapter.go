@@ -83,7 +83,11 @@ func rootSFTPStatus(s string) error {
 	return sftp.ErrSSHFxFailure
 }
 func (h *rootSFTPBridge) request(r *sftp.Request, method string) (rootedPlan, error) {
-	q := &rootedRequest{Method: method, Path: r.Filepath, Target: r.Target, Now: time.Now().UTC().Format("20060102150405"), reply: make(chan rootedPlan, 1)}
+	return h.requestWithTarget(r, method, r.Target)
+}
+
+func (h *rootSFTPBridge) requestWithTarget(r *sftp.Request, method, target string) (rootedPlan, error) {
+	q := &rootedRequest{Method: method, Path: r.Filepath, Target: target, Now: time.Now().UTC().Format("20060102150405"), reply: make(chan rootedPlan, 1)}
 	f := r.Pflags()
 	q.Read, q.Write, q.Append, q.Create, q.Truncate, q.Exclusive = f.Read, f.Write, f.Append, f.Creat, f.Trunc, f.Excl
 	attrs := r.AttrFlags()
@@ -204,9 +208,7 @@ func (h *rootSFTPBridge) execute(r *sftp.Request, method string) (rootReply, err
 		}
 	}
 	if reply.err == nil && (p.Action == "mkdir" || (p.Action == "open" && p.Create && p.Exclusive)) {
-		created := *r
-		created.Target = p.Path
-		_, _ = h.request(&created, "Created")
+		_, _ = h.requestWithTarget(r, "Created", p.Path)
 	}
 	return reply, reply.err
 }

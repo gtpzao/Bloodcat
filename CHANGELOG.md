@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased — Security hardening
+
+- Update the pinned Go toolchain and networking/SFTP dependencies in response to known vulnerability advisories; prune unused legacy browser-test dependency pins.
+- Avoid copying an SFTP request containing a synchronization lock; preserve the original request when notifying the rooted file policy.
+- Add the focused regression and static bridge checks to CI.
+
 ## 0.0.2 — Visual identity and repository organization
 
 - Approved transparent red-eyed cat artwork in Windows executable resources, shortcut icon, README banner and browser favicon; red-black native and browser presentation.

@@ -9,7 +9,7 @@
 ## Build prerequisites
 
 - **[Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25)** compiler and matching std package. Download the platform release and verify its checksum from the official release page; obtain the matching std source from [the v0.0.25 tag](https://github.com/anomalyco/blood/tree/v0.0.25/std). The compiler and std are not vendored. Blood 0.x is pre-alpha; do not substitute a different compiler version without retesting.
-- **Go 1.27.4** with CGO support; module dependencies are locked in bridge/cbor/go.mod and go.sum.
+- **Go 1.27.5** with CGO support; module dependencies are locked in bridge/cbor/go.mod and go.sum.
 - Windows: LLVM/clang, LLVM MinGW (x86_64-w64-mingw32-clang and llvm-dlltool), Windows SDK/Visual Studio Build Tools for the Blood linker; Python 3 for the icon.
 - Linux: clang and a compatible C linker. Browser build: LLVM wasm-ld, Go's wasm_exec.js, Node/Chromium for optional validation.
 
