@@ -3,7 +3,7 @@ module bloodcat.local/cborbridge
 go 1.27.5
 
 require (
-	github.com/creack/pty v1.1.24
+	github.com/creack/pty v1.1.25
 	github.com/fxamacker/cbor/v2 v2.9.3
 	github.com/pkg/sftp v1.13.13
 	github.com/tailscale/gliderssh v0.3.4-0.20261026144310-31f7cf365d3a
